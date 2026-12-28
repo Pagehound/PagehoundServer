@@ -520,7 +520,7 @@ async fn native_gaps_consent_boundary_marks_and_undo() {
     p.refresh().await;
     assert_eq!(p.e["place"]["revision"], 0);
     let gap = p.movement(true, json!({"seconds":21.0,"consent":true}));
-    p.send(&gap, 200).await;
+    assert_eq!(p.send(&gap, 200).await["tied"], false);
     p.refresh().await;
     assert_eq!(p.e["place"]["revision"], 0);
     let spoken = p.movement(true, json!({"seconds":2.,"consent":true}));
@@ -904,9 +904,13 @@ async fn explicit_choice_can_retie_unchanged_source_and_only_exact_ties_are_visi
     assert_eq!(p.item(&p.e).await["tied"], false);
     let before = get(&p.app, "/v1/catalog", &p.token, 200).await;
     // A confirmed choice can restore the tie without changing either place.
-    let ack = p.send(&choose(&p), 200).await;
+    let consent = choose(&p);
+    let ack = p.send(&consent, 200).await;
     assert_eq!(ack["revision"], 1);
-    assert!(ack["otherRevision"].is_null());
+    assert!(ack.get("otherRevision").is_none());
+    assert!(ack.get("otherPlace").is_none());
+    assert_eq!(ack["tied"], true);
+    assert_eq!(p.send(&consent, 200).await, ack);
     let d = get(
         &p.app,
         &format!("/v1/changes?since={}", before["snapshot"].as_str().unwrap()),
@@ -927,6 +931,9 @@ async fn explicit_choice_can_retie_unchanged_source_and_only_exact_ties_are_visi
     assert_eq!(p.item(&p.e).await["tied"], true);
     p.sync(&old, 4., 409).await;
     assert_eq!(p.item(&p.e).await["tied"], false);
+    p.refresh().await;
+    let held = p.movement(true, json!({"seconds":2.}));
+    assert_eq!(p.send(&held, 200).await["tied"], false);
 }
 
 impl Pair {

@@ -34,6 +34,21 @@ pub(in crate::http::web) fn map_id(c: &Connection, e: &Book, a: &Book) -> Api<Op
         AND EXISTS(SELECT 1 FROM native_cues WHERE job=w.id) ORDER BY w.updated DESC,w.rowid DESC LIMIT 1",
         params![e.id,a.id,recording(&e.tracks),recording(&a.tracks),rev(c,"pair","",&e.id)?],|r|r.get(0)).optional()?)
 }
+pub(super) fn map_and_tie(
+    c: &Connection,
+    u: &User,
+    e: &Book,
+    a: &Book,
+    mode: &str,
+) -> Api<(Option<String>, bool)> {
+    if u.download
+        && let Some(map) = map_id(c, e, a)?
+    {
+        let tied = mode != "apart" && !blocked(c, u, e, a)? && positions::tied(c, u, e, a, &map)?;
+        return Ok((Some(map), tied));
+    }
+    Ok((None, false))
+}
 fn marks(c: &Connection, u: &User, b: &Book, revision: i64) -> Api<Vec<Value>> {
     let mut stmt=c.prepare("SELECT m.id,m.seconds,m.spine,m.paragraph,m.label,n.anchor,m.added FROM marks m LEFT JOIN native_mark n ON m.id=n.id WHERE user=? AND item=? AND NOT EXISTS(SELECT 1 FROM removed_marks r WHERE r.id=m.id) ORDER BY m.added,m.id")?;
     let rows=stmt.query_map(params![u.id,b.id],|r|{
@@ -160,14 +175,9 @@ fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
                     .exists(params![u.id, a.id])?
             );
         }
-        if u.download
-            && let Some(map) = map_id(c, e, a)?
-        {
-            result["tied"] = json!(
-                mode != "apart" && !blocked(c, u, e, a)? && positions::tied(c, u, e, a, &map)?
-            );
-            result["mapId"] = json!(map);
-        }
+        let (map, tied) = map_and_tie(c, u, e, a, &mode)?;
+        result["tied"] = json!(tied);
+        result["mapId"] = json!(map);
     } else {
         let (mode, revision) = follow(c, u, b, b)?;
         result["follow"] = json!(mode);

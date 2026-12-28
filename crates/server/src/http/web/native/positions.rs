@@ -210,6 +210,10 @@ pub(super) fn apply(
             } else if revision != base || f["consent"] == true {
                 propagate(c, u, b, &m, base, Some(f))?;
             }
+            // Consent can establish a tie without changing either position.
+            let (mode, _) = catalog::follow(c, u, e, a)?;
+            let (_, tied) = catalog::map_and_tie(c, u, e, a, &mode)?;
+            result["tied"] = json!(tied);
             let after = place(c, u, &m)?.revision;
             if after != prior {
                 result["otherRevision"] = json!(after);
@@ -224,6 +228,8 @@ pub(super) fn apply(
         }
     } else if f["hold"] == true || !f["holdId"].is_null() || f["consent"] == true {
         return Err(CONFLICT);
+    } else if !import {
+        result["tied"] = json!(false);
     }
     Ok(result)
 }
