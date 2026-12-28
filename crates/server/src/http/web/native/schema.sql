@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS native_follow(
 CREATE TABLE IF NOT EXISTS native_tie(
  user TEXT REFERENCES users, ebook TEXT REFERENCES items, audio TEXT REFERENCES items,
  reading INTEGER NOT NULL, listening INTEGER NOT NULL, map TEXT NOT NULL, pair INTEGER NOT NULL,
- PRIMARY KEY(user,ebook,audio)
+ positions TEXT, PRIMARY KEY(user,ebook,audio)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS native_finish(
  user TEXT PRIMARY KEY REFERENCES users, mark INTEGER NOT NULL
@@ -58,6 +58,17 @@ CREATE TABLE IF NOT EXISTS native_previous(
  other TEXT NOT NULL, other_revision INTEGER NOT NULL, before TEXT NOT NULL,
  PRIMARY KEY(user,item)
 ) STRICT;
+-- A mark's single-step undo and a position displaced by repeated follows
+-- have different lifetimes. Keep the latter on the edition that gave way.
+CREATE TABLE IF NOT EXISTS native_way_back(
+ user TEXT REFERENCES users, item TEXT REFERENCES items, other TEXT REFERENCES items,
+ generation TEXT NOT NULL, other_generation TEXT NOT NULL, pair INTEGER NOT NULL,
+ revision INTEGER NOT NULL, before TEXT NOT NULL, companion TEXT, map TEXT,
+ PRIMARY KEY(user,item)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS native_way_back_cleanup AFTER DELETE ON pairs BEGIN
+ DELETE FROM native_way_back WHERE item IN (old.ebook,old.audio) OR other IN (old.ebook,old.audio);
+END;
 CREATE INDEX IF NOT EXISTS native_paragraph ON native_cues(job,spine,para,word);
 CREATE TRIGGER IF NOT EXISTS native_pair_cleanup AFTER DELETE ON pairs BEGIN
  DELETE FROM native_tie WHERE ebook=old.ebook AND audio=old.audio;

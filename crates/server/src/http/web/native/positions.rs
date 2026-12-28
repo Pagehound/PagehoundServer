@@ -3,14 +3,18 @@
 use super::*;
 use catalog::{current, pair};
 use change::{check, coordinates};
+pub(super) mod previous;
+
+fn same_place(a: &Value, b: &Value) -> bool {
+    ["seconds", "spine", "paragraph", "finished", "anchor"]
+        .iter()
+        .all(|field| a[*field] == b[*field])
+}
 
 fn set(c: &Connection, u: &User, b: &Book, target: &Value, history: bool) -> Api<i64> {
     let before = current(c, u, b)?;
     let base = before["revision"].as_i64().ok_or(CONFLICT)?;
-    if ["seconds", "spine", "paragraph", "finished", "anchor"]
-        .iter()
-        .all(|field| before[*field] == target[*field])
-    {
+    if same_place(&before, target) {
         return Ok(base);
     }
     let next = base + 1;
@@ -113,6 +117,9 @@ pub(super) fn apply(
     }
     let action = f["action"].as_str().unwrap_or_default();
     let import = kind == "import";
+    if !import && action == "restore" {
+        return previous::restore(c, u, b, &old, f);
+    }
     if import && action == "release" {
         let m = other(c, u, b)?.ok_or(CONFLICT)?;
         let (e, a) = pair(b, &m);
@@ -166,11 +173,17 @@ pub(super) fn apply(
         mark(&mut target, b, action == "finish");
     }
     let revision = set(c, u, b, &target, !import)?;
-    let mut result = json!({"revision":revision,"place":current(c,u,b)?});
+    let mut result = json!({"revision":revision});
     if let Some(m) = other(c, u, b)? {
         let before = current(c, u, &m)?;
         let prior = before["revision"].as_i64().ok_or(CONFLICT)?;
         let (e, a) = pair(b, &m);
+        if import || explicit {
+            c.execute(
+                "DELETE FROM native_way_back WHERE user=? AND item IN (?,?)",
+                params![u.id, b.id, m.id],
+            )?;
+        }
         if import {
             migration(c, u, b, &m, f, revision)?;
             result["migrationHold"] = if f["hold"] == true {
@@ -190,7 +203,13 @@ pub(super) fn apply(
                 }
                 let mut next = before.clone();
                 mark(&mut next, &m, action == "finish");
-                set(c, u, &m, &next, false)?;
+                let after = set(c, u, &m, &next, false)?;
+                if after != prior {
+                    c.execute(
+                        "INSERT OR REPLACE INTO native_previous VALUES(?,?,?,?,?,?)",
+                        params![u.id, b.id, revision, m.id, after, before.to_string()],
+                    )?;
+                }
                 c.execute(
                     "DELETE FROM native_tie WHERE user=? AND ebook=? AND audio=?",
                     params![u.id, e.id, a.id],
@@ -208,28 +227,41 @@ pub(super) fn apply(
                     params![u.id, b.id],
                 )?;
             } else if revision != base || f["consent"] == true {
-                propagate(c, u, b, &m, base, Some(f))?;
-            }
-            // Consent can establish a tie without changing either position.
-            let (mode, _) = catalog::follow(c, u, e, a)?;
-            let (_, tied) = catalog::map_and_tie(c, u, e, a, &mode)?;
-            result["tied"] = json!(tied);
-            let after = place(c, u, &m)?.revision;
-            if after != prior {
-                result["otherRevision"] = json!(after);
-                result["otherPlace"] = current(c, u, &m)?;
-                if action != "undo" {
+                if f["consent"] == true && b.kind == "epub" {
                     c.execute(
-                        "INSERT OR REPLACE INTO native_previous VALUES(?,?,?,?,?,?)",
-                        params![u.id, b.id, revision, m.id, after, before.to_string()],
+                        "DELETE FROM native_way_back WHERE user=? AND item=?",
+                        params![u.id, b.id],
                     )?;
                 }
+                propagate(c, u, b, &m, base, Some(f))?;
             }
+            return receipt(c, u, b, &m, prior);
         }
     } else if f["hold"] == true || !f["holdId"].is_null() || f["consent"] == true {
         return Err(CONFLICT);
     } else if !import {
         result["tied"] = json!(false);
+        result["previous"] = Value::Null;
+        result["otherPrevious"] = Value::Null;
+    }
+    result["place"] = current(c, u, b)?;
+    Ok(result)
+}
+
+fn receipt(c: &Connection, u: &User, b: &Book, mate: &Book, prior: i64) -> Api<Value> {
+    // Consent can establish a tie without changing either position.
+    let (e, a) = pair(b, mate);
+    let (mode, _) = catalog::follow(c, u, e, a)?;
+    let (map, tied) = catalog::map_and_tie(c, u, e, a, &mode)?;
+    let active = map.as_deref().filter(|_| mode != "apart");
+    let source = current(c, u, b)?;
+    let other = current(c, u, mate)?;
+    let mut result = json!({"revision":source["revision"],"place":source,"tied":tied,
+        "previous":previous::read(c,u,b,mate,&source,active)?,
+        "otherPrevious":previous::read(c,u,mate,b,&other,active)?});
+    if other["revision"] != prior {
+        result["otherRevision"] = other["revision"].clone();
+        result["otherPlace"] = other;
     }
     Ok(result)
 }
@@ -380,6 +412,10 @@ fn propagate(
     let tied=c.prepare("SELECT 1 FROM native_tie WHERE user=?1 AND ebook=?2 AND audio=?3 AND map=?4 AND pair=?5
          AND ((?6 AND reading=?7 AND listening<=?8) OR (NOT ?6 AND listening=?8 AND reading<=?7))")?
          .exists(params![u.id,e.id,a.id,id,pair_rev,b.kind=="audio",reading,listening])?;
+    // A web-only non-linear page cannot be represented in a native return note.
+    if m.kind == "epub" && target["spine"].is_null() {
+        return if consent { Err(CONFLICT) } else { Ok(()) };
+    }
     if target["finished"] == true || (!tied && other_rev != 0 && !consent) {
         return Ok(());
     }
@@ -391,7 +427,7 @@ fn propagate(
             || (b.kind == "epub" && mode == "together" && id.is_some())
         {
             mark(&mut target, m, true);
-            set(c, u, m, &target, false)?;
+            previous::displace(c, u, m, b, &target)?;
         }
         return Ok(());
     }
@@ -417,20 +453,8 @@ fn propagate(
         target["seconds"] = json!(sec);
         target["anchor"] = Value::Null;
     }
-    set(c, u, m, &target, false)?;
-    c.execute(
-        "INSERT OR REPLACE INTO native_tie VALUES(?,?,?,?,?,?,?)",
-        params![
-            u.id,
-            e.id,
-            a.id,
-            place(c, u, e)?.revision,
-            place(c, u, a)?.revision,
-            id,
-            pair_rev
-        ],
-    )?;
-    Ok(())
+    previous::displace(c, u, m, b, &target)?;
+    previous::tie(c, u, e, a, &id)
 }
 
 // Called only after acceptance under the original web/player base revision.

@@ -561,6 +561,213 @@ impl Pair {
         .await;
     }
 }
+impl Pair {
+    fn restore(&self, audio: bool) -> Value {
+        let (book, mate) = if audio {
+            (&self.a, &self.e)
+        } else {
+            (&self.e, &self.a)
+        };
+        self.movement(
+            audio,
+            json!({"action":"restore","previousRevision":book["previous"]["place"]["revision"],
+            "otherGeneration":mate["generation"]}),
+        )
+    }
+    async fn mark_read(&self) {
+        let profile = get(&self.app, "/v1/me", &self.token, 200).await;
+        let setting = json!({"kind":"finishPreference","id":storage::id(),"item":profile["userId"],"base":0,"markRead":true});
+        self.send(&setting, 200).await;
+    }
+}
+
+#[tokio::test]
+async fn previous_direct_page_survives_following_prologue_to_the_end_and_a_restart() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    p.mode("together").await;
+    p.mark_read().await;
+    let page = p.movement(
+        false,
+        json!({"spine":0,"paragraph":1,"anchor":{"word":1,"quote":"first"}}),
+    );
+    let first = p.send(&page, 200).await;
+    assert_eq!(first["otherPrevious"], Value::Null);
+    let note = json!({"place":first["place"],"otherPlace":first["otherPlace"],"tied":true});
+    let player = p.player().await;
+    let end = p.a["tracks"][0]["seconds"].as_f64().unwrap();
+    for sec in [2., 3., end, end] {
+        p.sync(&player, sec, 200).await;
+        p.refresh().await;
+        assert_eq!(p.e["previous"], note);
+        assert_eq!(p.e["place"]["finished"], sec == end);
+    }
+    for item in get(&p.app, "/v1/catalog", &p.reader, 200).await["items"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(item["previous"], Value::Null);
+    }
+    p.app = http::router(p.store.clone()).unwrap();
+    p.refresh().await;
+    assert_eq!(p.e["previous"], note);
+    let undo = p.restore(false);
+    for key in [
+        "base",
+        "otherBase",
+        "pairRevision",
+        "previousRevision",
+        "followRevision",
+        "otherGeneration",
+        "generation",
+    ] {
+        let mut stale = undo.clone();
+        stale[key] = json!(999);
+        p.send(&stale, 409).await;
+    }
+    let count = || {
+        p.store
+            .connect()
+            .unwrap()
+            .query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let events = count();
+    let ack = p.send(&undo, 200).await;
+    assert_eq!(p.send(&undo, 200).await, ack);
+    assert_eq!(count(), events);
+    assert_eq!(ack["place"]["anchor"], first["place"]["anchor"]);
+    assert_eq!(ack["place"]["finished"], false);
+    assert_eq!(ack["otherPlace"]["seconds"], 1.);
+    assert_eq!(ack["otherPlace"]["finished"], false);
+    assert_eq!(ack["previous"], Value::Null);
+    assert_eq!(ack["otherPrevious"]["place"]["finished"], true);
+    assert_eq!(ack["tied"], true);
+    p.refresh().await;
+    assert_eq!(p.e["previous"], Value::Null);
+    assert_eq!(p.a["previous"], ack["otherPrevious"]);
+    let mut stale = p.restore(false);
+    stale["previousRevision"] = undo["previousRevision"].clone();
+    p.send(&stale, 409).await;
+}
+
+#[tokio::test]
+async fn native_follows_keep_the_first_direct_audio_and_offer_no_tie_when_apart() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    p.mode("together").await;
+    let first = p.send(&p.movement(true, json!({"seconds":1.})), 200).await;
+    p.refresh().await;
+    for word in [2, 3] {
+        let page = p.movement(
+            false,
+            json!({"spine":0,"paragraph":word,"anchor":{"word":word}}),
+        );
+        let receipt = p.send(&page, 200).await;
+        assert_eq!(receipt["otherPrevious"]["place"], first["place"]);
+        assert_eq!(receipt["otherPrevious"]["otherPlace"], first["otherPlace"]);
+        p.refresh().await;
+        assert_eq!(p.a["previous"], receipt["otherPrevious"]);
+    }
+    p.mode("apart").await;
+    assert_eq!(p.a["previous"]["tied"], false);
+    let restore = p.restore(true);
+    let ack = p.send(&restore, 200).await;
+    assert_eq!(ack["place"]["seconds"], 1.);
+    assert_eq!(ack["otherPlace"]["anchor"]["word"], 1);
+    assert_eq!(ack["otherPrevious"]["place"]["anchor"]["word"], 3);
+    assert_eq!(ack["tied"], false);
+    p.refresh().await;
+    // Her own page turn supersedes the note. A stale restore cannot replace it.
+    let stale = p.restore(false);
+    let direct = p.movement(false, json!({"spine":0,"paragraph":2,"anchor":{"word":2}}));
+    assert_eq!(p.send(&direct, 200).await["previous"], Value::Null);
+    p.send(&stale, 409).await;
+    assert_eq!(p.item(&p.e).await["previous"], Value::Null);
+}
+
+#[tokio::test]
+async fn web_turns_keep_audio_recovery_but_a_hold_or_new_map_invalidates_a_stale_restore() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    p.mode("together").await;
+    let first = p.send(&p.movement(true, json!({"seconds":1.})), 200).await;
+    let old = p.player().await;
+    let cookie = p.open_browser().await;
+    let html = p.browser("/", &cookie, "", 200).await.1;
+    let csrf = html
+        .split("data-csrf=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    for base in 1..=2 {
+        let form = format!(
+            "csrf={csrf}&item={}&base={base}&spine=1&paragraph={}",
+            p.e["id"].as_str().unwrap(),
+            base + 1
+        );
+        p.browser("/web/position", &cookie, &form, 200).await;
+        p.refresh().await;
+        assert_eq!(p.a["previous"]["place"], first["place"]);
+        assert_eq!(p.a["previous"]["tied"], true);
+    }
+    let restore = p.restore(true);
+    p.sync(&old, 4., 409).await;
+    p.refresh().await;
+    assert_eq!(p.a["previous"], Value::Null);
+    p.send(&restore, 409).await;
+    let held = &p.a["held"][0];
+    let keep = Pair::op(
+        &p.a,
+        "resolve",
+        p.a["place"]["revision"].as_i64().unwrap(),
+        json!({"held":held["id"],"heldRevision":held["revision"],"choice":"keep"}),
+    );
+    p.send(&keep, 200).await;
+    p.store.connect().unwrap().execute_batch("
+        INSERT INTO work(id,owner,item,ebook,kind,state,bitrate,channels,updated)
+            SELECT 'replacement',owner,item,ebook,kind,state,bitrate,channels,updated+1 FROM work WHERE id='map-one';
+        INSERT INTO native_maps SELECT 'replacement',ebook_generation,audio_generation,spine,pair FROM native_maps;
+        INSERT INTO native_cues SELECT 'replacement',ms,word,spine,para FROM native_cues;").unwrap();
+    p.send(&restore, 409).await;
+    p.refresh().await;
+    assert_eq!(p.a["mapId"], "replacement");
+    assert_eq!(p.a["previous"]["tied"], false);
+    let ack = p.send(&p.restore(true), 200).await;
+    assert_eq!(ack["tied"], false);
+    assert_eq!(ack["place"]["seconds"], 1.);
+    assert_eq!(ack["otherPlace"]["anchor"]["word"], 1);
+    assert_eq!(ack["otherPrevious"]["place"]["paragraph"], 3);
+    p.store
+        .connect()
+        .unwrap()
+        .execute("DELETE FROM pairs", [])
+        .unwrap();
+    assert_eq!(p.item(&p.e).await["previous"], Value::Null);
+}
+
+#[tokio::test]
+async fn natural_completion_of_an_untouched_ebook_can_be_taken_back() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    p.mark_read().await;
+    let player = p.player().await;
+    let end = p.a["tracks"][0]["seconds"].as_f64().unwrap();
+    p.sync(&player, end, 200).await;
+    p.refresh().await;
+    assert_eq!(p.e["place"]["finished"], true);
+    assert_eq!(p.e["previous"]["place"]["revision"], 0);
+    let restore = p.restore(false);
+    let ack = p.send(&restore, 200).await;
+    assert_eq!(ack["place"]["finished"], false);
+    assert_eq!(ack["place"]["paragraph"], 0);
+    assert_eq!(ack["tied"], false);
+    p.sync(&player, end, 200).await;
+    assert_eq!(p.item(&p.e).await["place"]["finished"], false);
+}
+
 #[tokio::test]
 async fn native_prologue_follows_one_verified_move_and_preserves_independent_places() {
     let mut p = Pair::new().await;
@@ -721,9 +928,7 @@ async fn native_listener_finish_respects_account_and_independent_page() {
     p.refresh().await;
     assert_eq!(p.a["place"]["finished"], true);
     assert_eq!(p.e["place"]["finished"], false);
-    let profile = get(&p.app, "/v1/me", &p.token, 200).await;
-    let setting = json!({"kind":"finishPreference","id":storage::id(),"item":profile["userId"],"base":0,"markRead":true});
-    p.send(&setting, 200).await;
+    p.mark_read().await;
     p.sync(&live, 1., 200).await;
     p.sync(&p.player().await, end, 200).await;
     p.refresh().await;

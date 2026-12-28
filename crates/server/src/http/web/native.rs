@@ -57,6 +57,12 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
               (SELECT max(updated) FROM offline_updates WHERE user=native_held.user AND item=native_held.item AND 'offline:'||session=native_held.source),
               (SELECT max(client_time) FROM playback_updates WHERE user=native_held.user AND item=native_held.item AND 'live:'||ticket=native_held.source),0);")?;
     }
+    if !tx
+        .prepare("SELECT 1 FROM pragma_table_info('native_tie') WHERE name='positions'")?
+        .exists([])?
+    {
+        tx.execute_batch("ALTER TABLE native_tie ADD COLUMN positions TEXT")?;
+    }
     // Replace the earlier trigger that ignored windows within the same percent.
     tx.execute_batch("DROP TRIGGER IF EXISTS native_work_UPDATE")?;
     // Web, CLI imports and listeners can all change the same resources.
@@ -73,6 +79,7 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
             "(SELECT item FROM marks WHERE id=$.id)",
         ),
         ("native_tie", "tie", "$.user", "$.ebook|$.audio"),
+        ("native_way_back", "previous", "$.user", "$.item"),
         ("native_migration", "migration", "$.user", "$.ebook|$.audio"),
         ("native_held", "held", "$.user", "$.item"),
         ("pairs", "pair", "''", "$.ebook|$.audio"),

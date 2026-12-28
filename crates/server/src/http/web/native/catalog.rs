@@ -134,7 +134,7 @@ fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
         "description":b.info["description"].as_str().unwrap_or_default(),"genres":b.info["genres"].as_array().cloned().unwrap_or_default(),
         "narrators":b.info["narrators"].as_array().cloned().unwrap_or_default(),"metadataRevision":metadata,
         "tracks":tracks,"chapters":chapters,"place":current(c,u,b)?,"held":held,
-        "pair":null,"tied":false,"pairRevision":rev(c,"pair","",&b.id)?,"mapId":null,"analysis":null,
+        "pair":null,"previous":null,"tied":false,"pairRevision":rev(c,"pair","",&b.id)?,"mapId":null,"analysis":null,
         "rating":ratings::get(c,u,b)?.unwrap_or_default(),"ratingRevision":rev(c,"rating",&u.id,&b.id)?,
         "bookmarks":marks(c,u,b,mr)?,"bookmarksRevision":mr,"follow":"ask","followRevision":0
     });
@@ -181,6 +181,14 @@ fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
         }
         let (map, tied) = map_and_tie(c, u, e, a, &mode)?;
         result["tied"] = json!(tied);
+        result["previous"] = positions::previous::read(
+            c,
+            u,
+            b,
+            &mate,
+            &result["place"],
+            map.as_deref().filter(|_| mode != "apart"),
+        )?;
         result["mapId"] = json!(map);
     } else {
         let (mode, revision) = follow(c, u, b, b)?;
