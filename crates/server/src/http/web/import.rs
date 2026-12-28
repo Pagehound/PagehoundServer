@@ -9,6 +9,9 @@ use std::{
     process::{Command, Stdio},
 };
 
+mod management;
+pub(super) use management::native;
+
 fn can(c: &Connection, u: &User) -> Api<()> {
     if !rights(c, u)?.convert {
         return Err(FORBIDDEN);
@@ -59,38 +62,15 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
         ))
     })? {
         let (lib, name, root) = row?;
-        for entry in walkdir::WalkDir::new(&root)
-            .follow_root_links(false)
-            .max_depth(16)
-            .into_iter()
-            .take(50000)
-            .flatten()
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let Some(rel) = entry
-                .path()
-                .strip_prefix(&root)
-                .ok()
-                .and_then(FsPath::to_str)
-            else {
-                continue;
-            };
-            if !source(rel)
-                || entry.path().with_extension("epub").is_file()
-                || !rel.to_lowercase().contains(&q.q.to_lowercase())
-            {
-                continue;
-            }
+        for rel in sources(&root, &q.q) {
             if c.prepare("SELECT 1 FROM reading_copies WHERE library=? AND source=?")?
                 .exists(params![lib, rel])?
             {
                 continue;
             }
             list.push(html!{form.line method="post" action="/web/epub"{
-                (field("csrf",key))(field("key",&lib))(field("path",rel))
-                span.grow{strong{(entry.file_name().to_string_lossy())}small{(name)" · Original kept"}}
+                (field("csrf",key))(field("key",&lib))(field("path",&rel))
+                span.grow{strong{(FsPath::new(&rel).file_name().unwrap_or_default().to_string_lossy())}small{(name)" · Original kept"}}
                 button name="op" value="preview"{"Create preview"}
             }});
             if list.len() >= 50 {
@@ -107,8 +87,27 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
         @for form in list{(form)}
     }})
 }
-fn generate(dir: &FsPath, root: &str, rel: &str) -> Result<crate::catalog::Track> {
-    let mut input = crate::catalog::open(FsPath::new(root), rel)?;
+fn sources<'a>(root: &'a str, query: &str) -> impl Iterator<Item = String> + 'a {
+    let term = query.to_lowercase();
+    walkdir::WalkDir::new(root)
+        .follow_root_links(false)
+        .max_depth(16)
+        .into_iter()
+        .take(50000)
+        .flatten()
+        .filter_map(move |entry| {
+            if !entry.file_type().is_file() {
+                return None;
+            }
+            let rel = entry.path().strip_prefix(root).ok()?.to_str()?;
+            (source(rel)
+                && !entry.path().with_extension("epub").is_file()
+                && rel.to_lowercase().contains(&term))
+            .then(|| rel.to_owned())
+        })
+}
+
+fn generate(dir: &FsPath, mut input: fs::File, rel: &str) -> Result<crate::catalog::Track> {
     ensure!(input.metadata()?.len() <= 100_000_000, "Oversize file");
     let mut header = [0u8; 82];
     input.read_exact(&mut header)?;
@@ -157,8 +156,11 @@ fn generate(dir: &FsPath, root: &str, rel: &str) -> Result<crate::catalog::Track
     let name = format!("{}.epub", id());
     let dest = dir.join(&name);
     fs::rename(path, &dest)?;
-    let mut result = crate::catalog::inspect(dir, name.clone(), "epub", &Default::default())?;
-    if FsPath::new(&name).file_stem() == Some(std::ffi::OsStr::new(&result.title)) {
+    let mut result =
+        crate::catalog::inspect(dir, name, "epub", &Default::default()).inspect_err(|_| {
+            let _ = fs::remove_file(&dest);
+        })?;
+    if FsPath::new(&result.rel).file_stem() == Some(std::ffi::OsStr::new(&result.title)) {
         result.title = FsPath::new(rel)
             .file_stem()
             .unwrap_or_default()
@@ -167,8 +169,8 @@ fn generate(dir: &FsPath, root: &str, rel: &str) -> Result<crate::catalog::Track
     }
     Ok(result)
 }
-pub(super) fn validate_copy(dir: &FsPath, t: &crate::catalog::Track) -> Result<()> {
-    let b = Book {
+fn copy_book(dir: &FsPath, t: &crate::catalog::Track) -> Book {
+    Book {
         id: String::new(),
         library: String::new(),
         title: t.title.clone(),
@@ -178,7 +180,11 @@ pub(super) fn validate_copy(dir: &FsPath, t: &crate::catalog::Track) -> Result<(
         added: 0,
         root: dir.to_string_lossy().into_owned(),
         info: json!({}),
-    };
+    }
+}
+
+pub(super) fn validate_copy(dir: &FsPath, t: &crate::catalog::Track) -> Result<()> {
+    let b = copy_book(dir, t);
     let part = media::first_text(&b);
     ensure!(
         media::section(&b, part).is_ok_and(|s| !s.text.is_empty()),
@@ -220,7 +226,8 @@ pub(super) async fn convert(
         let result = tokio::task::spawn_blocking(move || {
             let _gate = gate;
             fs::create_dir_all(&folder)?;
-            let t = generate(&folder, &root, &path)?;
+            let input = crate::catalog::open(FsPath::new(&root), &path)?;
+            let t = generate(&folder, input, &path)?;
             if let Err(e) = validate_copy(&folder, &t) {
                 let _ = fs::remove_file(folder.join(&t.rel));
                 return Err(e);
@@ -241,22 +248,8 @@ pub(super) async fn convert(
             {
                 return Err(FORBIDDEN);
             }
-            t.file(&dir.to_string_lossy()).map_err(|_| MISSING)?;
             let key = id();
-            c.execute(
-                "INSERT INTO ebook_preview VALUES(?,?,?,?,?,?,?,?,?)",
-                params![
-                    key,
-                    u.id,
-                    f.key,
-                    f.path,
-                    t.title,
-                    t.author,
-                    dir.to_string_lossy(),
-                    json!([t]).to_string(),
-                    now() + HOUR
-                ],
-            )?;
+            save_preview(c, u, &key, &f.key, &f.path, &dir, &t)?;
             Ok(key)
         })
         .await;
@@ -268,28 +261,84 @@ pub(super) async fn convert(
             }
         });
     }
-    let (dest,remove)=request(&s,raw,true,move|c,u,_|{
-        can(c,u)?;
-        let b=preview(c,u,&f.key)?;
-        let t=b.tracks.first().ok_or(MISSING)?;
-        let result=match f.op.as_str(){
-            "add"=>{
-                t.file(&b.root).map_err(|_|MISSING)?;
-                let digest=crate::catalog::recording(&b.tracks);
-                if c.prepare("SELECT 1 FROM items WHERE library=?1 AND active<>0 AND digest IN (?2,'copy:upload:'||?2)")?.exists(params![b.library,digest])?{return Err(CONFLICT)}
-                if c.execute("INSERT OR IGNORE INTO items VALUES(?,?,?,1,?,?,?,'epub',?)",params![b.id,b.library,format!("copy:{}",t.digest),now(),b.title,b.author,json!(b.tracks).to_string()])?!=1{return Err(CONFLICT)}
-                if c.execute("INSERT OR IGNORE INTO reading_copies SELECT id,root,library,source FROM ebook_preview WHERE id=?",[&b.id])?!=1{return Err(CONFLICT)}
-                reconcile(c)?;
-                (format!("/book/{}",b.id),None)
-            }
-            "discard"=>("/epub".into(),Some(t.rel.clone())),
-            _=>return Err(BAD)
+    let (dest, remove) = request(&s, raw, true, move |c, u, _| {
+        can(c, u)?;
+        let b = preview(c, u, &f.key)?;
+        let remove = finish_preview(c, &b, &f.op)?;
+        let dest = if remove.is_some() {
+            "/epub".to_owned()
+        } else {
+            format!("/book/{}", b.id)
         };
-        c.execute("DELETE FROM ebook_preview WHERE id=?",[&f.key])?;
-        Ok(result)
-    }).await?;
+        Ok((dest, remove))
+    })
+    .await?;
     if let Some(path) = remove {
         let _ = fs::remove_file(dir.join(path));
     }
     Ok(Redirect::to(&dest).into_response())
+}
+
+fn save_preview(
+    c: &Connection,
+    u: &User,
+    key: &str,
+    library: &str,
+    source: &str,
+    dir: &FsPath,
+    t: &crate::catalog::Track,
+) -> Api<()> {
+    t.file(&dir.to_string_lossy()).map_err(|_| MISSING)?;
+    c.execute(
+        "INSERT INTO ebook_preview VALUES(?,?,?,?,?,?,?,?,?)",
+        params![
+            key,
+            u.id,
+            library,
+            source,
+            t.title,
+            t.author,
+            dir.to_string_lossy(),
+            json!([t]).to_string(),
+            now() + HOUR
+        ],
+    )?;
+    Ok(())
+}
+
+// Commit the edition and retire the preview in the same writer transaction.
+// Delete a discarded file only after the transaction has committed.
+fn finish_preview(c: &Connection, b: &Book, op: &str) -> Api<Option<String>> {
+    let t = b.tracks.first().ok_or(MISSING)?;
+    let remove = match op {
+        "add" => {
+            t.file(&b.root).map_err(|_| MISSING)?;
+            let digest = crate::catalog::recording(&b.tracks);
+            if c.prepare("SELECT 1 FROM items WHERE library=?1 AND active<>0 AND digest IN (?2,'copy:upload:'||?2)")?
+                .exists(params![b.library,digest])?{return Err(CONFLICT)}
+            if c.execute(
+                "INSERT OR IGNORE INTO items VALUES(?,?,?,1,?,?,?,'epub',?)",
+                params![
+                    b.id,
+                    b.library,
+                    format!("copy:{}", t.digest),
+                    now(),
+                    b.title,
+                    b.author,
+                    json!(b.tracks).to_string()
+                ],
+            )? != 1
+            {
+                return Err(CONFLICT);
+            }
+            if c.execute("INSERT OR IGNORE INTO reading_copies SELECT id,root,library,source FROM ebook_preview WHERE id=?",
+                [&b.id])?!=1 {return Err(CONFLICT)}
+            reconcile(c)?;
+            None
+        }
+        "discard" => Some(t.rel.clone()),
+        _ => return Err(BAD),
+    };
+    c.execute("DELETE FROM ebook_preview WHERE id=?", [&b.id])?;
+    Ok(remove)
 }

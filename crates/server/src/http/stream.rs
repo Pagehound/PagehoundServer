@@ -9,6 +9,7 @@ enum Access {
     File { login: String, revision: i64 },
     Session(String),
     Browser { login: String, download: bool },
+    NativeOutput { login: String, job: String },
 }
 
 fn resolve(c: &Connection, access: &Access) -> Api<Book> {
@@ -83,6 +84,17 @@ async fn recheck(s: &App, access: Access, item: String) -> Api<()> {
             }
             // Keep an established transfer alive across token rotation. Logout,
             // expiry, disable and grant changes all still end the transfer.
+            Access::NativeOutput{login,job}=>{
+                let ok=c.prepare("SELECT 1 FROM native_devices d JOIN logins l ON l.id=d.login
+                    JOIN effective_permissions p ON p.id=l.user AND p.convert
+                    JOIN users u ON u.id=l.user AND u.download AND u.active
+                    JOIN grants g ON g.user=l.user JOIN items i ON i.library=g.library
+                    JOIN work w ON w.item=i.id AND w.id=?3 AND w.state='ready'
+                    WHERE d.login=?1 AND i.id=?2 AND i.active=1 AND w.kind IN ('m4b','mp3','opus')
+                    AND (w.expires IS NULL OR w.expires>?4) AND l.access_until>?4 AND l.expires>?4")?
+                    .exists(params![login,item,job,now()])?;
+                if !ok{return Err(MISSING)}
+            }
             Access::Browser{login,download}=>{
                 let ok=c.query_row("SELECT EXISTS(SELECT 1 FROM logins l JOIN users u ON u.id=l.user
                     JOIN grants g ON g.user=u.id JOIN items i ON i.library=g.library
@@ -139,6 +151,26 @@ pub(super) async fn browser(
     .await
 }
 
+pub(super) async fn native_output(
+    s: App,
+    h: HeaderMap,
+    method: Method,
+    b: Book,
+    login: String,
+    job: String,
+) -> Api<Response> {
+    serve(
+        s,
+        h,
+        method,
+        b,
+        1,
+        Access::NativeOutput { login, job },
+        false,
+    )
+    .await
+}
+
 async fn serve(
     s: App,
     h: HeaderMap,
@@ -163,7 +195,7 @@ async fn serve(
         .header("x-content-type-options", "nosniff");
     if matches!(
         access,
-        Access::File { .. } | Access::Browser { download: true, .. }
+        Access::File { .. } | Access::Browser { download: true, .. } | Access::NativeOutput { .. }
     ) {
         let extension = match t.mime.as_str() {
             "audio/mp4" if t.filename().to_ascii_lowercase().ends_with(".m4a") => "m4a",

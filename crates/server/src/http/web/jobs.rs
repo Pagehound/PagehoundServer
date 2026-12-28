@@ -10,6 +10,8 @@ use std::{
 };
 mod align;
 mod convert;
+mod management;
+pub(super) use management::{native, native_artifact};
 #[cfg(feature = "speech")]
 pub(crate) mod models;
 #[cfg(feature = "speech")]
@@ -72,7 +74,7 @@ fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
                 ebook = Some(e.id);
             }
             "mp3" | "opus" | "m4b" if access.convert => {
-                if ![48, 64, 96, 128, 192].contains(&f.bitrate) || ![1, 2].contains(&f.channels) {
+                if !BITRATES.contains(&f.bitrate) || ![1, 2].contains(&f.channels) {
                     return Err(BAD);
                 }
                 if f.kind != "m4b" && media::chapters(&b).len() < 2 {
@@ -128,6 +130,8 @@ fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
     }
     Ok(f.key)
 }
+
+const BITRATES: [i64; 5] = [48, 64, 96, 128, 192];
 
 pub(crate) fn start(store: Store) -> Result<()> {
     let c = store.connect()?;
@@ -495,6 +499,37 @@ fn dispatch(c: &mut Connection, s: &Store, index: usize) -> Result<()> {
     Ok(())
 }
 
+fn open_artifact(
+    c: &Connection,
+    u: &User,
+    path: &std::path::Path,
+    key: String,
+    play: bool,
+) -> Api<(Book, bool)> {
+    let (item, kind) = c
+        .query_row(
+            "SELECT item,kind FROM work WHERE id=? AND state='ready' AND ebook IS NULL
+         AND kind IN ('m4b','mp3','opus') AND (expires IS NULL OR expires>?)",
+            params![key, now()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .ok_or(MISSING)?;
+    let mut b = book(c, &u.id, &item)?;
+    let download = kind != "m4b" || !play;
+    if (download && !u.download) || (kind != "m4b" && !rights(c, u)?.convert) {
+        return Err(FORBIDDEN);
+    }
+    let mime = if kind == "m4b" {
+        "audio/mp4"
+    } else {
+        "application/zip"
+    };
+    b.tracks = vec![crate::catalog::Track::output(path, key, mime).map_err(|_| MISSING)?];
+    b.root = path.to_string_lossy().into_owned();
+    Ok((b, download))
+}
+
 pub(super) async fn artifact(
     State(s): State<App>,
     h: HeaderMap,
@@ -503,15 +538,11 @@ pub(super) async fn artifact(
     Query(q): Query<Options>,
 ) -> Api<Response> {
     let path = s.store.0.join("outputs");
-    let (b,login,download)=request(&s,cookie(&h).ok_or(DENIED)?,false,move|c,u,_|{
-        let (item,kind)=c.query_row("SELECT item,kind FROM work WHERE id=? AND state='ready' AND kind!='align' AND (expires IS NULL OR expires>?)",params![key,now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?.ok_or(MISSING)?;
-        let mut b=book(c,&u.id,&item)?;
-        let download=kind!="m4b" || q.view!="play";
-        if (download&&!u.download)||(kind!="m4b"&&!rights(c,u)?.convert){return Err(FORBIDDEN)}
-        b.tracks=vec![crate::catalog::Track::output(&path,key,if kind=="m4b"{"audio/mp4"}else{"application/zip"}).map_err(|_|MISSING)?];
-        b.root=path.to_string_lossy().into_owned();
-        Ok((b,u.login.clone(),download))
-    }).await?;
+    let (b, login, download) = request(&s, cookie(&h).ok_or(DENIED)?, false, move |c, u, _| {
+        let (b, download) = open_artifact(c, u, &path, key, q.view == "play")?;
+        Ok((b, u.login.clone(), download))
+    })
+    .await?;
     stream::browser(s, h, method, b, 1, login, download).await
 }
 

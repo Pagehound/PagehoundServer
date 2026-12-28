@@ -39,6 +39,7 @@ pub(in crate::http) fn routes() -> Router<App> {
         .route("/v1/covers/{id}", get(art))
         .route("/v1/portraits/{id}", get(portrait))
         .layer(DefaultBodyLimit::max(128 * 1024))
+        .merge(manage::routes())
 }
 
 pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
@@ -187,7 +188,9 @@ fn account_info(c: &Connection, u: &User) -> Api<Value> {
     v["install"] = json!(p.install);
     v["convert"] = json!(p.convert);
     v["bookmarkNotes"] = json!(true);
-    v["tools"] = json!(tools::eligible(c, u)?);
+    let native = tools::eligible(c, u)?;
+    v["tools"] = json!(native);
+    v["nativeManage"] = json!(native);
     v["markRead"] = json!(
         c.prepare("SELECT 1 FROM native_finish WHERE user=? AND mark")?
             .exists([&u.id])?
@@ -319,8 +322,10 @@ async fn rotate(State(s): State<App>, Json(f): Json<Refresh>) -> Reply {
     .await
 }
 async fn close(State(s): State<App>, h: HeaderMap) -> Reply {
-    preview_request(&s, &h, true, |c, u| {
+    let app = s.clone();
+    preview_request(&s, &h, true, move |c, u| {
         c.execute("DELETE FROM logins WHERE id=?", [&u.login])?;
+        app.uploads.discard(&u.login);
         Ok(Json(json!({"ok":true})))
     })
     .await

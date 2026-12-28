@@ -5,6 +5,9 @@ use anyhow::{Context, Result, ensure};
 use axum::extract::Multipart;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
+mod management;
+pub(super) use management::{native, native_upload, permit_native};
+
 const MAX: u64 = 8 * 1024 * 1024;
 #[derive(Default)]
 struct Palette {
@@ -261,30 +264,38 @@ async fn permit(s: &App, h: &HeaderMap, csrf: &str) -> Api<String> {
     .await?;
     Ok(raw)
 }
+fn stage(c: &Connection, u: &User, p: &Palette) -> Api<String> {
+    permit_native(c, u)?;
+    let nonce = id();
+    c.execute(
+        "INSERT OR REPLACE INTO theme_preview VALUES(?,?,?,?,?,?,?)",
+        params![
+            u.id,
+            nonce,
+            p.name,
+            p.source,
+            p.light,
+            p.dark,
+            now() + 900000
+        ],
+    )?;
+    Ok(nonce)
+}
+
+fn results(q: &str) -> Result<Value> {
+    let query = enc(q);
+    Ok(serde_json::from_slice(&metadata::fetch(
+        &format!("https://open-vsx.org/api/-/search?category=Themes&size=20&query={query}"),
+        2097152,
+        0,
+    )?)?)
+}
+
 async fn preview(s: &App, raw: String, result: Result<Palette>) -> Api<Response> {
     let Ok(p) = result else {
         return Ok(Redirect::to("/themes?notice=error").into_response());
     };
-    let nonce = request(s, raw, true, move |c, u, _| {
-        if !settings::install(c, u)? {
-            return Err(FORBIDDEN);
-        }
-        let nonce = id();
-        c.execute(
-            "INSERT OR REPLACE INTO theme_preview VALUES(?,?,?,?,?,?,?)",
-            params![
-                u.id,
-                nonce,
-                p.name,
-                p.source,
-                p.light,
-                p.dark,
-                now() + 900000
-            ],
-        )?;
-        Ok(nonce)
-    })
-    .await?;
+    let nonce = request(s, raw, true, move |c, u, _| stage(c, u, &p)).await?;
     Ok(Redirect::to(&format!("/themes?job={nonce}")).into_response())
 }
 pub(super) async fn search(
@@ -298,14 +309,10 @@ pub(super) async fn search(
         if q.len() > 240 {
             return Err(BAD);
         }
-        let query = enc(q);
-        let entries = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let query = q.clone();
+        let entries = tokio::task::spawn_blocking(move || {
             let _gate = gate;
-            Ok(serde_json::from_slice(&metadata::fetch(
-                &format!("https://open-vsx.org/api/-/search?category=Themes&size=20&query={query}"),
-                2097152,
-                0,
-            )?)?)
+            results(&query)
         })
         .await
         .map_err(|_| BUSY)?;
@@ -373,6 +380,25 @@ pub(super) async fn upload(
     .map_err(|_| BAD)?;
     preview(&s, raw, result).await
 }
+fn install(c: &Connection, u: &User, nonce: &str) -> Api<&'static str> {
+    permit_native(c, u)?;
+    if c.query_row("SELECT count(*) FROM palettes", [], |r| r.get::<_, i64>(0))? >= 100 {
+        return Err(BUSY);
+    }
+    if !c
+        .prepare("SELECT 1 FROM theme_preview WHERE user=? AND nonce=? AND expires>?")?
+        .exists(params![u.id, nonce, now()])?
+    {
+        return Ok("expired");
+    }
+    let inserted=c.execute("INSERT OR IGNORE INTO palettes SELECT nonce,name,light,dark,source FROM theme_preview WHERE user=? AND nonce=? AND expires>?",params![u.id,nonce,now()])?;
+    c.execute(
+        "DELETE FROM theme_preview WHERE user=? AND nonce=?",
+        params![u.id, nonce],
+    )?;
+    Ok(if inserted == 1 { "ok" } else { "duplicate" })
+}
+
 #[derive(Deserialize)]
 pub(super) struct Confirm {
     csrf: String,
@@ -384,14 +410,7 @@ pub(super) async fn confirm(
     Form(f): Form<Confirm>,
 ) -> Api<Response> {
     let raw = validate(&s, &h, &f.csrf)?;
-    let ok=request(&s,raw,true,move|c,u,_|{
-        if !settings::install(c,u)?{return Err(FORBIDDEN)}
-        if c.query_row("SELECT count(*) FROM palettes",[],|r|r.get::<_,i64>(0))?>=100{return Err(BUSY)}
-        if !c.prepare("SELECT 1 FROM theme_preview WHERE user=? AND nonce=? AND expires>?")?.exists(params![u.id,f.nonce,now()])?{return Ok("expired")}
-        let inserted=c.execute("INSERT OR IGNORE INTO palettes SELECT nonce,name,light,dark,source FROM theme_preview WHERE user=? AND nonce=? AND expires>?",params![u.id,f.nonce,now()])?;
-        c.execute("DELETE FROM theme_preview WHERE user=? AND nonce=?",params![u.id,f.nonce])?;
-        Ok(if inserted==1{"ok"}else{"duplicate"})
-    }).await?;
+    let ok = request(&s, raw, true, move |c, u, _| install(c, u, &f.nonce)).await?;
     Ok(Redirect::to(if ok == "expired" {
         "/themes?notice=error"
     } else if ok == "ok" {

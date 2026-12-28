@@ -3,6 +3,9 @@ use super::*;
 use std::collections::HashMap;
 type Fields = HashMap<String, String>;
 
+mod management;
+pub(super) use management::{native, sections};
+
 pub(super) struct Rights {
     pub invite: bool,
     pub upload: bool,
@@ -216,6 +219,20 @@ fn apply(c: &Connection, u: &User, f: &Fields, hash: Option<String>) -> Api<()> 
     }
     Ok(())
 }
+async fn password_hash(s: &App, pass: String) -> Api<String> {
+    if !(12..=1024).contains(&pass.len()) {
+        return Err(BAD);
+    }
+    let permit = s.logins.clone().try_acquire_owned().map_err(|_| BUSY)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        hash_password(&pass)
+    })
+    .await
+    .map_err(|_| BUSY)?
+    .map_err(|_| BUSY)
+}
+
 pub(super) async fn save(
     State(s): State<App>,
     h: HeaderMap,
@@ -246,24 +263,18 @@ pub(super) async fn save(
     .await?;
     let problem = |e, msg: &str| problem(e, msg, back);
     let hash = if create || reset {
-        if !(12..=1024).contains(&pass.len()) {
-            return Ok(problem(BAD, "Use a password between 12 and 1,024 bytes."));
+        match password_hash(&s, pass).await {
+            Ok(hash) => Some(hash),
+            Err(Error(Code::BAD_REQUEST)) => {
+                return Ok(problem(BAD, "Use a password between 12 and 1,024 bytes."));
+            }
+            Err(e) => {
+                return Ok(problem(
+                    e,
+                    "Sign-ins are busy. Please try again in a moment.",
+                ));
+            }
         }
-        let Ok(permit) = s.logins.clone().try_acquire_owned() else {
-            return Ok(problem(
-                BUSY,
-                "Sign-ins are busy. Please try again in a moment.",
-            ));
-        };
-        Some(
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                hash_password(&pass)
-            })
-            .await
-            .map_err(|_| BUSY)?
-            .map_err(|_| BUSY)?,
-        )
     } else {
         None
     };
@@ -311,15 +322,18 @@ const ROLES: [(&str, &str); 5] = [
     ("guest", "Guest"),
     ("root", "Owner"),
 ];
-fn access_fields(c: &Connection, u: &User, key: &str, a: Option<&Account>) -> Api<Markup> {
-    let own = a.is_some_and(|a| a.id == u.id);
-    let role = a.map_or("user", |a| a.role.as_str());
-    let mut libs=c.prepare("SELECT id,name FROM libraries WHERE ?1 OR id IN (SELECT library FROM grants WHERE user=?2) ORDER BY name COLLATE NOCASE")?;
-    let libs = libs
+fn libraries(c: &Connection, u: &User) -> Api<Vec<(String, String)>> {
+    let mut libs=c.prepare("SELECT id,name FROM libraries WHERE ?1 OR id IN (SELECT library FROM grants WHERE user=?2) ORDER BY name COLLATE NOCASE, id")?;
+    Ok(libs
         .query_map(params![admin(u), u.id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?)
+}
+fn access_fields(c: &Connection, u: &User, key: &str, a: Option<&Account>) -> Api<Markup> {
+    let own = a.is_some_and(|a| a.id == u.id);
+    let role = a.map_or("user", |a| a.role.as_str());
+    let libs = libraries(c, u)?;
     let yes = |k| setting(c, k, "no").map(|s| s == "yes");
     let defaults = [
         [

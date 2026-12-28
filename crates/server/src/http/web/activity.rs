@@ -1,17 +1,17 @@
 use super::*;
 use view::{cover, length};
 
-pub(super) fn convert(c: &Connection, u: &User, b: &Book, key: &str, q: &Options) -> Api<Markup> {
-    if b.kind != "audio" || !rights(c, u)?.convert {
-        return Err(FORBIDDEN);
-    }
-    let chapters = media::chapters(b);
-    let fmt = if q.format.is_empty() {
+pub(super) fn defaults(
+    c: &Connection,
+    chapters: usize,
+    preferred: &str,
+) -> Api<(String, String, String)> {
+    let fmt = if preferred.is_empty() {
         setting(c, "format", "m4b")?
     } else {
-        q.format.clone()
+        preferred.to_owned()
     };
-    let format = if chapters.len() < 2 || !matches!(fmt.as_str(), "mp3" | "opus") {
+    let format = if chapters < 2 || !matches!(fmt.as_str(), "mp3" | "opus") {
         "m4b"
     } else {
         &fmt
@@ -26,6 +26,16 @@ pub(super) fn convert(c: &Connection, u: &User, b: &Book, key: &str, q: &Options
         },
     )?;
     let days = setting(c, "zip", "7")?;
+    Ok((format.to_owned(), kbps, days))
+}
+
+pub(super) fn convert(c: &Connection, u: &User, b: &Book, key: &str, q: &Options) -> Api<Markup> {
+    if b.kind != "audio" || !rights(c, u)?.convert {
+        return Err(FORBIDDEN);
+    }
+    let chapters = media::chapters(b);
+    let (format, kbps, days) = defaults(c, chapters.len(), &q.format)?;
+    let format = format.as_str();
     Ok(html! {section.panel{
         a.back href=(format!("/book/{}",b.id)){(b.title)}
         h1{"Convert audio"}
@@ -165,7 +175,7 @@ pub(super) fn status(c: &Connection, u: &User, b: &Book, key: &str, q: &Options)
         }
     })
 }
-fn label<'a>(state: &'a str, kind: &str) -> &'a str {
+pub(super) fn label<'a>(state: &'a str, kind: &str) -> &'a str {
     match state {
         "running" if kind == "align" => "Matching narration",
         "running" => "Converting audio",
@@ -200,8 +210,9 @@ pub(super) fn editions(c: &Connection, u: &User, b: &Book, key: &str) -> Api<Mar
 }
 // Browser and app must agree on visible jobs, including which pair is current.
 pub(super) fn visible_jobs(c: &Connection) -> Api<rusqlite::Statement<'_>> {
-    Ok(c.prepare("SELECT w.id,w.item,w.kind,w.state,w.progress,w.note,w.processor,w.seconds,w.bitrate,w.ebook,w.cursor,w.expires,w.updated
-      FROM work w JOIN items i ON i.id=w.item JOIN grants g ON g.library=i.library AND g.user=?1 WHERE i.active=1
+    Ok(c.prepare("SELECT w.id,w.item,w.kind,w.state,w.progress,w.note,w.processor,w.seconds,w.bitrate,w.ebook,w.cursor,w.expires,w.updated,w.claim,w.channels,
+      substr(i.title,1,240) AS title
+      FROM work w JOIN editions i ON i.id=w.item JOIN grants g ON g.library=i.library AND g.user=?1 WHERE i.active=1
       AND (w.ebook IS NULL OR EXISTS(SELECT 1 FROM joined_books j WHERE j.user=?1 AND j.audio=w.item AND j.ebook=w.ebook))
       AND (?2='' OR w.id=?2)
       AND (?2!='' OR w.kind!='align' OR w.id=(SELECT x.id FROM work x WHERE x.item=w.item AND x.ebook=w.ebook AND x.kind='align' ORDER BY x.updated DESC,x.rowid DESC LIMIT 1))

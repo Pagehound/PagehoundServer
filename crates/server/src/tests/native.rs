@@ -1,6 +1,10 @@
 use super::*;
 
+mod art_meta;
+mod conversions;
 mod library;
+mod manage;
+mod management;
 mod tools;
 
 async fn sign_in(app: &Router, name: &str) -> Value {

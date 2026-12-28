@@ -5,6 +5,7 @@ use crate::{
     catalog::{self, Track},
     storage::uploads as files,
 };
+use axum::{Extension, extract::FromRequestParts, http::request::Parts};
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -95,15 +96,39 @@ pub(in crate::http) fn sweep(s: &App) {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             let Some(s) = weak.upgrade() else { break };
-            let copy = s.clone();
-            let _=s.run(move|c|{
-                let mut st=c.prepare("SELECT 1 FROM logins l JOIN effective_permissions p ON p.id=l.user JOIN grants g ON g.user=l.user WHERE l.id=?1 AND l.expires>?2 AND l.access_until>?2 AND g.library=?3 AND p.upload")?;
-                copy.uploads.0.lock().map_err(|_|BUSY)?.retain(|_,s|s.touched.elapsed()<IDLE&&st.exists(params![s.login,now(),s.library]).unwrap_or(true));
-                Ok(())
-            }).await;
+            prune(&s).await;
         }
     });
 }
+
+// Access tokens rotate hourly. Drafts belong to the device login, so a refresh
+// must not lose an upload. Each operation still requires unexpired access.
+fn retain_live(c: &Connection, drafts: &mut HashMap<String, Slot>) -> Api<()> {
+    let mut st = c.prepare(
+        "SELECT 1 FROM logins l JOIN effective_permissions p ON p.id=l.user
+         JOIN grants g ON g.user=l.user JOIN users u ON u.id=l.user
+         WHERE l.id=?1 AND l.expires>?2 AND g.library=?3 AND p.upload AND u.active
+         AND (l.access_until>?2 OR EXISTS(SELECT 1 FROM native_devices WHERE login=l.id))",
+    )?;
+    drafts.retain(|_, slot| {
+        slot.touched.elapsed() < IDLE
+            && st
+                .exists(params![slot.login, now(), slot.library])
+                .unwrap_or(true)
+    });
+    Ok(())
+}
+
+pub(super) async fn prune(s: &App) {
+    let app = s.clone();
+    let _ = s
+        .run(move |c| {
+            let mut drafts = app.uploads.0.lock().map_err(|_| BUSY)?;
+            retain_live(c, &mut drafts)
+        })
+        .await;
+}
+
 fn allow(c: &Connection, u: &User, lib: &str) -> Api<()> {
     if !rights(c, u)?.upload
         || !c
@@ -114,72 +139,113 @@ fn allow(c: &Connection, u: &User, lib: &str) -> Api<()> {
     }
     Ok(())
 }
-fn session(s: &App, h: &HeaderMap) -> Api<String> {
-    validate(
-        s,
-        h,
-        h.get("x-pagehound-csrf")
-            .and_then(|v| v.to_str().ok())
-            .ok_or(FORBIDDEN)?,
-    )
+// This extension is installed on the native router only. The choice of
+// authentication method never comes from request headers or form fields.
+#[derive(Clone)]
+struct DeviceRoute;
+pub(super) fn native_routes(limit: usize) -> Router<App> {
+    Router::new()
+        .route("/v1/uploads", post(begin))
+        .route("/v1/uploads/{id}/check", post(check))
+        .route("/v1/uploads/{id}/publish", post(publish))
+        .route("/v1/uploads/{id}/cancel", post(cancel))
+        .layer(DefaultBodyLimit::max(limit))
+        .route(
+            "/v1/uploads/{id}/chunk/{offset}",
+            post(chunk).layer(DefaultBodyLimit::max(CHUNK)),
+        )
+        .layer(Extension(DeviceRoute))
 }
-pub(super) async fn begin(State(s): State<App>, h: HeaderMap, Json(m): Json<Manifest>) -> Reply {
-    let raw = session(&s, &h)?;
+
+pub(super) enum Session {
+    Browser(String),
+    Device(HeaderMap),
+}
+impl FromRequestParts<App> for Session {
+    type Rejection = Error;
+    async fn from_request_parts(parts: &mut Parts, s: &App) -> Api<Self> {
+        let h = &parts.headers;
+        if parts.extensions.get::<DeviceRoute>().is_some() {
+            bearer(h)?;
+            return Ok(Self::Device(h.clone()));
+        }
+        let key = h
+            .get("x-pagehound-csrf")
+            .and_then(|v| v.to_str().ok())
+            .ok_or(FORBIDDEN)?;
+        Ok(Self::Browser(validate(s, h, key)?))
+    }
+}
+impl Session {
+    async fn read<T: Send + 'static>(
+        &self,
+        s: &App,
+        work: impl FnOnce(&Connection, &User) -> Api<T> + Send + 'static,
+    ) -> Api<T> {
+        match self {
+            Self::Browser(raw) => request(s, raw.clone(), false, move |c, u, _| work(c, u)).await,
+            Self::Device(h) => manage::request(s, h, false, work).await,
+        }
+    }
+}
+pub(super) async fn begin(
+    State(s): State<App>,
+    session: Session,
+    Json(m): Json<Manifest>,
+) -> Reply {
     let a = s.clone();
-    request(&s, raw, false, move |c, u, _| {
-        allow(c, u, &m.library)?;
-        let size = m.size()?;
-        let mut map = a.uploads.0.lock().map_err(|_| BUSY)?;
-        let mut live =
-            c.prepare("SELECT 1 FROM logins WHERE id=?1 AND expires>?2 AND access_until>?2")?;
-        map.retain(|_, slot| {
-            slot.touched.elapsed() < IDLE && live.exists(params![slot.login, now()]).unwrap_or(true)
-        });
-        if map.len() >= 4 || map.values().any(|s| s.user == u.id) {
-            return Err(BUSY);
-        }
-        let pending: u64 = map.values().map(|s| s.reserved).sum();
-        if pending + size > files::space(&a.store.0).map_err(|_| FULL)? {
-            return Err(FULL);
-        }
-        let key = id();
-        let dir = files::stage(&a.store).map_err(|_| FULL)?;
-        let lock = File::open(dir.path()).map_err(|_| FULL)?;
-        lock.try_lock().map_err(|_| BUSY)?;
-        File::create_new(dir.path().join(".pending")).map_err(|_| FULL)?;
-        map.insert(
-            key.clone(),
-            Slot {
-                user: u.id.clone(),
-                login: u.login.clone(),
-                library: m.library.clone(),
-                touched: Instant::now(),
-                reserved: size,
-                draft: Arc::new(Mutex::new(Draft {
-                    manifest: m,
-                    _lock: lock,
-                    dir: Some(dir),
-                    written: 0,
-                    index: 0,
-                    offset: 0,
-                    tracks: vec![],
-                })),
-            },
-        );
-        Ok(Json(json!({"id":key})))
-    })
-    .await
+    session
+        .read(&s, move |c, u| {
+            allow(c, u, &m.library)?;
+            let size = m.size()?;
+            let mut map = a.uploads.0.lock().map_err(|_| BUSY)?;
+            retain_live(c, &mut map)?;
+            if map.len() >= 4 || map.values().any(|s| s.user == u.id) {
+                return Err(BUSY);
+            }
+            let pending: u64 = map.values().map(|s| s.reserved).sum();
+            if pending + size > files::space(&a.store.0).map_err(|_| FULL)? {
+                return Err(FULL);
+            }
+            let key = id();
+            let dir = files::stage(&a.store).map_err(|_| FULL)?;
+            let lock = File::open(dir.path()).map_err(|_| FULL)?;
+            lock.try_lock().map_err(|_| BUSY)?;
+            File::create_new(dir.path().join(".pending")).map_err(|_| FULL)?;
+            map.insert(
+                key.clone(),
+                Slot {
+                    user: u.id.clone(),
+                    login: u.login.clone(),
+                    library: m.library.clone(),
+                    touched: Instant::now(),
+                    reserved: size,
+                    draft: Arc::new(Mutex::new(Draft {
+                        manifest: m,
+                        _lock: lock,
+                        dir: Some(dir),
+                        written: 0,
+                        index: 0,
+                        offset: 0,
+                        tracks: vec![],
+                    })),
+                },
+            );
+            Ok(Json(json!({"id":key})))
+        })
+        .await
 }
 pub(super) async fn chunk(
     State(s): State<App>,
-    h: HeaderMap,
+    session: Session,
     Path((key, offset)): Path<(String, u64)>,
     bytes: axum::body::Bytes,
 ) -> Api<Code> {
-    let raw = session(&s, &h)?;
     let a = s.clone();
     let lookup = key.clone();
-    let slot = request(&s, raw, false, move |c, u, _| a.uploads.get(&lookup, u, c)).await?;
+    let slot = session
+        .read(&s, move |c, u| a.uploads.get(&lookup, u, c))
+        .await?;
     tokio::task::spawn_blocking(move || {
         let mut d = slot.try_lock().map_err(|_| BUSY)?;
         let part = d.manifest.files.get(d.index).ok_or(CONFLICT)?;
@@ -221,14 +287,16 @@ pub(super) async fn chunk(
     .await
     .map_err(|_| BUSY)?
 }
-pub(super) async fn check(State(s): State<App>, h: HeaderMap, Path(key): Path<String>) -> Reply {
-    let raw = session(&s, &h)?;
+pub(super) async fn check(
+    State(s): State<App>,
+    session: Session,
+    Path(key): Path<String>,
+) -> Reply {
     let a = s.clone();
     let lookup = key.clone();
-    let slot = request(&s, raw.clone(), false, move |c, u, _| {
-        a.uploads.get(&lookup, u, c)
-    })
-    .await?;
+    let slot = session
+        .read(&s, move |c, u| a.uploads.get(&lookup, u, c))
+        .await?;
     let permit = s
         .inspections
         .clone()
@@ -241,7 +309,7 @@ pub(super) async fn check(State(s): State<App>, h: HeaderMap, Path(key): Path<St
     .await
     .map_err(|_| INVALID)??;
     let a = s.clone();
-    request(&s,raw,false,move|c,u,_|{
+    session.read(&s,move|c,u|{
         let slot=a.uploads.get(&key,u,c)?;
         let d=slot.try_lock().map_err(|_|BUSY)?;
         let first=d.tracks.first().ok_or(CONFLICT)?;
@@ -316,16 +384,24 @@ pub(super) struct Info {
 }
 pub(super) async fn publish(
     State(s): State<App>,
-    h: HeaderMap,
+    session: Session,
     Path(key): Path<String>,
     Json(info): Json<Info>,
 ) -> Reply {
-    let raw = session(&s, &h)?;
     let a = s.clone();
     s.run(move |c| {
-        tools::renew(c, &raw)?;
+        let token = match &session {
+            Session::Browser(raw) => {
+                tools::renew(c, raw)?;
+                access(raw)
+            }
+            Session::Device(h) => bearer(h)?,
+        };
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let u = authenticate(&tx, &access(&raw))?;
+        let u = authenticate(&tx, &token)?;
+        if matches!(session, Session::Device(_)) && !tools::eligible(&tx, &u)? {
+            return Err(FORBIDDEN);
+        }
         let slot = a.uploads.get(&key, &u, &tx)?;
         let mut d = slot.try_lock().map_err(|_| BUSY)?;
         let title = info.title.trim();
@@ -392,20 +468,20 @@ pub(super) async fn publish(
 }
 pub(super) async fn cancel(
     State(s): State<App>,
-    h: HeaderMap,
+    session: Session,
     Path(key): Path<String>,
 ) -> Api<Code> {
-    let raw = session(&s, &h)?;
     let a = s.clone();
-    request(&s, raw, false, move |_, u, _| {
-        let mut map = a.uploads.0.lock().map_err(|_| BUSY)?;
-        if map.get(&key).is_none_or(|s| s.login != u.login) {
-            return Err(MISSING);
-        }
-        map.remove(&key);
-        Ok(Code::NO_CONTENT)
-    })
-    .await
+    session
+        .read(&s, move |_, u| {
+            let mut map = a.uploads.0.lock().map_err(|_| BUSY)?;
+            if map.get(&key).is_none_or(|s| s.login != u.login) {
+                return Err(MISSING);
+            }
+            map.remove(&key);
+            Ok(Code::NO_CONTENT)
+        })
+        .await
 }
 pub(super) fn page(c: &Connection, u: &User, key: &str) -> Api<Markup> {
     if !rights(c, u)?.upload {

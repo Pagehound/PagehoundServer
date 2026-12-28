@@ -18,6 +18,7 @@ mod editions;
 mod handoff;
 mod import;
 pub(crate) mod jobs;
+mod manage;
 mod members;
 mod metadata;
 pub(crate) mod native;

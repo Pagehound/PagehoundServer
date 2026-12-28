@@ -4,6 +4,9 @@ use super::*;
 use axum::extract::Multipart;
 use std::collections::VecDeque;
 
+mod management;
+pub(super) use management::{native, native_image, native_upload};
+
 #[derive(Clone, PartialEq)]
 struct Target {
     kind: String,
@@ -108,8 +111,8 @@ struct Preview {
 #[derive(Default)]
 pub(crate) struct Previews(Mutex<VecDeque<Preview>>);
 impl Previews {
-    fn insert(&self, u: &User, t: &Target, jpeg: Vec<u8>) -> String {
-        let mut queue = self.0.lock().unwrap();
+    fn insert(&self, u: &User, t: &Target, jpeg: Vec<u8>) -> Api<String> {
+        let mut queue = self.0.lock().map_err(|_| BUSY)?;
         while queue.len() >= 48 {
             queue.pop_front();
         }
@@ -121,10 +124,10 @@ impl Previews {
             nonce: nonce.clone(),
             jpeg,
         });
-        nonce
+        Ok(nonce)
     }
     fn get(&self, u: &User, nonce: &str) -> Api<(Target, Vec<u8>)> {
-        let queue = self.0.lock().unwrap();
+        let queue = self.0.lock().map_err(|_| BUSY)?;
         let p = queue
             .iter()
             .find(|p| {
@@ -304,84 +307,95 @@ pub(super) async fn search(
         Ok(subject(c, u, &f.kind, &f.item)?.target)
     })
     .await?;
-    let q = f.query.trim().to_owned();
+    let query = validate_search(&t, &f.source, &f.query)?;
+    let mut results = Results {
+        query: query.clone(),
+        source: f.source.clone(),
+        ..Results::default()
+    };
+    match choices(&s, f.source, query).await {
+        Ok(photos) if photos.is_empty() => {
+            results.message = "No images found. Try a different search or upload an image.".into()
+        }
+        Ok(photos) => results.photos = photos,
+        Err(Error(Code::BAD_GATEWAY)) => {
+            results.message = "Couldn’t reach the catalog. Try again or upload an image.".into()
+        }
+        Err(Error(Code::TOO_MANY_REQUESTS)) => {
+            results.message = "Another lookup is running. Try again in a moment.".into()
+        }
+        Err(e) => return Err(e),
+    }
+    present(s, raw, t, results).await
+}
+
+fn validate_search(t: &Target, source: &str, query: &str) -> Api<String> {
+    let q = query.trim();
     if q.is_empty()
         || q.len() > 512
         || !(if t.portrait() {
-            f.source == "author"
+            source == "author"
         } else {
-            matches!(f.source.as_str(), "open" | "audible")
+            matches!(source, "open" | "audible")
         })
     {
         return Err(BAD);
     }
-    let mut results = Results {
-        query: q.clone(),
-        source: f.source.clone(),
-        ..Results::default()
-    };
-    let Ok(gate) = s.provider.clone().try_acquire_owned() else {
-        results.message = "Another lookup is running. Try again in a moment.".into();
-        return present(s, raw, t, results).await;
-    };
+    Ok(q.to_owned())
+}
+
+async fn choices(s: &App, source: String, query: String) -> Api<Vec<Choice>> {
+    let gate = s.provider.clone().try_acquire_owned().map_err(|_| BUSY)?;
     // Blocking fetches can outlive the request if the client navigates away.
     let gate = Arc::new(gate);
     let permit = gate.clone();
     let list = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        lookup(&f.source, &q)
+        lookup(&source, &query)
     })
     .await
-    .map_err(|_| BUSY)?;
-    if let Ok(list) = list {
-        let mut seen = std::collections::HashSet::new();
-        let mut work = tokio::task::JoinSet::new();
-        let slots = Arc::new(Semaphore::new(3));
-        for (i, photo) in list
-            .into_iter()
-            .filter(|p| seen.insert(p.url.clone()))
-            .take(8)
-            .enumerate()
-        {
-            let limit = slots.clone();
-            let hold = gate.clone();
-            work.spawn(async move {
-                let permit = limit.acquire_owned().await.ok()?;
-                tokio::task::spawn_blocking(move || {
-                    let _hold = hold;
-                    let _permit = permit;
-                    let bytes = metadata::fetch(&photo.url, MAX as u64, photo.redirects).ok()?;
-                    let jpeg = media::thumbnail(bytes).ok()?;
-                    Some((
-                        i,
-                        Choice {
-                            name: photo.name,
-                            detail: photo.detail,
-                            jpeg,
-                        },
-                    ))
-                })
-                .await
-                .ok()?
-            });
-        }
-        let mut found = vec![];
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(14);
-        while let Ok(Some(next)) = tokio::time::timeout_at(deadline, work.join_next()).await {
-            if let Ok(Some(photo)) = next {
-                found.push(photo)
-            }
-        }
-        found.sort_by_key(|(i, _)| *i);
-        results.photos = found.into_iter().map(|(_, p)| p).collect();
-        if results.photos.is_empty() {
-            results.message = "No images found. Try a different search or upload an image.".into()
-        }
-    } else {
-        results.message = "Couldn’t reach the catalog. Try again or upload an image.".into()
+    .map_err(|_| BUSY)?
+    .map_err(|_| Error(Code::BAD_GATEWAY))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut work = tokio::task::JoinSet::new();
+    let slots = Arc::new(Semaphore::new(3));
+    for (i, photo) in list
+        .into_iter()
+        .filter(|p| seen.insert(p.url.clone()))
+        .take(8)
+        .enumerate()
+    {
+        let limit = slots.clone();
+        let hold = gate.clone();
+        work.spawn(async move {
+            let permit = limit.acquire_owned().await.ok()?;
+            tokio::task::spawn_blocking(move || {
+                let _hold = hold;
+                let _permit = permit;
+                let bytes = metadata::fetch(&photo.url, MAX as u64, photo.redirects).ok()?;
+                let jpeg = media::thumbnail(bytes).ok()?;
+                Some((
+                    i,
+                    Choice {
+                        name: photo.name,
+                        detail: photo.detail,
+                        jpeg,
+                    },
+                ))
+            })
+            .await
+            .ok()?
+        });
     }
-    drop(gate);
-    present(s, raw, t, results).await
+    let mut found = vec![];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(14);
+    while let Ok(Some(next)) = tokio::time::timeout_at(deadline, work.join_next()).await {
+        if let Ok(Some(photo)) = next {
+            found.push(photo)
+        }
+    }
+    found.sort_by_key(|(i, _)| *i);
+    Ok(found.into_iter().map(|(_, p)| p).collect())
 }
 
 pub(super) async fn upload(
@@ -440,13 +454,13 @@ async fn present(s: App, raw: String, t: Target, results: Results) -> Api<Respon
             .photos
             .into_iter()
             .map(|choice| {
-                (
-                    state.previews.insert(u, &t, choice.jpeg),
+                Ok((
+                    state.previews.insert(u, &t, choice.jpeg)?,
                     choice.name,
                     choice.detail,
-                )
+                ))
             })
-            .collect();
+            .collect::<Api<Vec<_>>>()?;
         let body = render(
             key,
             b,

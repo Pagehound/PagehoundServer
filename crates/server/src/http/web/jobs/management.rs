@@ -1,0 +1,319 @@
+//! Native controls use the same jobs, grants and transitions as the browser.
+use super::*;
+
+pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Command) -> Reply {
+    manage::request(&s, &h, !f.action.is_empty(), move |c, u| {
+        match (f.area.as_str(), f.action.as_str()) {
+            ("convert", "" | "start") => conversion(c, u, &f),
+            ("activity", "") => list(c, u),
+            ("activity", "pause" | "resume" | "cancel" | "discard") => control(c, u, &f),
+            _ => Err(BAD),
+        }
+    })
+    .await
+}
+
+pub(in crate::http::web) async fn native_artifact(
+    State(s): State<App>,
+    h: HeaderMap,
+    method: Method,
+    Path(key): Path<String>,
+) -> Api<Response> {
+    let path = s.store.0.join("outputs");
+    let (b, login, job) = manage::request(&s, &h, false, move |c, u| {
+        if !u.download || !rights(c, u)?.convert {
+            return Err(FORBIDDEN);
+        }
+        let (b, _) = open_artifact(c, u, &path, key.clone(), false)?;
+        Ok((b, u.login.clone(), key))
+    })
+    .await?;
+    stream::native_output(s, h, method, b, login, job).await
+}
+
+fn conversion(c: &Connection, u: &User, f: &manage::Command) -> Reply {
+    if !u.download || !rights(c, u)?.convert {
+        return Err(FORBIDDEN);
+    }
+    let b = book(c, &u.id, &f.id)?;
+    if b.kind != "audio" {
+        return Err(BAD);
+    }
+    let count = media::chapters(&b).len();
+    let (format, kbps, days) = activity::defaults(c, count, "")?;
+    // Starting a new job invalidates the form even after that job finishes.
+    let latest: Option<String> = c
+        .query_row(
+            "SELECT id FROM work WHERE item=? AND kind!='align' ORDER BY rowid DESC LIMIT 1",
+            [&b.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let revision = digest(
+        &json!([
+            b.id,
+            crate::catalog::recording(&b.tracks),
+            b.title,
+            b.author,
+            count,
+            format,
+            kbps,
+            days,
+            latest
+        ])
+        .to_string(),
+    );
+    if f.action == "start" {
+        f.only(&["format", "bitrate", "channels"])?;
+        f.check(&revision)?;
+        let kind = f.get("format");
+        if !matches!(kind, "m4b" | "opus" | "mp3") {
+            return Err(BAD);
+        }
+        let choice = |name: &str| {
+            let raw = f.get(name);
+            raw.parse::<i64>()
+                .ok()
+                .filter(|n| n.to_string() == raw)
+                .ok_or(BAD)
+        };
+        apply(
+            c,
+            u,
+            CommandForm {
+                op: "start".into(),
+                item: b.id,
+                kind: kind.into(),
+                bitrate: choice("bitrate")?,
+                channels: choice("channels")?,
+                ..Default::default()
+            },
+        )?;
+        return Ok(manage::changed(
+            "Conversion queued. Check Activity for progress.",
+        ));
+    }
+
+    let mut formats = vec![json!({"value":"m4b","label":"M4B audiobook"})];
+    let note = if count > 1 {
+        formats.push(json!({"value":"mp3","label":"MP3 chapters (ZIP)"}));
+        formats.push(json!({"value":"opus","label":"Opus chapters (ZIP)"}));
+        let unit = if days == "1" { "day" } else { "days" };
+        format!("Download chapter ZIP files within {days} {unit}.")
+    } else {
+        "Chapter exports need at least two chapters.".to_owned()
+    };
+    let rates = BITRATES.map(|n| json!({"value":n.to_string(),"label":format!("{n} kbps")}));
+    let fields = json!([
+        {"key":"format","kind":"choice","label":"Format","value":format,"choices":formats},
+        {"key":"bitrate","kind":"choice","label":"Bitrate","value":kbps,"choices":rates},
+        {"key":"channels","kind":"choice","label":"Channels","value":"2","choices":[
+            {"value":"2","label":"Stereo"},{"value":"1","label":"Mono"}]}
+    ]);
+    let chapters = if count == 1 { "chapter" } else { "chapters" };
+    let mut sections = vec![json!({
+        "title":b.title.chars().take(240).collect::<String>(),
+        "detail":format!("{count} {chapters} · {}. {note}",view::length(b.duration())),
+        "actions":[{"id":"start","label":"Convert audio","fields":fields,
+            "confirmation":"Create an audio copy? The original, listening progress and bookmarks will stay in place."}]
+    })];
+    // Activity shows only the latest 80 jobs across all books. Retained
+    // editions remain downloadable from this book regardless of their age.
+    let mut st = c.prepare(
+        "SELECT id,kind,bitrate,channels FROM work WHERE item=? AND state='ready'
+         AND kind IN ('m4b','mp3','opus') AND ebook IS NULL AND (expires IS NULL OR expires>?)
+         ORDER BY updated DESC,rowid DESC",
+    )?;
+    let mut rows = st.query(params![b.id, now()])?;
+    while let Some(r) = rows.next()? {
+        let kind = r.get::<_, String>("kind")?;
+        sections.push(json!({
+            "title":audio_label(r,&kind)?, "output":r.get::<_,String>("id")?,
+            "format":kind, "actions":[]
+        }));
+    }
+    Ok(Json(
+        json!({"title":"Convert audio","revision":revision,"changed":false,"sections":sections}),
+    ))
+}
+
+fn audio_label(r: &rusqlite::Row<'_>, kind: &str) -> Api<String> {
+    let kbps = r.get::<_, i64>("bitrate")?;
+    let channels = if r.get::<_, i64>("channels")? == 1 {
+        "Mono"
+    } else {
+        "Stereo"
+    };
+    Ok(format!(
+        "{} · {kbps} kbps · {channels}",
+        kind.to_uppercase()
+    ))
+}
+
+// Keep controls valid while a worker reports progress. A new worker claim,
+// pause, retry, cancellation or replacement invalidates the previous form.
+fn job_revision(r: &rusqlite::Row<'_>) -> Api<String> {
+    let state = r.get::<_, String>("state")?;
+    let stamp = if state == "running" {
+        0
+    } else {
+        r.get::<_, i64>("updated")?
+    };
+    Ok(digest(
+        &json!([
+            r.get::<_, String>("id")?,
+            r.get::<_, String>("item")?,
+            r.get::<_, String>("kind")?,
+            r.get::<_, Option<String>>("ebook")?,
+            state,
+            stamp,
+            r.get::<_, String>("claim")?,
+            r.get::<_, Option<i64>>("expires")?
+        ])
+        .to_string(),
+    ))
+}
+
+fn list(c: &Connection, u: &User) -> Reply {
+    let access = rights(c, u)?;
+    let convert = access.convert && u.download;
+    let mut st = activity::visible_jobs(c)?;
+    let mut rows = st.query(params![u.id, "", convert])?;
+    let mut sections = vec![];
+    while let Some(r) = rows.next()? {
+        let key = r.get::<_, String>("id")?;
+        let kind = r.get::<_, String>("kind")?;
+        let analysis = kind == "align";
+        let can_manage = if analysis { access.analyze } else { convert };
+        let state = r.get::<_, String>("state")?;
+        let expires = r.get::<_, Option<i64>>("expires")?;
+        let at = now();
+        let expired = expires.is_some_and(|v| v <= at);
+        let state = if state == "ready" && expired {
+            "expired"
+        } else {
+            &state
+        };
+        let name = if analysis {
+            "Read-along analysis".to_string()
+        } else {
+            audio_label(r, &kind)?
+        };
+        let mut detail = format!("{name} · {}", activity::label(state, &kind));
+        if matches!(state, "queued" | "running" | "paused" | "failed") {
+            let percent = r.get::<_, i64>("progress")?.clamp(0, 100);
+            detail += &format!(" · {percent}%");
+        }
+        let issue = analysis_issue(state, &r.get::<_, String>("note")?).1;
+        if !issue.is_empty() {
+            detail += &format!("\n{issue}");
+        }
+        if state == "mismatch" {
+            detail += "\nToo few passages matched. Both saved places are unchanged."
+        }
+        let ready = state == "ready" && matches!(kind.as_str(), "m4b" | "mp3" | "opus") && convert;
+        if ready && let Some(until) = expires {
+            detail += &format!(
+                " · Expires in {}",
+                view::length((until - at) as f64 / 1000.)
+            );
+        }
+        let mut actions = vec![];
+        if can_manage {
+            let values = json!({"job":key,"revision":job_revision(r)?});
+            let mut action = |id: &str, label: &str, message: &str| {
+                actions.push(
+                    json!({"id":id,"label":label,"values":values,"confirmation":message,
+                    "destructive":matches!(id,"cancel"|"discard")}),
+                );
+            };
+            match state {
+                "queued" | "running" => action("pause", "Pause", "Pause this job for everyone?"),
+                "paused" => action(
+                    "resume",
+                    "Resume",
+                    if analysis {
+                        "Resume this analysis?"
+                    } else {
+                        "Restart the conversion from the beginning?"
+                    },
+                ),
+                "requested" => action("resume", "Approve", "Approve and queue this analysis?"),
+                "failed" => action("resume", "Retry", "Try this job again?"),
+                "ready" if ready => action(
+                    "discard",
+                    "Remove copy",
+                    "Remove this copy for everyone? The original will stay in place.",
+                ),
+                _ => {}
+            }
+            if matches!(state, "queued" | "running" | "paused" | "requested") {
+                action(
+                    "cancel",
+                    "Cancel job",
+                    "Stop this job for everyone? Original files and saved places will stay in place.",
+                );
+            }
+        }
+        let mut section =
+            json!({"title":r.get::<_,String>("title")?,"detail":detail,"actions":actions});
+        if ready {
+            section["output"] = json!(key);
+            section["format"] = json!(kind);
+        }
+        sections.push(section);
+    }
+    if sections.is_empty() {
+        sections.push(json!({"title":"No jobs yet","actions":[]}));
+    }
+    Ok(Json(
+        json!({"title":"Activity","changed":false,"sections":sections}),
+    ))
+}
+
+fn control(c: &Connection, u: &User, f: &manage::Command) -> Reply {
+    f.only(&["job", "revision"])?;
+    let key = f.get("job");
+    if key.is_empty() {
+        return Err(BAD);
+    }
+    let access = rights(c, u)?;
+    let mut st = activity::visible_jobs(c)?;
+    let mut rows = st.query(params![u.id, key, access.convert])?;
+    let r = rows.next()?.ok_or(MISSING)?;
+    let item = r.get::<_, String>("item")?;
+    if f.get("revision") != job_revision(r)? {
+        return Err(CONFLICT);
+    }
+    if r.get::<_, String>("kind")? == "align" {
+        // A previous failed run must not supersede a newer analysis of the pair.
+        let latest:String=c.query_row(
+            "SELECT id FROM work WHERE item=? AND ebook=? AND kind='align' ORDER BY updated DESC,rowid DESC LIMIT 1",
+            params![item,r.get::<_,String>("ebook")?], |r|r.get(0)
+        )?;
+        if key != latest {
+            return Err(CONFLICT);
+        }
+    } else if f.action == "discard"
+        && r.get::<_, Option<i64>>("expires")?
+            .is_some_and(|v| v <= now())
+    {
+        return Err(CONFLICT);
+    }
+    apply(
+        c,
+        u,
+        CommandForm {
+            op: f.action.clone(),
+            item,
+            key: key.into(),
+            ..Default::default()
+        },
+    )?;
+    Ok(manage::changed(match f.action.as_str() {
+        "pause" => "Job paused.",
+        "resume" => "Job queued.",
+        "cancel" => "Job canceled.",
+        _ => "Copy removed.",
+    }))
+}

@@ -2,6 +2,9 @@ use super::*;
 use std::collections::HashMap;
 type Fields = HashMap<String, String>;
 
+mod management;
+pub(super) use management::{admin_revision, native};
+
 pub(super) fn install(c: &Connection, u: &User) -> Api<bool> {
     Ok(rights(c, u)?.install)
 }
@@ -362,6 +365,96 @@ pub(super) fn save_appearance(
     Ok(())
 }
 
+fn save_finish(c: &Connection, u: &User, base: i64, mark: bool) -> Api<()> {
+    if base != native::finish_revision(c, u)? {
+        return Err(CONFLICT);
+    }
+    // No row already means off. Only advance the clock on a real change.
+    if mark {
+        c.execute("INSERT INTO native_finish VALUES(?,1) ON CONFLICT(user) DO UPDATE SET mark=1 WHERE mark=0",[&u.id])?;
+    } else {
+        c.execute(
+            "UPDATE native_finish SET mark=0 WHERE user=? AND mark=1",
+            [&u.id],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn remove_theme(c: &Connection, u: &User, id: &str) -> Api<()> {
+    if !admin(u) {
+        return Err(FORBIDDEN);
+    }
+    if id == setting(c, "theme", "paper")? {
+        return Err(CONFLICT);
+    }
+    if c.execute("DELETE FROM palettes WHERE id=?", [id])? == 0 {
+        return Err(MISSING);
+    }
+    c.execute("UPDATE preferences SET theme='' WHERE theme=?", [id])?;
+    c.execute("UPDATE dark_preferences SET theme='' WHERE theme=?", [id])?;
+    c.execute(
+        "DELETE FROM server_options WHERE name='theme' AND value=?",
+        [id],
+    )?;
+    Ok(())
+}
+
+fn pick(name: &str, value: &str) -> Api<&'static str> {
+    choices(name)
+        .iter()
+        .find(|v| v.0 == value)
+        .map(|v| v.0)
+        .ok_or(BAD)
+}
+
+fn save_admin<'a>(c: &Connection, u: &User, page: &'a str, f: &Fields) -> Api<&'a str> {
+    if !admin(u) {
+        return Err(FORBIDDEN);
+    }
+    let get = |n: &str| f.get(n).map(String::as_str).unwrap_or_default();
+    let save =
+        |n: &str, v: &str| c.execute("INSERT OR REPLACE INTO server_options VALUES(?,?)", [n, v]);
+    match page {
+        "general" => {
+            let name = get("name").trim();
+            if name.is_empty() || name.len() > 144 {
+                return Err(BAD);
+            }
+            save("name", name)?;
+        }
+        "themes" if !get("theme").is_empty() => {
+            check_theme(c, get("theme"))?;
+            save("theme", get("theme"))?;
+        }
+        "remove" => {
+            // An already removed theme is a no-op for old browser forms.
+            match remove_theme(c, u, get("id")) {
+                Err(Error(Code::NOT_FOUND)) => (),
+                result => result?,
+            }
+            return Ok("themes");
+        }
+        "scan" => {
+            save("pending_scan", "yes")?;
+            return Ok("library");
+        }
+        _ if !fields(page).is_empty() => {
+            for (name, _, _) in fields(page) {
+                save(name, pick(name, get(name))?)?;
+            }
+            if page == "analysis" && get("processor") != "nvidia" {
+                c.execute(
+                    "UPDATE work SET note='' WHERE kind='align' AND state='queued' AND note<>''",
+                    [],
+                )?;
+            }
+        }
+        _ => return Err(BAD),
+    }
+    Ok(page)
+}
+
 pub(super) async fn update(
     State(s): State<App>,
     h: HeaderMap,
@@ -374,17 +467,9 @@ pub(super) async fn update(
     );
     let result=request(&s,raw,true,move|c,u,_|{
         let get=|n:&str|f.get(n).map(String::as_str).unwrap_or_default();
-        let pick=|n:&str|choices(n).iter().find(|v|v.0==get(n)).map(|v|v.0).ok_or(BAD);
-        let save=|n:&str,v:&str|c.execute("INSERT OR REPLACE INTO server_options VALUES(?,?)",[n,v]);
         let page=get("page");
         if matches!(page,"reading"|"personal") && let Some(base)=f.get("finishRevision"){
-            if base.parse::<i64>().map_err(|_|BAD)?!=native::finish_revision(c,u)?{return Err(CONFLICT)}
-            // No row already means off. Only advance the clock on a real change.
-            if get("markRead")=="on"{
-                c.execute("INSERT INTO native_finish VALUES(?,1) ON CONFLICT(user) DO UPDATE SET mark=1 WHERE mark=0",[&u.id])?;
-            }else{
-                c.execute("UPDATE native_finish SET mark=0 WHERE user=? AND mark=1",[&u.id])?;
-            }
+            save_finish(c,u,base.parse::<i64>().map_err(|_|BAD)?,get("markRead")=="on")?;
         }
         if personal {
             save_reading(c,u,f.get("readingRevision").map(String::as_str),get("follow"),get("highlight")=="on")?;
@@ -411,30 +496,10 @@ pub(super) async fn update(
         }
         check_theme(c,theme)?;
         if page=="personal"{
-            c.execute("INSERT INTO preferences(user,mode,theme) VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET mode=excluded.mode,theme=excluded.theme",params![u.id,pick("mode")?,theme])?;
+            c.execute("INSERT INTO preferences(user,mode,theme) VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET mode=excluded.mode,theme=excluded.theme",params![u.id,pick("mode",get("mode"))?,theme])?;
             return Ok("/settings?notice=saved".to_owned())
         }
-        if !admin(u){return Err(FORBIDDEN)}
-        let view=match page{
-            "general"=>{let name=get("name").trim();if name.is_empty()||name.len()>144{return Err(BAD)}save("name",name)?;
-                page},
-            "themes" if !theme.is_empty()=>{save("theme",theme)?;page},
-            "remove"=>{
-                let id=get("id");if id==setting(c,"theme","paper")?{return Err(CONFLICT)}
-                c.execute("DELETE FROM palettes WHERE id=?",[id])?;
-                c.execute("UPDATE preferences SET theme='' WHERE theme=?",[id])?;
-                c.execute("UPDATE dark_preferences SET theme='' WHERE theme=?",[id])?;
-                c.execute("DELETE FROM server_options WHERE name='theme' AND value=?",[id])?;
-                "themes"
-            }
-            "scan"=>{save("pending_scan","yes")?;"library"}
-            _ if !fields(page).is_empty()=>{for (name,_,_) in fields(page){save(name,pick(name)?)?;}
-                if page=="analysis"&&get("processor")!="nvidia"{
-                    c.execute("UPDATE work SET note='' WHERE kind='align' AND state='queued' AND note<>''",[])?;
-                }
-                page}
-            _=>return Err(BAD)
-        };
+        let view=save_admin(c,u,page,&f)?;
         Ok(format!("/admin?view={view}&notice=saved"))
     }).await;
     let path = match result {

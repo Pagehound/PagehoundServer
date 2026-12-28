@@ -2,6 +2,10 @@
 //! recorded against a media generation, separately from the scanner.
 use super::*;
 use std::collections::HashMap;
+
+mod management;
+pub(super) use management::{native, native_text};
+
 const FIELDS: [(&str, &str); 13] = [
     ("title", "Title"),
     ("author", "Authors, separated by semicolons"),
@@ -24,23 +28,27 @@ fn operator(c: &Connection, u: &User) -> Api<()> {
         Err(FORBIDDEN)
     }
 }
-fn current(c: &Connection, u: &User, b: &Book) -> Api<(i64, Value, String)> {
-    operator(c, u)?;
-    let (rev, source) = c
-        .query_row(
-            "SELECT revision,source FROM metadata WHERE item=?",
-            [&b.id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional()?
-        .unwrap_or((0, "File".into()));
+fn revision(c: &Connection, b: &Book) -> Api<(i64, String)> {
+    Ok(c.query_row(
+        "SELECT revision,source FROM metadata WHERE item=?",
+        [&b.id],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    )
+    .optional()?
+    .unwrap_or((0, "File".into())))
+}
+fn stored(b: &Book) -> Value {
     let mut data = b.info.clone();
     data["title"] = json!(b.title);
     data["author"] = json!(b.author);
+    data
+}
+fn details(b: &Book) -> Value {
+    let mut data = stored(b);
     if b.kind == "epub" && data["description"].is_null() {
         data["description"] = json!(crate::abs_catalog::plain(&media::description(b)));
     }
-    Ok((rev, data, source))
+    data
 }
 fn joined(v: &Value, sep: &str) -> String {
     v.as_array()
@@ -70,7 +78,9 @@ pub(super) fn edit(
     csrf: &str,
     proposal: Option<&Value>,
 ) -> Api<Markup> {
-    let (rev, data, source) = current(c, u, b)?;
+    operator(c, u)?;
+    let (rev, source) = revision(c, b)?;
+    let data = details(b);
     let search = if show(&data, "isbn").is_empty() {
         format!("{} {}", b.title, b.author)
     } else {
@@ -194,6 +204,36 @@ fn problem(b: &Book, reason: &str) -> Response {
         h1{"Lookup unavailable"}p{(reason)}a href=(format!("/edit/{}",b.id)){"Return to metadata"}
     }},false)).into_response()
 }
+fn lookup_path(edition: &str, query: &str, authors: &str) -> Api<String> {
+    Ok(if edition.is_empty() {
+        let q = query.trim();
+        if q.is_empty() || q.len() > 512 {
+            return Err(BAD);
+        }
+        format!(
+            "search.json?q={}&fields=title,author_name,first_publish_year,cover_edition_key,edition_key&limit=8",
+            enc(q)
+        )
+    } else if edition_id(edition) && authors.len() < 2048 {
+        format!("books/{edition}.json")
+    } else {
+        return Err(BAD);
+    })
+}
+async fn search_provider(s: &App, url: String) -> Api<Value> {
+    let gate = s.provider.clone().try_acquire_owned().map_err(|_| BUSY)?;
+    tokio::task::spawn_blocking(move || {
+        let _gate = gate;
+        let started = Instant::now();
+        let value = lookup(&url);
+        std::thread::sleep(Duration::from_secs(1).saturating_sub(started.elapsed()));
+        value
+    })
+    .await
+    .map_err(|_| BUSY)?
+    .map_err(|_| Error(Code::BAD_GATEWAY))
+}
+
 pub(super) async fn search(
     State(s): State<App>,
     h: HeaderMap,
@@ -207,35 +247,16 @@ pub(super) async fn search(
     })
     .await?;
     let edition = f.edition;
-    let url = if edition.is_empty() {
-        let q = f.query.trim();
-        if q.is_empty() || q.len() > 512 {
-            return Err(BAD);
+    let url = lookup_path(&edition, &f.query, &f.authors)?;
+    let response = match search_provider(&s, url).await {
+        Ok(response) => response,
+        Err(Error(Code::BAD_GATEWAY)) => {
+            return Ok(problem(
+                &b,
+                "Open Library did not return a result. Try again later or edit the fields yourself.",
+            ));
         }
-        format!(
-            "search.json?q={}&fields=title,author_name,first_publish_year,cover_edition_key,edition_key&limit=8",
-            enc(q)
-        )
-    } else if edition_id(&edition) && f.authors.len() < 2048 {
-        format!("books/{edition}.json")
-    } else {
-        return Err(BAD);
-    };
-    let gate = s.provider.clone().try_acquire_owned().map_err(|_| BUSY)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let _gate = gate;
-        let started = Instant::now();
-        let value = lookup(&url);
-        std::thread::sleep(Duration::from_secs(1).saturating_sub(started.elapsed()));
-        value
-    })
-    .await
-    .map_err(|_| BUSY)?;
-    let Ok(response) = result else {
-        return Ok(problem(
-            &b,
-            "Open Library did not return a result. Try again later or edit the fields yourself.",
-        ));
+        Err(e) => return Err(e),
     };
     let content=request(&s,raw,false,move|c,u,csrf|{
         operator(c,u)?;
@@ -276,6 +297,21 @@ fn split(v: &str, delim: char) -> Vec<&str> {
         .filter(|s| !s.is_empty())
         .collect()
 }
+async fn edition_cover(s: &App, id: u64) -> Api<Vec<u8>> {
+    let gate = s.provider.clone().try_acquire_owned().map_err(|_| BUSY)?;
+    tokio::task::spawn_blocking(move || {
+        let _gate = gate;
+        media::thumbnail(fetch(
+            &format!("https://covers.openlibrary.org/b/id/{id}-L.jpg?default=false"),
+            8388608,
+            5,
+        )?)
+    })
+    .await
+    .map_err(|_| BUSY)?
+    .map_err(|_| Error(Code::BAD_GATEWAY))
+}
+
 pub(super) async fn update(
     State(s): State<App>,
     h: HeaderMap,
@@ -297,57 +333,109 @@ pub(super) async fn update(
     .await?;
     let cover = if !restore && !get("cover").is_empty() {
         let id = get("cover").parse::<u64>().map_err(|_| BAD)?;
-        let gate = s.provider.clone().try_acquire_owned().map_err(|_| BUSY)?;
-        let result = tokio::task::spawn_blocking(move || {
-            let _gate = gate;
-            media::thumbnail(fetch(
-                &format!("https://covers.openlibrary.org/b/id/{id}-L.jpg?default=false"),
-                8388608,
-                5,
-            )?)
-        })
-        .await
-        .map_err(|_| BUSY)?;
-        let Ok(bytes) = result else {
-            return Ok(problem(
-                &b,
-                "The cover could not be saved. No changes were made.",
-            ));
-        };
-        Some(bytes)
+        match edition_cover(&s, id).await {
+            Ok(bytes) => Some(bytes),
+            Err(Error(Code::BAD_GATEWAY)) => {
+                return Ok(problem(
+                    &b,
+                    "The cover could not be saved. No changes were made.",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
     } else {
         None
     };
-    let result=request(&s,raw,true,move|c,u,_|{
-        let get=|k:&str|form.get(k).map(|s|s.trim()).unwrap_or_default();
-        operator(c,u)?;
-        let b=book(c,&u.id,&b.id)?;
-        let path=format!("/book/{}",b.id);
-        let at=now();
-        if restore{
-            if c.execute("UPDATE metadata SET data=json_set(original,'$.updated',?1),cover=original_cover,revision=revision+1,updated=?1,source='Original' WHERE item=?2 AND revision=?3",params![at,b.id,rev])?==0{return Err(CONFLICT)}
-            return Ok(path)
+    let result = request(&s, raw, true, move |c, u, _| {
+        operator(c, u)?;
+        let b = book(c, &u.id, &b.id)?;
+        if restore {
+            restore_original(c, &b, rev)?;
+        } else {
+            save_metadata(c, u, &b, &form, rev, cover, |_| false)?;
         }
-        if get("title").is_empty()||get("description").len()>64000||FIELDS.iter().any(|(k,_)|get(k).len()>4096||!form.contains_key(*k)){return Err(BAD)}
-        let mut data=b.info.clone();
-        let names=split(get("author"),';');
-        data["contributors"]=json!(names);
-        data["author"]=json!(names.join(", "));
-        for k in ["genres","tags","narrators"]{data[k]=json!(split(get(k),','));}
-        for k in ["title","subtitle","publisher","isbn","asin","language","publishedYear","description"]{
-            data[k]=json!(get(k));
-        }
-        set_series(c,u,&b,&mut data,get("seriesName"),get("sequence"))?;
-        data["updated"]=json!(at);
-        let source=if edition_id(get("edition")){format!("Open Library · {}",get("edition"))}else{"Manual edit".into()};
-        persist(c,&b,&data,&source,cover,rev,at)?;
-        Ok(path)
-    }).await;
+        Ok(format!("/book/{}", b.id))
+    })
+    .await;
     match result{
         Ok(path)=>Ok(Redirect::to(&path).into_response()),
         Err(Error(Code::CONFLICT))=>Ok((Code::CONFLICT,document("Metadata changed",html!{main.message{h1{"Metadata changed"}p{"Another edit was saved first. Your changes have not been applied."}a href="/library"{"Reload library"}}},false)).into_response()),
         Err(e)=>Err(e)
     }
+}
+
+fn restore_original(c: &Connection, b: &Book, rev: i64) -> Api<()> {
+    let restored = c.execute(
+        "UPDATE metadata SET data=json_set(original,'$.updated',?1),cover=original_cover,
+            revision=revision+1,updated=?1,source='Original' WHERE item=?2 AND revision=?3",
+        params![now(), b.id, rev],
+    )?;
+    if restored != 1 {
+        return Err(CONFLICT);
+    }
+    Ok(())
+}
+
+fn save_metadata(
+    c: &Connection,
+    u: &User,
+    b: &Book,
+    form: &HashMap<String, String>,
+    rev: i64,
+    cover: Option<Vec<u8>>,
+    unchanged: impl Fn(&str) -> bool,
+) -> Api<()> {
+    let get = |k: &str| form.get(k).map(|s| s.trim()).unwrap_or_default();
+    let at = now();
+    if get("title").is_empty()
+        || get("description").len() > 64000
+        || FIELDS
+            .iter()
+            .any(|(k, _)| get(k).len() > 4096 || !form.contains_key(*k))
+    {
+        return Err(BAD);
+    }
+    let mut data = b.info.clone();
+    if !unchanged("author") {
+        let names = split(get("author"), ';');
+        data["contributors"] = json!(names);
+        data["author"] = json!(names.join(", "));
+    }
+    for k in ["genres", "tags", "narrators"] {
+        if !unchanged(k) {
+            data[k] = json!(split(get(k), ','));
+        }
+    }
+    for k in [
+        "title",
+        "subtitle",
+        "publisher",
+        "isbn",
+        "asin",
+        "language",
+        "publishedYear",
+        "description",
+    ] {
+        if !unchanged(k) {
+            data[k] = json!(get(k));
+        }
+    }
+    let same_name = unchanged("seriesName");
+    if !same_name || !unchanged("sequence") {
+        let name = if same_name {
+            show(&data, "seriesName")
+        } else {
+            get("seriesName").to_owned()
+        };
+        set_series(c, u, b, &mut data, &name, get("sequence"))?;
+    }
+    data["updated"] = json!(at);
+    let source = if edition_id(get("edition")) {
+        format!("Open Library · {}", get("edition"))
+    } else {
+        "Manual edit".into()
+    };
+    persist(c, b, &data, &source, cover, rev, at)
 }
 
 fn set_series(

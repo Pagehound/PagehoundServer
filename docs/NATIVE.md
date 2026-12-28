@@ -69,7 +69,47 @@ Count a reciprocal pair once per group, including when only its audio edition be
 
 Both endpoints require a normal session. Older servers return 404.
 
-## Advanced tools in the app
+## Native management
+
+Check `nativeManage` on sign-in, activation, refresh, account or catalog responses. It means the device supports the following requests. Each operation also requires the appropriate account permission. Preview and listener sessions cannot use them. Older unmarked native sessions need a fresh sign-in.
+
+Send `POST /v1/manage` with JSON up to 512 KiB. Start with just the area and any required target, for example `{"area":"convert","id":"audio-item-id"}`. IDs refer to editions, except for portraits which use an author ID. Omit the ID for untargeted areas.
+
+| Area | Target | Supported actions |
+| --- | --- | --- |
+| settings | | preferences, revoke |
+| admin | | general, library, scan, analysis, conversion, permissions, default-theme, remove-theme, create-user, edit-user, disable-user, enable-user, reset-password, revoke-user |
+| add-reader | | invite |
+| themes | | search, preview, install, remove |
+| edit | Edition | search, match, save, restore |
+| covers, portraits | Edition or author | search, save, restore |
+| convert | Audiobook | start |
+| epub | | search, preview, read, add, discard |
+| activity | | pause, resume, cancel, discard |
+
+A query or preview returns `changed: false`, a title, an optional opaque string revision, and sections. Each section has a title, optional detail and actions. Render the text using native controls. Treat all labels and values as plain text. Ignore unknown actions and disable an action if it requires an unsupported field.
+
+1. For each action, show its label, optional detail and fields. Each field has a key, label and kind. Initialize from `value` or the empty string. Support text, multiline, number, password, toggle (1 or 0), choice and multi (comma-separated IDs). Choices have a value and label. Keep passwords out of saved drafts and logs.
+2. Honor `required`, `destructive` and `confirmation`. Copy the action's fixed `values`, including any target revision. Merge the edited field values as strings. Return the original area, target, response revision if present, `action` set to the action ID, and the merged `values`.
+3. Follow intermediate responses until the user confirms a change. A committed operation returns `changed: true`, a message and an empty sections array. Refresh affected data. After a lost response, check current state before submitting another write.
+4. Manage and preview errors include a numeric `code` and a `message` when available. Handle HTTP 409 by reloading the target for review. HTTP 410 means the preview expired.
+
+### Artwork, themes and converted files
+
+For local previews, send multipart POST to `/v1/preview/covers/{id}`, `/v1/preview/portraits/{id}` or `/v1/preview/themes`. Send the named file first under `file` (8 MiB maximum, 9 MiB total request). For a theme, require the user to confirm permission to install it, then include `licensed=on` after the file.
+
+The response has the same shape as a management query. An action's `image` identifies a private JPEG at `GET /v1/art/image/{nonce}`. Theme previews provide six RGB colors, in background, text and accent order for light and then dark. Submit the resulting action through `/v1/manage` only after review.
+
+Ready audio copies appear in Activity and Convert. Use the section's `output` ID with `GET /v1/output/{job}`. Both download and conversion permissions are required. The file supports byte ranges. Format `m4b` is a single audiobook. Formats `mp3` and `opus` are chapter ZIP files.
+
+### Uploading books
+
+1. Send `POST /v1/uploads` with a manifest such as `{"library":"id","files":[{"name":"Example.epub","size":12345}]}` (512 KiB maximum). The reply contains the draft `id`. Upload a single EPUB (up to 128 MiB), M4B, M4A or MP3, or up to 512 MP3 tracks. The total limit is 8 GiB.
+2. In manifest order, POST the raw bytes to `/v1/uploads/{id}/chunk/{offset}`. The offset starts at zero and counts bytes across all files. Each chunk is exactly 8 MiB or the remaining bytes of the current file, whichever is smaller. Wait for HTTP 204 before advancing.
+3. POST to `/v1/uploads/{id}/check` and show the returned files, title and author. After confirmation POST the edited title and author plus the returned `restoring` boolean to `/v1/uploads/{id}/publish`. The reply identifies the published `item`.
+4. POST to `/v1/uploads/{id}/cancel` to discard a draft. A draft belongs to the current login and survives token rotation. It expires after 30 minutes idle. After an interruption, cancel and start over. If publication was uncertain, refresh the library first.
+
+## Browser tools for older clients
 
 The `tools` flag means this sign-in supports an isolated browser. It grants no additional permissions. Newly signed-in Pagehound clients and activated previews are eligible. Existing logins from older servers need a fresh sign-in for this feature. Rotation preserves eligibility. Listener and preview sessions cannot open tools. Keep any pending edits when renewing a sign-in.
 
