@@ -483,14 +483,14 @@ async fn native_prologue_follows_one_verified_move_and_preserves_independent_pla
         &p.a,
         "resolve",
         1,
-        json!({"held":candidate["id"],"choice":"accept"}),
+        json!({"held":candidate["id"],"heldRevision":candidate["revision"],"choice":"accept"}),
     );
     p.send(&stale, 409).await;
     let resolve = Pair::op(
         &p.a,
         "resolve",
         3,
-        json!({"held":candidate["id"],"choice":"accept"}),
+        json!({"held":candidate["id"],"heldRevision":candidate["revision"],"choice":"accept"}),
     );
     let receipt = p.send(&resolve, 200).await;
     assert_eq!(receipt, p.send(&resolve, 200).await);
@@ -757,4 +757,100 @@ async fn discarded_import_can_be_abandoned_from_fresh_catalog_only_by_its_owner(
     assert_eq!(p.e["migrationHeld"], false);
     assert_eq!(p.e["place"]["revision"], 0);
     assert_eq!(p.a["place"]["revision"], 1);
+}
+
+#[tokio::test]
+async fn held_rewind_changes_delta_and_invalidates_only_stale_choices() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    let file = format!("/api/items/{}/file/1/download", p.a["id"].as_str().unwrap());
+    let req = Request::builder()
+        .uri(file)
+        .header("authorization", format!("Bearer {}", p.token))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(p.app.clone().oneshot(req).await.unwrap().status(), 200);
+    let at = storage::now();
+    let post = async |n: i64, seconds: f64| {
+        call(&p.app, "POST", "/api/session/local",&p.token,
+          json!({"id":"phone","libraryItemId":p.a["id"],"startedAt":at,"updatedAt":at+n,"currentTime":seconds}),409).await;
+    };
+    p.send(&p.movement(true, json!({"seconds":2.})), 200).await;
+    let delta = async |v: &Value| {
+        let url = format!("/v1/changes?since={}", v["snapshot"].as_str().unwrap());
+        let d = get(&p.app, &url, &p.token, 200).await;
+        assert_eq!(d["items"].as_array().unwrap().len(), 2);
+        let item = |id: &Value| {
+            d["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == *id)
+                .unwrap()
+        };
+        assert_eq!(item(&p.e["id"])["listeningHeld"], true);
+        let audio = item(&p.a["id"]);
+        assert_eq!(audio["place"]["seconds"], 2.);
+        assert_eq!(audio["place"]["revision"], 1);
+        assert_eq!(audio["held"].as_array().unwrap().len(), 1);
+        let held = audio["held"][0].clone();
+        (d, held)
+    };
+    let before = get(&p.app, "/v1/catalog", &p.token, 200).await;
+    post(1, 40.).await;
+    let (d, old) = delta(&before).await;
+    assert_eq!(old["seconds"], 40.);
+    post(3, 12.).await;
+    post(2, 31.).await;
+    post(1, 40.).await;
+    let (_, new) = delta(&d).await;
+    assert_eq!(new["id"], old["id"]);
+    assert_eq!(new["seconds"], 12.);
+    assert_eq!(new["revision"], 2);
+    let choice = |c: &Value| {
+        Pair::op(
+            &p.a,
+            "resolve",
+            1,
+            json!({"held":c["id"],"heldRevision":c["revision"],"choice":"accept"}),
+        )
+    };
+    p.send(&choice(&old), 409).await;
+    assert_eq!(p.send(&choice(&new), 200).await["place"]["seconds"], 12.);
+    post(3, 12.).await;
+    post(4, 18.).await;
+    let audio = p.item(&p.a).await;
+    assert_eq!(audio["held"], json!([]));
+    assert_eq!(audio["place"]["seconds"], 12.);
+}
+
+#[tokio::test]
+async fn held_live_sessions_follow_order_and_ignore_replays() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    let live = p.player().await;
+    p.send(&p.movement(true, json!({"seconds":2.})), 200).await;
+    for (time, sec) in [(1, 40.), (3, 12.), (2, 19.), (3, 12.), (1, 40.)] {
+        call(
+            &p.app,
+            "POST",
+            &live,
+            &p.token,
+            json!({"currentTime":sec,"updatedAt":time}),
+            409,
+        )
+        .await;
+    }
+    let legacy = p.player().await;
+    p.refresh().await;
+    p.send(&p.movement(true, json!({"seconds":3.})), 200).await;
+    for sec in [40., 12., 40.] {
+        p.sync(&legacy, sec, 409).await;
+    }
+    let audio = p.item(&p.a).await;
+    assert_eq!(audio["held"].as_array().unwrap().len(), 2);
+    for i in audio["held"].as_array().unwrap() {
+        assert_eq!(i["seconds"], 12.);
+        assert_eq!(i["revision"], 2);
+    }
 }

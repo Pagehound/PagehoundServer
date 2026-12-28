@@ -150,7 +150,7 @@ fn apply(c: &Connection, u: &User, v: &Local) -> Api<bool> {
     }
     if conflict {
         if v.updated_at<=now()+CLOCK_SKEW_MS && !c.prepare("SELECT 1 FROM offline_updates WHERE session=? AND user=? AND item=? AND updated>=?")?.exists(params![session,u.id,b.id,v.updated_at])?{
-            web::native::hold(c,u,&b,seconds,&format!("offline:{session}"))?;
+            web::native::hold(c,u,&b,seconds,&format!("offline:{session}"),v.updated_at)?;
         }
         c.execute(
             "UPDATE offline_sessions SET held=1 WHERE user=? AND item=? AND session=?",

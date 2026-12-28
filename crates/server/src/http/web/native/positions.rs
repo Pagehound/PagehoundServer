@@ -106,6 +106,7 @@ pub(super) fn apply(
             b,
             base,
             f["held"].as_str().ok_or(BAD)?,
+            f["heldRevision"].as_i64().ok_or(CONFLICT)?,
             f["choice"].as_str().ok_or(BAD)?,
         )?;
         return Ok(json!({"revision":place(c,u,b)?.revision,"place":current(c,u,b)?}));
@@ -386,13 +387,20 @@ pub(in crate::http) fn hold(
     b: &Book,
     seconds: f64,
     source: &str,
+    stamp: i64,
 ) -> Api<()> {
-    let p = place(c, u, b)?;
-    if (p.seconds - seconds).abs() < 0.001 {
-        return Ok(());
-    }
-    c.execute("INSERT OR IGNORE INTO native_held SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE NOT EXISTS(SELECT 1 FROM native_resolved WHERE user=?2 AND item=?3 AND source=?7)",
-        params![id(),u.id,b.id,seconds,now(),p.revision,source])?;
+    let different = (place(c, u, b)?.seconds - seconds).abs() >= 0.001;
+    // Live requests without a clock arrive here only on their first observation.
+    // Clocked sessions advance by session order, never by furthest playback time.
+    c.execute("INSERT INTO native_held(id,user,item,seconds,updated,revision,source,client_time)
+        SELECT ?1,?2,?3,?4,?5,1,?6,?7
+        WHERE (?8 OR EXISTS(SELECT 1 FROM native_held WHERE user=?2 AND item=?3 AND source=?6))
+        AND NOT EXISTS(SELECT 1 FROM native_resolved WHERE user=?2 AND item=?3 AND source=?6)
+        ON CONFLICT(user,item,source) DO UPDATE SET seconds=excluded.seconds,updated=excluded.updated,
+          revision=native_held.revision+1,client_time=excluded.client_time
+        WHERE excluded.client_time > native_held.client_time
+        OR (excluded.client_time=0 AND native_held.client_time=0)",
+        params![id(),u.id,b.id,seconds,now(),source,stamp,different])?;
     Ok(())
 }
 pub(in crate::http::web) fn resolve(
@@ -401,13 +409,14 @@ pub(in crate::http::web) fn resolve(
     b: &Book,
     base: i64,
     key: &str,
+    candidate: i64,
     choice: &str,
 ) -> Api<()> {
     check(base, place(c, u, b)?.revision)?;
     let (seconds, source) = c
         .query_row(
-            "SELECT seconds,source FROM native_held WHERE id=? AND user=? AND item=?",
-            params![key, u.id, b.id],
+            "SELECT seconds,source FROM native_held WHERE id=? AND user=? AND item=? AND revision=?",
+            params![key, u.id, b.id,candidate],
             |r| Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?)),
         )
         .optional()?

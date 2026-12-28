@@ -37,6 +37,7 @@ pub(super) struct Action {
     inline: bool,
     stars: i64,
     base: i64,
+    held_revision: i64,
     seconds: f64,
     spine: usize,
     paragraph: usize,
@@ -184,7 +185,7 @@ pub(super) async fn change(
                 let b = book(c, &u.id, &a.item)?;
                 dest = format!("/book/{}", b.id);
                 match a.op.as_str() {
-                    "keep"|"accept"=>native::resolve(c,u,&b,a.base,&a.key,&a.op)?,
+                    "keep"|"accept"=>native::resolve(c,u,&b,a.base,&a.key,a.held_revision,&a.op)?,
                     "rate" | "unrate" => {
                         let stars = if a.op=="unrate" {None} else {Some(a.stars)};
                         ratings::save(c,u,&b,stars)?;

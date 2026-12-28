@@ -48,6 +48,15 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
             UPDATE native_migration SET hold_id=lower(hex(randomblob(16)));",
         )?;
     }
+    if !tx
+        .prepare("SELECT 1 FROM pragma_table_info('native_held') WHERE name='client_time'")?
+        .exists([])?
+    {
+        tx.execute_batch("ALTER TABLE native_held ADD COLUMN client_time INTEGER NOT NULL DEFAULT 0;
+            UPDATE native_held SET revision=revision+1, client_time=coalesce(
+              (SELECT max(updated) FROM offline_updates WHERE user=native_held.user AND item=native_held.item AND 'offline:'||session=native_held.source),
+              (SELECT max(client_time) FROM playback_updates WHERE user=native_held.user AND item=native_held.item AND 'live:'||ticket=native_held.source),0);")?;
+    }
     // Web, CLI imports and listeners can all change the same resources.
     // Maintain the clocks in SQLite so they cannot miss another writer.
     for (table, kind, user, keys) in [

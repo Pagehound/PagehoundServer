@@ -54,10 +54,12 @@ Use the current edition generation for all edition writes. Include the companion
 | follow | followRevision | mode ask, apart or together and pairRevision. Standalone editions support apart and ask. |
 | finishPreference | finishRevision | item is the authenticated user ID. Send markRead as a boolean. |
 | place | place.revision | Direct coordinates and finished. For a pair include pairRevision, otherBase for the companion place, mapId and followRevision. |
-| resolve | place.revision | held is the candidate ID. Send choice keep or accept. |
+| resolve | place.revision | held is the candidate ID. Send heldRevision from the candidate and choice keep or accept. |
 | import | place.revision | Direct coordinates and pairRevision. See migration below. |
 
 Use zero-based reading order, excluding non-linear EPUB entries. An anchor may contain the generation, a version 1 global word, a bounded Readium locator, chapter fraction and context. A web place outside the linear spine has a null spine and needs review. Audio uses absolute seconds. If a track is supplied, its zero-based index, digest and offset must agree with the timestamp. Anchors have a 16 KiB limit.
+
+An unresolved listening session has a stable candidate ID and a separate revision. A later observation from that session can be a rewind. Fetch `/v1/changes` even if the saved place did not change. A stale candidate or saved place rejects both choices with HTTP 409.
 
 A direct move may update the companion once. The receipt contains `place` and, only if changed, `otherPlace`. Send `consent: true` only for an explicit **Ask me** decision for the current pair and map. Unmatched passages leave the other place alone. Automatic seeks require a recording longer than 15 seconds and at least 15 seconds remaining. Explicit `action: "finish"` and `action: "reset"` apply to both formats. For `action: "undo"`, supply the earlier direct coordinates. The server can restore the companion from the preceding change if neither place has moved.
 

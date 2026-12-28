@@ -403,7 +403,7 @@ pub(super) async fn sync(
                     Err(Error(Code::CONFLICT)) => None,
                     Err(e) => return Err(e),
                 };
-                c.execute(
+                let fresh = c.execute(
                     "INSERT OR IGNORE INTO playback_updates VALUES(?,?,?,?,?,?,?)",
                     params![
                         ticket,
@@ -416,8 +416,8 @@ pub(super) async fn sync(
                     ],
                 )?;
                 let Some(next) = next else {
-                    if !ambiguous && !same {
-                        web::native::hold(c,u,&b,seconds,&format!("live:{ticket}"))?;
+                    if fresh == 1 && !ambiguous {
+                        web::native::hold(c,u,&b,seconds,&format!("live:{ticket}"),stamp)?;
                     }
                     return Ok(false);
                 };
