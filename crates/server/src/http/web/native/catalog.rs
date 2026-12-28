@@ -339,7 +339,17 @@ const EXPIRED: Error = Error(Code::GONE);
 // A cache miss has the original 410/restart behavior. Every page authenticates,
 // rechecks grants and reads all other fields in a fresh SQLite transaction.
 #[derive(Default)]
-pub(in crate::http) struct Catalogs(Mutex<VecDeque<Arc<Opening>>>);
+pub(in crate::http) struct Catalogs(Mutex<VecDeque<Cached>>);
+struct Cached {
+    opening: Arc<Opening>,
+    used: Instant,
+}
+impl Cached {
+    fn valid(&self) -> bool {
+        self.used.elapsed() < Duration::from_secs(300)
+            && self.opening.at.elapsed() < Duration::from_secs(1800)
+    }
+}
 struct Opening {
     at: Instant,
     prefix: String,
@@ -379,8 +389,11 @@ impl Catalogs {
             }
         }
         let mut cache = self.0.lock().map_err(|_| BUSY)?;
-        cache.retain(|x| x.prefix != view.prefix && x.at.elapsed() < Duration::from_secs(300));
-        cache.push_front(Arc::new(view));
+        cache.retain(|x| x.opening.prefix != view.prefix && x.valid());
+        cache.push_front(Cached {
+            opening: Arc::new(view),
+            used: Instant::now(),
+        });
         // Limit both concurrent walks and retained history for large libraries.
         // One large walk can always complete. Job JSON has only a UUID, numbers
         // and bounded public status strings, never the worker's diagnostics.
@@ -389,7 +402,7 @@ impl Catalogs {
         let keep = cache
             .iter()
             .take_while(|x| {
-                records += x.clocks.len() + x.jobs.len();
+                records += x.opening.clocks.len() + x.opening.jobs.len();
                 records <= 65536
             })
             .count();
@@ -397,13 +410,22 @@ impl Catalogs {
         Ok(())
     }
     fn find(&self, prefix: &str) -> Api<Arc<Opening>> {
-        self.0
-            .lock()
-            .map_err(|_| BUSY)?
+        let cache = self.0.lock().map_err(|_| BUSY)?;
+        let entry = cache
             .iter()
-            .find(|x| x.prefix == prefix && x.at.elapsed() < Duration::from_secs(300))
-            .cloned()
-            .ok_or(EXPIRED)
+            .find(|x| x.opening.prefix == prefix && x.valid())
+            .ok_or(EXPIRED)?;
+        Ok(entry.opening.clone())
+    }
+    fn touch(&self, prefix: &str) -> Api<()> {
+        let mut cache = self.0.lock().map_err(|_| BUSY)?;
+        if let Some(idx) = cache.iter().position(|x| x.opening.prefix == prefix)
+            && let Some(mut entry) = cache.remove(idx)
+        {
+            entry.used = Instant::now();
+            cache.push_front(entry);
+        }
+        Ok(())
     }
 }
 impl Opening {
@@ -536,6 +558,8 @@ fn page(c: &Connection, u: &User, q: Page, cache: &Catalogs) -> Reply {
     }
     if q.cursor.is_none() && cursor.is_some() {
         cache.remember(c, u, prefix, seq)?;
+    } else if q.cursor.is_some() {
+        cache.touch(&prefix)?;
     }
     v["cursor"] = json!(cursor);
     v["snapshot"] = json!(token);

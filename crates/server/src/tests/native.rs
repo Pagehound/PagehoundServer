@@ -1915,3 +1915,41 @@ async fn native_catalog_pages_pin_checkpoints_and_replay_later_ticks() {
     .unwrap();
     get(&p.app, &next, &p.token, 410).await;
 }
+
+#[tokio::test]
+async fn native_catalog_split_pair_keeps_the_opening_delta_on_both_pages() {
+    let mut p = Pair::new().await;
+    p.join().await;
+    let c = p.store.connect().unwrap();
+    let audio = p.a["id"].as_str().unwrap();
+    let ebook = p.e["id"].as_str().unwrap();
+    c.execute("INSERT INTO work(id,owner,item,ebook,kind,state,bitrate,channels,updated) SELECT 'split',id,?,?,'align','running',0,0,42 FROM users WHERE username='manager'",[audio,ebook]).unwrap();
+    let base = get(&p.app, "/v1/catalog", &p.token, 200).await;
+    c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<49)
+        INSERT INTO items SELECT '!'||i,library,'digest-'||i,active,added,title,author,kind,tracks FROM n CROSS JOIN items WHERE kind='audio';
+        UPDATE work SET cursor=15, progress=4 WHERE id='split';").unwrap();
+    let path = format!("/v1/changes?since={}", base["snapshot"].as_str().unwrap());
+    let first = get(&p.app, &path, &p.token, 200).await;
+    let cursor = first["cursor"].as_str().unwrap();
+    c.execute_batch("UPDATE work SET cursor=16 WHERE id='split'")
+        .unwrap();
+    get(
+        &p.app,
+        &format!("/v1/catalog?cursor={cursor}"),
+        &p.token,
+        410,
+    )
+    .await;
+    let next = get(&p.app, &format!("{path}&cursor={cursor}"), &p.token, 200).await;
+    assert_eq!(first["snapshot"], next["snapshot"]);
+    assert_eq!(first["items"][49]["pair"], next["items"][0]["id"]);
+    assert_eq!(next["items"][0]["pair"], first["items"][49]["id"]);
+    assert_eq!(first["items"][49]["analysis"], next["items"][0]["analysis"]);
+    assert_eq!(next["items"][0]["analysis"]["checkpoint"]["cursor"], 15);
+    let path = format!("/v1/changes?since={}", next["snapshot"].as_str().unwrap());
+    let last = get(&p.app, &path, &p.token, 200).await;
+    assert_eq!(last["items"].as_array().unwrap().len(), 2);
+    for item in last["items"].as_array().unwrap() {
+        assert_eq!(item["analysis"]["checkpoint"]["cursor"], 16);
+    }
+}
