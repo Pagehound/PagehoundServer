@@ -65,6 +65,72 @@ pub(super) fn prefs(c: &Connection, u: &User) -> Api<(String, String, String, bo
     .optional()?
     .unwrap_or_else(|| ("system".into(), String::new(), "ask".into(), false)))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Reading {
+    revision: String,
+    follow: String,
+    highlight: bool,
+}
+impl Reading {
+    fn load(c: &Connection, u: &User) -> Api<Self> {
+        let (_, _, follow, highlight) = prefs(c, u)?;
+        let generation: i64 =
+            c.query_row("SELECT generation FROM native_identity", [], |r| r.get(0))?;
+        let revision = digest(&json!(["reading", generation, u.id, follow, highlight]).to_string());
+        Ok(Self {
+            revision,
+            follow,
+            highlight,
+        })
+    }
+    fn response(self) -> Json<Value> {
+        Json(json!({"revision":self.revision,"follow":self.follow,"highlight":self.highlight}))
+    }
+}
+
+fn save_reading(
+    c: &Connection,
+    u: &User,
+    revision: Option<&str>,
+    follow: &str,
+    highlight: bool,
+) -> Api<()> {
+    if !choices("follow").iter().any(|v| v.0 == follow) {
+        return Err(BAD);
+    }
+    let old = Reading::load(c, u)?;
+    // Older web forms may save other choices only if these fields still match.
+    let changed = old.follow != follow || old.highlight != highlight;
+    if revision.map_or(changed, |r| r != old.revision) {
+        return Err(CONFLICT);
+    }
+    if changed {
+        c.execute(
+            "INSERT INTO preferences(user,follow,highlight) VALUES(?,?,?)
+            ON CONFLICT(user) DO UPDATE SET follow=excluded.follow,highlight=excluded.highlight",
+            params![u.id, follow, highlight],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) async fn get_reading(State(s): State<App>, h: HeaderMap) -> Reply {
+    s.request(&h, false, |c, u| Ok(Reading::load(c, u)?.response()))
+        .await
+}
+pub(super) async fn put_reading(
+    State(s): State<App>,
+    h: HeaderMap,
+    Json(f): Json<Reading>,
+) -> Reply {
+    s.request(&h, true, move |c, u| {
+        save_reading(c, u, Some(&f.revision), &f.follow, f.highlight)?;
+        Ok(Reading::load(c, u)?.response())
+    })
+    .await
+}
+
 pub(super) fn night(c: &Connection, u: &User) -> Api<String> {
     Ok(c.query_row(
         "SELECT theme FROM dark_preferences WHERE user=?",
@@ -105,6 +171,7 @@ pub(super) fn appearance(c: &Connection, u: &User, key: &str) -> Api<Markup> {
             p.muted #daylight hidden{}
             @if install(c,u)?{a.line href="/themes"{"Install a theme"}}
             h2{"Reading and listening"}
+            (field("readingRevision",&Reading::load(c,u)?.revision))
             label{"When switching formats"(select("follow",&follow))}
             p.muted{"Keep together follows verified passages. Independent places stay separate."}
             (field("finishRevision",&native::finish_revision(c,u)?.to_string()))
@@ -301,7 +368,11 @@ pub(super) async fn update(
     Form(f): Form<Fields>,
 ) -> Api<Response> {
     let raw = validate(&s, &h, f.get("csrf").ok_or(BAD)?)?;
-    let path=request(&s,raw,true,move|c,u,_|{
+    let personal = matches!(
+        f.get("page").map(String::as_str),
+        Some("reading" | "personal")
+    );
+    let result=request(&s,raw,true,move|c,u,_|{
         let get=|n:&str|f.get(n).map(String::as_str).unwrap_or_default();
         let pick=|n:&str|choices(n).iter().find(|v|v.0==get(n)).map(|v|v.0).ok_or(BAD);
         let save=|n:&str,v:&str|c.execute("INSERT OR REPLACE INTO server_options VALUES(?,?)",[n,v]);
@@ -315,8 +386,10 @@ pub(super) async fn update(
                 c.execute("UPDATE native_finish SET mark=0 WHERE user=? AND mark=1",[&u.id])?;
             }
         }
+        if personal {
+            save_reading(c,u,f.get("readingRevision").map(String::as_str),get("follow"),get("highlight")=="on")?;
+        }
         if page=="reading"{
-            c.execute("INSERT INTO preferences(user,follow,highlight) VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET follow=excluded.follow,highlight=excluded.highlight",params![u.id,pick("follow")?,get("highlight")=="on"])?;
             return Ok("/settings?notice=saved".into())
         }
         let theme=get("theme");
@@ -338,7 +411,7 @@ pub(super) async fn update(
         }
         check_theme(c,theme)?;
         if page=="personal"{
-            c.execute("INSERT INTO preferences(user,mode,theme,follow,highlight) VALUES(?,?,?,?,?) ON CONFLICT(user) DO UPDATE SET mode=excluded.mode,theme=excluded.theme,follow=excluded.follow,highlight=excluded.highlight",params![u.id,pick("mode")?,theme,pick("follow")?,get("highlight")=="on"])?;
+            c.execute("INSERT INTO preferences(user,mode,theme) VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET mode=excluded.mode,theme=excluded.theme",params![u.id,pick("mode")?,theme])?;
             return Ok("/settings?notice=saved".to_owned())
         }
         if !admin(u){return Err(FORBIDDEN)}
@@ -363,7 +436,24 @@ pub(super) async fn update(
             _=>return Err(BAD)
         };
         Ok(format!("/admin?view={view}&notice=saved"))
-    }).await?;
+    }).await;
+    let path = match result {
+        Err(Error(Code::CONFLICT)) if personal => return Ok((
+            Code::CONFLICT,
+            document(
+                "Preferences changed",
+                html! {
+                    main.message{h1{"Preferences changed elsewhere"}
+                        p{"Your changes were not saved. Review your current choices and try again."}
+                        a href="/settings"{"Review preferences"}
+                    }
+                },
+                false,
+            ),
+        )
+            .into_response()),
+        other => other?,
+    };
     if path == "saved" || path.starts_with("saved:") {
         return Ok(path.into_response());
     }

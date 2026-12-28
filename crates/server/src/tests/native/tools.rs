@@ -82,6 +82,7 @@ async fn only_native_sign_in_can_open_tools_and_refresh_keeps_that_decision() {
     let token = preview["accessToken"].as_str().unwrap();
     call(&p.app, "POST", "/v1/tools", token, json!({}), 401).await;
     get(&p.app, "/v1/activity", token, 401).await;
+    get(&p.app, "/v1/reading", token, 401).await;
     get(&p.app, "/v1/authors/x", token, 401).await;
     let listener = login(&p.app, "reader").await;
     call(&p.app, "POST", "/v1/tools", &listener, json!({}), 403).await;

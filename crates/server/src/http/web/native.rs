@@ -27,6 +27,10 @@ pub(in crate::http) fn routes() -> Router<App> {
         .route("/v1/logout", post(close))
         .route("/v1/me", get(profile))
         .route("/v1/appearance", get(appearance::get).put(appearance::put))
+        .route(
+            "/v1/reading",
+            get(settings::get_reading).put(settings::put_reading),
+        )
         .route("/v1/tools", post(tools::begin))
         .route("/v1/tools/close", post(tools::close))
         .route("/v1/files/{item}/{index}", get(original))

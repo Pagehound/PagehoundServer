@@ -40,6 +40,12 @@ To save, send only `revision`, `mode`, `theme` and `night` in a JSON object to `
 
 Refresh when returning to the foreground and periodically while visible. Appearance changes are independent of library snapshots, position updates and playback. Older servers return HTTP 404. Keep using the built-in appearance in that case.
 
+## Reading preferences
+
+`GET /v1/reading` returns the current account’s `revision` (opaque string), `follow` (`ask`, `apart` or `together`) and `highlight` (boolean paragraph marker). They default to Ask and off. A pair’s own setting takes precedence. Older servers return 404.
+
+Send those three fields with the revision you saw to `PUT /v1/reading`. The response is the updated object. Both endpoints need a normal sign-in. On 409 reload and let the reader decide. A change to the switching default requires a new catalog snapshot. A marker-only change leaves cached positions and revisions valid. Refresh reading preferences when returning to the app. Appearance and the finish preference are stored separately.
+
 ## Synchronizing a library
 
 Fetch `GET /v1/catalog`. Keep requesting the returned `cursor` until it is null. Each response contains up to 50 editions. Stage the whole snapshot before publishing it locally. Keep the first page's `collections` list, including private and shared collections. Each has `id`, `name`, `shared`, `revision` and an ordered `items` array of edition IDs.

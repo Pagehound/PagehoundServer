@@ -184,3 +184,105 @@ async fn bookmark_edits_and_undo_preserve_the_original_anchor_and_deadline() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn reading_preferences_use_the_same_web_revision_and_preserve_the_rest() {
+    let mut p = Pair::new().await;
+    p.join().await;
+    let path = "/v1/reading";
+    let cookie = p.open_browser().await;
+    let key = |s: &str| {
+        format!(
+            "{:x}",
+            Sha256::digest(format!("form:{}", s.split_once('=').unwrap().1))
+        )
+    };
+    let csrf = key(&cookie);
+    let account = async || get(&p.app, path, &p.token, 200).await;
+    let save = async |body: Value, status| call(&p.app, "PUT", path, &p.token, body, status).await;
+    let appearance = async || get(&p.app, "/v1/appearance", &p.token, 200).await;
+    p.browser(path, &cookie, "", 401).await;
+    let before = account().await;
+    assert_eq!(before["follow"], "ask");
+    assert_eq!(before["highlight"], false);
+    let rev = before["revision"].as_str().unwrap();
+    let html = p.browser("/settings", &cookie, "", 200).await.1;
+    assert!(html.contains(&format!("name=\"readingRevision\" value=\"{rev}\"")));
+    save(
+        json!({"revision":rev,"follow":"other","highlight":false}),
+        400,
+    )
+    .await;
+    save(json!({"revision":rev,"follow":"apart","highlight":0}), 422).await;
+    save(
+        json!({"revision":rev,"follow":"apart","highlight":false,"theme":"paper"}),
+        422,
+    )
+    .await;
+    save(get(&p.app, path, &p.reader, 200).await, 409).await;
+    p.send(
+        &Pair::op(
+            &p.e,
+            "follow",
+            p.e["followRevision"].as_i64().unwrap(),
+            json!({"mode":"apart"}),
+        ),
+        200,
+    )
+    .await;
+    let catalog = async || get(&p.app, "/v1/catalog", &p.token, 200).await;
+    let snapshot = catalog().await;
+    let style = appearance().await;
+    let marked = save(json!({"revision":rev,"follow":"ask","highlight":true}), 200).await;
+    assert_eq!(account().await, marked);
+    assert_eq!(catalog().await, snapshot);
+    save(before.clone(), 409).await;
+    let form = format!(
+        "csrf={csrf}&page=personal&mode=dark&theme=paper&night=paper&follow=ask&finishRevision=0&markRead=on"
+    );
+    for suffix in [format!("&readingRevision={rev}"), String::new()] {
+        let body = p
+            .browser("/web/settings", &cookie, &format!("{form}{suffix}"), 409)
+            .await
+            .1;
+        assert!(body.contains("Review preferences"));
+        assert_eq!(catalog().await, snapshot);
+        assert_eq!(appearance().await, style);
+    }
+    p.browser(
+        "/web/settings",
+        &cookie,
+        &format!("{form}&highlight=on"),
+        303,
+    )
+    .await;
+    let chosen = appearance().await;
+    assert_eq!(chosen["mode"], "dark");
+    let mut together = marked;
+    together["follow"] = json!("together");
+    let saved = save(together, 200).await;
+    assert_eq!(appearance().await, chosen);
+    assert_eq!(p.item(&p.a).await["follow"], "apart");
+    assert_eq!(p.item(&p.a).await["place"], p.a["place"]);
+    assert_eq!(catalog().await["markRead"], true);
+    get(
+        &p.app,
+        &format!(
+            "/v1/changes?since={}",
+            snapshot["snapshot"].as_str().unwrap()
+        ),
+        &p.token,
+        410,
+    )
+    .await;
+    let base = saved["revision"].as_str().unwrap();
+    p.browser(
+        "/web/settings",
+        &cookie,
+        &format!("csrf={csrf}&page=reading&follow=ask&readingRevision={base}"),
+        303,
+    )
+    .await;
+    assert_eq!(account().await, before);
+    assert_eq!(get(&p.app, path, &p.reader, 200).await["highlight"], false);
+}

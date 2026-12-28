@@ -1627,10 +1627,18 @@ async fn browser_sign_in_cookie_scope_and_optimistic_progress() {
         change("/web/settings", "page=general&name=Reader").await,
         403
     );
+    let settings = visit("/settings", cookie, "", "").await.2;
+    let reading = settings
+        .split("name=\"readingRevision\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
     assert_eq!(
         change(
             "/web/settings",
-            "page=personal&mode=day&follow=apart&highlight=on"
+            &format!("page=personal&mode=day&follow=apart&highlight=on&readingRevision={reading}")
         )
         .await,
         303

@@ -1641,10 +1641,12 @@ async fn appearance_saves_keep_catalog_and_pending_paired_positions_valid() {
     assert_eq!(get(&p.app, path, &p.token, 200).await["mode"], "light");
     let mut revision = p.a["followRevision"].as_i64().unwrap();
     for (follow, increment) in [("apart", 1), ("apart", 0), ("ask", 1)] {
+        let prefs = get(&p.app, "/v1/reading", &p.token, 200).await;
+        let base = prefs["revision"].as_str().unwrap();
         p.browser(
             "/web/settings",
             &cookie,
-            &format!("csrf={csrf}&page=personal&mode=day&theme=paper&follow={follow}"),
+            &format!("csrf={csrf}&page=personal&mode=day&theme=paper&follow={follow}&readingRevision={base}"),
             303,
         )
         .await;
