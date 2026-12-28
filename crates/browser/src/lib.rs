@@ -497,7 +497,9 @@ fn click(ev: Event) {
         return;
     }
     let t = t.closest("button").ok().flatten().unwrap_or(t);
-    if t.class_name() == "toggle"
+    // The target inside a link can be an SVG, whose className is an
+    // SVGAnimatedString rather than a JS string.
+    if attr(&t, "class") == "toggle"
         && let Some(a) = sound()
     {
         if a.paused() {

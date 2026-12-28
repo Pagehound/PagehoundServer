@@ -42,7 +42,22 @@ fn target(kind: &str, channels: i64, kbps: f64) -> i64 {
 }
 
 pub(in crate::http::web) fn estimate_rate(b: &Book, kind: &str, channels: i64) -> i64 {
-    target(kind, channels, b.size() as f64 * 0.008 / b.duration())
+    let seconds = b.duration();
+    if seconds <= 0. {
+        return 0;
+    }
+    target(kind, channels, b.size() as f64 * 0.008 / seconds)
+}
+
+#[test]
+fn matching_reads_the_mpeg_stream_rate() {
+    use std::io::{Seek, Write};
+    let mut file = tempfile::tempfile().unwrap();
+    let mut frame = [0; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+    file.write_all(&frame.repeat(180)).unwrap();
+    file.rewind().unwrap();
+    assert_eq!(audio_kbps(&mut file, "audio/mpeg"), Some(128));
 }
 
 #[test]
@@ -71,7 +86,10 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
     let root = dir.path();
     let chapters = media::chapters(b);
     ensure!(
-        !chapters.is_empty() && chapters.len() <= 5000 && b.duration() < 360000.,
+        !chapters.is_empty()
+            && chapters.len() <= 5000
+            && b.duration() > 0.
+            && b.duration() < 360000.,
         "Invalid recording"
     );
     let mut files = String::new();

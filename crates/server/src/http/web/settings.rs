@@ -166,7 +166,7 @@ pub(super) fn appearance(c: &Connection, u: &User, key: &str) -> Api<Markup> {
             }
             h2{"Reading and listening"}
             (field("readingRevision",&Reading::load(c,u)?.revision))
-            label.line{span.grow{strong{"When switching formats"}small{"Keep together follows your place where the text and audio match."}}(select("follow",&follow))}
+            label.line{strong.grow{"When switching formats"}(select("follow",&follow))}
             (field("finishRevision",&native::finish_revision(c,u)?.to_string()))
             label.line{strong.grow{"Mark the ebook as read when I finish listening"}input type="checkbox" name="markRead" checked[c.prepare("SELECT 1 FROM native_finish WHERE user=? AND mark")?.exists([&u.id])?];}
             label.line{strong.grow{"Mark the narrated paragraph"}input type="checkbox" name="highlight" checked[highlight];}
