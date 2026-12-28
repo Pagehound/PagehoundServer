@@ -1606,7 +1606,6 @@ async fn appearance_saves_keep_catalog_and_pending_paired_positions_valid() {
         );
         assert_eq!(p.item(&p.a).await["followRevision"], p.a["followRevision"]);
     }
-    p.send(&pending, 200).await;
     let cookie = p.open_browser().await;
     let html = p.browser("/settings", &cookie, "", 200).await.1;
     let csrf = html
@@ -1616,6 +1615,27 @@ async fn appearance_saves_keep_catalog_and_pending_paired_positions_valid() {
         .split('"')
         .next()
         .unwrap();
+    // The non-WASM fallback submits all fields, even when only the style changed.
+    let rev = a["revision"].as_str().unwrap();
+    assert_eq!(before["finishRevision"], 0);
+    p.browser("/web/settings",&cookie,&format!("csrf={csrf}&page=personal&mode=light&theme=paper&night=same&follow=ask&finishRevision=0&appearanceRevision={rev}"),303).await;
+    let after = get(&p.app, "/v1/catalog", &p.token, 200).await;
+    assert_eq!(after["finishRevision"], 0);
+    assert_eq!(after["snapshot"], before["snapshot"]);
+    assert_eq!(get(&p.app, path, &p.token, 200).await["mode"], "light");
+    p.send(&pending, 200).await;
+    let finish = json!({"kind":"finishPreference","id":storage::id(),"item":before["userId"],"base":0,"markRead":true});
+    assert_eq!(p.send(&finish, 200).await["revision"], 1);
+    // A stale reader form can't undo the other device's explicit preference.
+    let reading = format!("csrf={csrf}&page=reading&follow=ask&finishRevision=");
+    p.browser("/web/settings", &cookie, &format!("{reading}0"), 409)
+        .await;
+    p.browser("/web/settings", &cookie, &format!("{reading}1"), 303)
+        .await;
+    let profile = get(&p.app, "/v1/me", &p.token, 200).await;
+    assert_eq!(profile["markRead"], false);
+    assert_eq!(profile["finishRevision"], 2);
+    assert_eq!(get(&p.app, path, &p.token, 200).await["mode"], "light");
     let mut revision = p.a["followRevision"].as_i64().unwrap();
     for (follow, increment) in [("apart", 1), ("apart", 0), ("ask", 1)] {
         p.browser(

@@ -306,6 +306,15 @@ pub(super) async fn update(
         let pick=|n:&str|choices(n).iter().find(|v|v.0==get(n)).map(|v|v.0).ok_or(BAD);
         let save=|n:&str,v:&str|c.execute("INSERT OR REPLACE INTO server_options VALUES(?,?)",[n,v]);
         let page=get("page");
+        if matches!(page,"reading"|"personal") && let Some(base)=f.get("finishRevision"){
+            if base.parse::<i64>().map_err(|_|BAD)?!=native::finish_revision(c,u)?{return Err(CONFLICT)}
+            // No row already means off. Only advance the clock on a real change.
+            if get("markRead")=="on"{
+                c.execute("INSERT INTO native_finish VALUES(?,1) ON CONFLICT(user) DO UPDATE SET mark=1 WHERE mark=0",[&u.id])?;
+            }else{
+                c.execute("UPDATE native_finish SET mark=0 WHERE user=? AND mark=1",[&u.id])?;
+            }
+        }
         if page=="reading"{
             c.execute("INSERT INTO preferences(user,follow,highlight) VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET follow=excluded.follow,highlight=excluded.highlight",params![u.id,pick("follow")?,get("highlight")=="on"])?;
             return Ok("/settings?notice=saved".into())
@@ -329,10 +338,6 @@ pub(super) async fn update(
         }
         check_theme(c,theme)?;
         if page=="personal"{
-            if let Some(base)=f.get("finishRevision"){
-                if base.parse::<i64>().map_err(|_|BAD)?!=native::finish_revision(c,u)?{return Err(CONFLICT)}
-                c.execute("INSERT INTO native_finish VALUES(?,?) ON CONFLICT(user) DO UPDATE SET mark=excluded.mark WHERE mark<>excluded.mark",params![u.id,get("markRead")=="on"])?;
-            }
             c.execute("INSERT INTO preferences(user,mode,theme,follow,highlight) VALUES(?,?,?,?,?) ON CONFLICT(user) DO UPDATE SET mode=excluded.mode,theme=excluded.theme,follow=excluded.follow,highlight=excluded.highlight",params![u.id,pick("mode")?,theme,pick("follow")?,get("highlight")=="on"])?;
             return Ok("/settings?notice=saved".to_owned())
         }
