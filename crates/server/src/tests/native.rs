@@ -994,6 +994,61 @@ async fn interrupted_import_needs_current_revisions_to_replace_or_release() {
 }
 
 #[tokio::test]
+async fn charset_recovery_retries_old_missing_profiles_once() {
+    use http::web::native::{init, profiles::index_next};
+    use std::io::Write;
+    let (_dir, store, root) = setup();
+    for (title, body) in [("Recover", "<p>Spoken text</p>"), ("Broken", "<p>")] {
+        let mut epub =
+            zip::ZipWriter::new(File::create(root.join(format!("{title}.epub"))).unwrap());
+        for (name, data) in [
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#
+                    .to_string(),
+            ),
+            (
+                "book.opf",
+                format!(
+                    r#"<package><metadata><title>{title}</title></metadata><manifest><item id="one" href="one.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="one"/></spine></package>"#
+                ),
+            ),
+            (
+                "one.xhtml",
+                format!(r#"<html><head><meta charset="UTF-8"></head><body>{body}</body></html>"#),
+            ),
+        ] {
+            epub.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            epub.write_all(data.as_bytes()).unwrap();
+        }
+        epub.finish().unwrap();
+    }
+    store.scan(false).unwrap();
+    let mut c = store.connect().unwrap();
+    let _app = http::router(store.clone()).unwrap();
+    c.execute_batch("DROP TABLE native_charset_retry;
+        INSERT INTO native_text SELECT id,digest,'[0]',NULL,'Existing' FROM items WHERE kind='epub';").unwrap();
+    init(&mut c).unwrap();
+    assert!(index_next(&c).unwrap());
+    init(&mut c).unwrap();
+    assert!(index_next(&c).unwrap());
+    assert!(!index_next(&c).unwrap());
+    init(&mut c).unwrap();
+    assert!(!index_next(&c).unwrap());
+    let count: i64 = c
+        .query_row(
+            "SELECT count(*) FROM native_text JOIN items ON id=item
+        WHERE (title='Recover' AND profile IS NOT NULL)
+        OR (title='Broken' AND profile IS NULL AND description='Existing')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
 async fn mobile_spine_and_web_bookmarks_survive_non_linear_front_matter() {
     let mut p = Pair::new().await;
     let c = p.store.connect().unwrap();
@@ -1351,6 +1406,29 @@ async fn personal_settings_are_separate_from_server_tools_and_admin() {
             .contains("href=\"/admin?view=themes\"")
     );
     let c = p.store.connect().unwrap();
+    let install = async |id: &str, destination: &str| {
+        let csrf = first
+            .split_once("data-csrf=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        c.execute("INSERT INTO theme_preview SELECT id,?1,?1,'Test','#ffffff #000000 #000033','',9999999999999 FROM users WHERE username='manager'", [id]).unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/web/install")
+            .header("host", "localhost")
+            .header("origin", "https://localhost")
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("csrf={csrf}&nonce={id}")))
+            .unwrap();
+        let res = p.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(res.status(), 303);
+        assert_eq!(res.headers()["location"], destination);
+    };
+    install("Green", "/admin?view=themes&notice=installed").await;
     c.execute_batch(
         "UPDATE users SET role='user' WHERE username='manager';
         INSERT INTO managers SELECT id FROM users WHERE username='manager';",
@@ -1363,6 +1441,9 @@ async fn personal_settings_are_separate_from_server_tools_and_admin() {
             rusqlite::params![entry == "/themes", entry == "/epub", entry == "/add-reader"],
         )
         .unwrap();
+        if entry == "/themes" {
+            install("Blue", "/server-tools?notice=installed").await;
+        }
         let page = account().await;
         personal(&page);
         assert!(!page.contains("href=\"/admin\""));

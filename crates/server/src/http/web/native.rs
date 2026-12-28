@@ -45,6 +45,14 @@ pub(in crate::http) fn routes() -> Router<App> {
 pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(include_str!("native/schema.sql"))?;
+    // Queue only failed profiles from before the HTML charset fix. Creating
+    // and seeding the queue is atomic, so a restart cannot re-add failures.
+    if !tx.table_exists(None, "native_charset_retry")? {
+        tx.execute_batch(
+            "CREATE TABLE native_charset_retry(item TEXT PRIMARY KEY REFERENCES native_text(item) ON DELETE CASCADE) STRICT;
+             INSERT INTO native_charset_retry SELECT item FROM native_text WHERE profile IS NULL;"
+        )?;
+    }
     tx.execute(
         "INSERT OR IGNORE INTO native_identity VALUES(1,?,1+(random() & 4611686018427387903),0)",
         [id()],

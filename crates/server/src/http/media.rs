@@ -79,6 +79,8 @@ fn chapter_xml<'a>(src: &'a str, repaired: &'a mut String) -> Result<Document<'a
     }
     *repaired = head
         .replace(r#"<meta charset="utf-8">"#, r#"<meta charset="utf-8"/>"#)
+        .replace(r#"<meta charset="UTF-8">"#, r#"<meta charset="UTF-8"/>"#)
+        .replace("<meta charset='UTF-8'>", "<meta charset='UTF-8'/>")
         .replace("<meta charset='utf-8'>", "<meta charset='utf-8'/>");
     repaired.push_str("</head>");
     repaired.push_str(rest);
