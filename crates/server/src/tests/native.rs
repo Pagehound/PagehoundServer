@@ -397,6 +397,14 @@ async fn native_map_tracks_access_gaps_and_pair_versions() {
     c.execute("UPDATE users SET download=0 WHERE username='reader'", [])
         .unwrap();
     get(&p.app, url, &p.reader, 403).await;
+    c.execute(
+        "UPDATE native_maps SET spine=json_insert(spine,'$[#]',json_object('words',0))",
+        [],
+    )
+    .unwrap();
+    get(&p.app, url, &p.token, 409).await;
+    c.execute("UPDATE native_maps SET spine=json_remove(spine,'$[1]')", [])
+        .unwrap();
     c.execute("UPDATE native_cues SET word=70 WHERE ms=2000", [])
         .unwrap();
     get(&p.app, url, &p.token, 409).await;

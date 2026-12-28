@@ -42,6 +42,9 @@ fn export(c: &Connection, u: &User, key: String) -> Api<Vec<u8>> {
         return Err(CONFLICT);
     }
     let spine: Vec<Value> = serde_json::from_str(&data).map_err(|_| CONFLICT)?;
+    if profiles::order(c, &e)?.len() != spine.len() {
+        return Err(CONFLICT);
+    }
     let mut total = 0;
     let mut sections = vec![];
     for part in &spine {

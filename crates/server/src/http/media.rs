@@ -62,6 +62,52 @@ fn xml(src: &str) -> Result<Document<'_>> {
         },
     )?)
 }
+// Web places persist raw OPF offsets. Derive Readium's linear offsets
+// from the same sequence, including a slot for each non-linear entry.
+fn reading_order(
+    doc: &Document<'_>,
+    files: &HashMap<&str, String>,
+) -> Result<(Vec<String>, Vec<usize>)> {
+    let mut lists = doc
+        .root_element()
+        .children()
+        .filter(|n| n.has_tag_name("spine"));
+    let list = lists.next().context("missing reading order")?;
+    ensure!(lists.next().is_none(), "multiple reading orders");
+    let mut spine = Vec::new();
+    let mut linear = Vec::new();
+    for node in list.children().filter(|n| n.has_tag_name("itemref")) {
+        ensure!(spine.len() < 4096, "invalid reading order");
+        if node.attribute("linear") != Some("no") {
+            linear.push(spine.len());
+        }
+        spine.push(
+            node.attribute("idref")
+                .and_then(|id| files.get(id))
+                .cloned()
+                .unwrap_or_default(),
+        );
+    }
+    ensure!(!spine.is_empty(), "invalid reading order");
+    Ok((spine, linear))
+}
+#[cfg(test)]
+#[test]
+fn linear_offsets_count_only_items_in_the_opf_spine() {
+    let doc = xml(r#"<package><metadata><itemref idref="x"/></metadata><spine>
+        <itemref idref="x" linear="no"/><itemref idref="a"/><itemref idref="x" linear="no"/>
+        <itemref idref="b" linear="yes"/><itemref idref="b"/></spine></package>"#)
+    .unwrap();
+    let files = HashMap::from([
+        ("x", "extra".to_owned()),
+        ("a", "chapter".to_owned()),
+        ("b", "end".to_owned()),
+    ]);
+    let (spine, linear) = reading_order(&doc, &files).unwrap();
+    assert_eq!(spine, ["extra", "chapter", "extra", "end", "end"]);
+    assert_eq!(linear, [1, 3, 4]);
+}
+
 impl Package {
     pub(super) fn open(b: &Book) -> Result<Self> {
         let mut zip = ZipArchive::new(b.tracks[0].file(&b.root)?)?;
@@ -108,28 +154,7 @@ impl Package {
             }
             files.insert(id, file);
         }
-        let spine: Vec<_> = doc
-            .descendants()
-            .filter(|n| n.has_tag_name("itemref"))
-            .map(|n| {
-                n.attribute("idref")
-                    .and_then(|id| files.get(id))
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .collect();
-        ensure!(
-            !spine.is_empty() && spine.len() <= 4096,
-            "invalid reading order"
-        );
-        // Web places persist raw OPF offsets. Readium exposes only the
-        // linear reading order. Keep both indexes without renumbering history.
-        let linear = doc
-            .descendants()
-            .filter(|n| n.has_tag_name("itemref"))
-            .enumerate()
-            .filter_map(|(i, n)| (n.attribute("linear") != Some("no")).then_some(i))
-            .collect();
+        let (spine, linear) = reading_order(&doc, &files)?;
         let mut labels = HashMap::new();
         if let Some(nav) = ncx.or(nav)
             && let Ok(bytes) = entry(&mut zip, &nav, 1048576)
