@@ -57,6 +57,8 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
               (SELECT max(updated) FROM offline_updates WHERE user=native_held.user AND item=native_held.item AND 'offline:'||session=native_held.source),
               (SELECT max(client_time) FROM playback_updates WHERE user=native_held.user AND item=native_held.item AND 'live:'||ticket=native_held.source),0);")?;
     }
+    // Replace the earlier trigger that ignored windows within the same percent.
+    tx.execute_batch("DROP TRIGGER IF EXISTS native_work_UPDATE")?;
     // Web, CLI imports and listeners can all change the same resources.
     // Maintain the clocks in SQLite so they cannot miss another writer.
     for (table, kind, user, keys) in [
@@ -117,7 +119,7 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
             }
             let condition = match (table, op) {
                 ("work", "UPDATE") => {
-                    "WHEN NEW.kind='align' AND (NEW.state<>OLD.state OR NEW.progress<>OLD.progress OR NEW.note<>OLD.note)"
+                    "WHEN NEW.kind='align' AND (NEW.state<>OLD.state OR NEW.progress<>OLD.progress OR NEW.cursor<>OLD.cursor OR NEW.note<>OLD.note)"
                 }
                 ("work", "INSERT") => "WHEN NEW.kind='align'",
                 ("work", "DELETE") => "WHEN OLD.kind='align'",

@@ -288,6 +288,103 @@ async fn native_conditional_writes_are_durable_and_private() {
     }
 }
 #[tokio::test]
+async fn native_analysis_exposes_safe_causes_and_the_resumable_checkpoint() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    let start = Pair::op(
+        &p.a,
+        "analysis",
+        p.a["analysis"]["revision"].as_i64().unwrap(),
+        json!({"action":"again","job":"map-one"}),
+    );
+    let next = p.send(&start, 200).await;
+    let id = next["job"].as_str().unwrap();
+    let c = p.store.connect().unwrap();
+    let status = |state: &str, note: &str| {
+        c.execute(
+            "UPDATE work SET state=?,note=? WHERE id=?",
+            [state, note, id],
+        )
+        .unwrap();
+    };
+    status(
+        "queued",
+        "Waiting for NVIDIA memory. Analysis will start automatically when 3 GiB is free.",
+    );
+    let queued = p.item(&p.a).await;
+    assert_eq!(queued["analysis"]["cause"], "gpu_memory");
+    assert_eq!(queued["analysis"]["state"], "queued");
+    status("running", "");
+    c.execute("UPDATE work SET progress=19,cursor=1 WHERE id=?", [id])
+        .unwrap();
+    let before = get(&p.app, "/v1/catalog", &p.token, 200).await;
+    let snapshot = before["snapshot"].as_str().unwrap();
+    let rev = &before["items"][0]["analysis"]["revision"];
+    // A completed window may advance the cursor within the same percent.
+    c.execute("UPDATE work SET cursor=2 WHERE id=?", [id])
+        .unwrap();
+    let delta = get(
+        &p.app,
+        &format!("/v1/changes?since={snapshot}"),
+        &p.token,
+        200,
+    )
+    .await;
+    let changes = delta["items"].as_array().unwrap();
+    assert_eq!(changes.len(), 2);
+    let checkpoint = json!({"cursor":2, "progress":19});
+    for item in changes {
+        assert_eq!(&item["analysis"]["revision"], rev);
+        assert_eq!(item["analysis"]["checkpoint"], checkpoint);
+        assert_eq!(item["analysis"].get("cause"), Some(&Value::Null));
+    }
+    for (note, cause) in [
+        (
+            "Speech model unavailable. Check the analysis settings and model file.",
+            "model_start",
+        ),
+        (
+            "NVIDIA could not start. Check GPU access and available memory, then retry.",
+            "gpu_start",
+        ),
+        ("Not enough storage. Free some space and retry.", "storage"),
+        ("private diagnostic /private/model.bin", "processing"),
+        (
+            "Speech recognition stopped. Retry to continue from the last saved passage.",
+            "inference",
+        ),
+    ] {
+        status("failed", note);
+        let item = p.item(&p.e).await;
+        let job = &item["analysis"];
+        assert_eq!(item["mapId"], "map-one");
+        assert_eq!(job["cause"], cause);
+        assert_eq!(job["state"], "failed");
+        assert_eq!(job["progress"], 19);
+        assert_eq!(job["checkpoint"], checkpoint);
+        assert!(!job.to_string().contains("private"));
+    }
+    p.app = http::router(p.store.clone()).unwrap();
+    let failed = p.item(&p.a).await;
+    let retry = Pair::op(
+        &p.a,
+        "analysis",
+        failed["analysis"]["revision"].as_i64().unwrap(),
+        json!({"action":"retry", "job":id}),
+    );
+    assert_eq!(p.send(&retry, 200).await["job"], id);
+    let resumed = p.item(&p.a).await;
+    assert_eq!(resumed["analysis"]["state"], "queued");
+    assert_eq!(resumed["analysis"]["checkpoint"], checkpoint);
+    assert_eq!(resumed["analysis"]["cause"], Value::Null);
+    status("mismatch", "");
+    let mismatch = p.item(&p.e).await;
+    assert_eq!(mismatch["analysis"]["cause"], "mismatch");
+    assert_eq!(mismatch["analysis"]["state"], "failed");
+    assert_eq!(mismatch["mapId"], "map-one");
+}
+
+#[tokio::test]
 async fn native_jobs_reject_stale_controls_and_duplicate_starts() {
     let mut p = Pair::new().await;
     p.join().await;

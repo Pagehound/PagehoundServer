@@ -109,10 +109,13 @@ pub(super) fn wave(value: f64, compact: bool) -> Markup {
 }
 fn completion(b: &Book, cursor: i64, pct: i64) -> f64 {
     if cursor > 0 && b.duration() > 0. && pct < 100 {
-        (100. * checked_seconds(b, cursor) / b.duration()).min(99.99)
-    } else {
-        pct as f64
+        let exact = (100. * checked_seconds(b, cursor) / b.duration()).min(99.99);
+        // The saved percentage is authoritative even for older window sizes.
+        if exact.floor() as i64 == pct {
+            return exact;
+        }
     }
+    pct as f64
 }
 fn again(key: &str, audio: &str, ebook: &str, manage: bool) -> Markup {
     html! {details.again{
@@ -135,6 +138,7 @@ pub(super) fn status(c: &Connection, u: &User, b: &Book, key: &str, q: &Options)
             @if let Some((id,state,_,_,_))=&row{a href=(format!("/activity?job={id}")){(if matches!(state.as_str(),"running"|"queued"|"paused"){"View progress"}else{"View details"})}}
         }
         @if let Some((id,state,progress,cursor,note))=&row{
+            @let note=jobs::analysis_issue(state,note).1;
             @let running=matches!(state.as_str(),"running"|"paused"|"queued");
             @let value=completion(b,*cursor,*progress);
             @let show_progress=running || state=="failed" && *cursor>0;
@@ -224,6 +228,12 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
             None
         };
         let cursor = r.get::<_, i64>(10)?;
+        let stored_note = s(5)?;
+        let note = if analysis {
+            jobs::analysis_issue(&state, &stored_note).1
+        } else {
+            &stored_note
+        };
         let checkpoint = analysis && state == "failed" && cursor > 0;
         let value = if analysis {
             completion(&b, cursor, progress)
@@ -268,7 +278,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                         @if detail && analysis && state=="running"{p.muted{"Pagehound is matching spoken passages to the ebook on your server. You can keep reading or listening separately."}}
                         @if s(6)?.starts_with("Downloading "){small{(s(6)?)}}
                     }
-                    @if !s(5)?.is_empty(){p{(s(5)?)}}
+                    @if !note.is_empty(){p{(note)}}
                     }
                     @if state=="mismatch"{p{"Too few passages matched. Both saved places are unchanged."}}
                     div.job-links{

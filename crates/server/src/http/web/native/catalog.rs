@@ -21,11 +21,15 @@ pub(in crate::http::web) fn follow(
 }
 pub(super) fn job(c: &Connection, e: &Book, a: &Book) -> Api<Option<Value>> {
     let rev = rev(c, "analysis", "", &a.id)?;
-    Ok(c.query_row("SELECT id,state,progress,note FROM work WHERE kind='align' AND item=? AND ebook=? ORDER BY updated DESC,rowid DESC LIMIT 1",
+    Ok(c.query_row("SELECT id,state,progress,note,cursor FROM work WHERE kind='align' AND item=? AND ebook=? ORDER BY updated DESC,rowid DESC LIMIT 1",
         params![a.id,e.id],|r|{
             let state=r.get::<_,String>(1)?;
             let name=match state.as_str() {"ready"=>"complete","mismatch"=>"failed",other=>other};
-            Ok(json!({"id":r.get::<_,String>(0)?,"state":name,"progress":r.get::<_,i64>(2)?,"note":r.get::<_,String>(3)?,"revision":rev}))
+            let progress = r.get::<_, i64>(2)?;
+            let (cause, note) = jobs::analysis_issue(&state, &r.get::<_,String>(3)?);
+            Ok(json!({"id":r.get::<_,String>(0)?,"state":name,"progress":progress,
+                "note":note,"cause":cause,"revision":rev,
+                "checkpoint":{"cursor":r.get::<_,i64>(4)?,"progress":progress}}))
         }).optional()?)
 }
 pub(in crate::http::web) fn map_id(c: &Connection, e: &Book, a: &Book) -> Api<Option<String>> {

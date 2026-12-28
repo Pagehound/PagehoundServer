@@ -327,6 +327,30 @@ fn input(cmd: &mut Command, b: &Book, i: usize) -> Result<fs::File> {
 
 const WAIT_GPU: &str =
     "Waiting for NVIDIA memory. Analysis will start automatically when 3 GiB is free.";
+const STORAGE_FULL: &str = "Not enough storage. Free some space and retry.";
+const INFERENCE_FAILED: &str =
+    "Speech recognition stopped. Retry to continue from the last saved passage.";
+const MODEL_START: &str = "Speech model unavailable. Check the analysis settings and model file.";
+const GPU_START: &str =
+    "NVIDIA could not start. Check GPU access and available memory, then retry.";
+const PROCESSING_FAILED: &str =
+    "Couldn’t process this edition. Check file access, formats and available storage.";
+
+// Work rows, including older jobs, store a fixed worker message. Only return
+// known messages to readers. Never pass through diagnostics or model paths.
+pub(super) fn analysis_issue(state: &str, note: &str) -> (Option<&'static str>, &'static str) {
+    match (state, note) {
+        ("queued", WAIT_GPU) => (Some("gpu_memory"), WAIT_GPU),
+        ("failed", MODEL_START) => (Some("model_start"), MODEL_START),
+        ("failed", GPU_START) => (Some("gpu_start"), GPU_START),
+        ("failed", INFERENCE_FAILED) => (Some("inference"), INFERENCE_FAILED),
+        ("failed", STORAGE_FULL) => (Some("storage"), STORAGE_FULL),
+        ("failed", _) => (Some("processing"), PROCESSING_FAILED),
+        ("mismatch", _) => (Some("mismatch"), ""),
+        _ => (None, ""),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GpuBusy {
     Starting,
@@ -458,21 +482,11 @@ fn dispatch(c: &mut Connection, s: &Store, index: usize) -> Result<()> {
         Err(e) => (
             "failed",
             match e.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
-                Some(std::io::ErrorKind::StorageFull) => {
-                    "Not enough storage. Free some space and retry."
-                }
-                _ if e.is::<InferenceFailed>() => {
-                    "Speech recognition stopped. Retry to continue from the last saved passage."
-                }
-                _ if e.to_string().starts_with("Model") => {
-                    "Speech model unavailable. Check the analysis settings and model file."
-                }
-                _ if e.to_string().starts_with("GPU") => {
-                    "NVIDIA could not start. Check GPU access and available memory, then retry."
-                }
-                _ => {
-                    "Couldn’t process this edition. Check file access, formats and available storage."
-                }
+                Some(std::io::ErrorKind::StorageFull) => STORAGE_FULL,
+                _ if e.is::<InferenceFailed>() => INFERENCE_FAILED,
+                _ if e.to_string().starts_with("Model") => MODEL_START,
+                _ if e.to_string().starts_with("GPU") => GPU_START,
+                _ => PROCESSING_FAILED,
             },
         ),
     };

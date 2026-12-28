@@ -1857,16 +1857,17 @@ async fn browser_sign_in_cookie_scope_and_optimistic_progress() {
     }
     // A failed recognition keeps the checkpoint, even when the job is retried.
     db.execute(
-        "UPDATE work SET state='failed',progress=66,cursor=1 WHERE id=?",
+        "UPDATE work SET state='failed',progress=66,cursor=1,note='private diagnostic /private/model.bin' WHERE id=?",
         [&id],
     )
     .unwrap();
     for path in [format!("/book/{audio}"), format!("/activity?job={id}")] {
         let failure = visit(&path, cookie, "", "").await.2;
         assert!(failure.contains("Needs attention") && failure.contains("Retry"));
-        assert!(failure.contains(r#"name="op" value="resume""#));
+        assert_eq!(failure.matches(r#"name="op" value="resume""#).count(), 1);
+        assert!(!failure.contains("private diagnostic"));
         assert!(failure.contains(&id) && !failure.contains("Analyze again"));
-        assert!(failure.contains(&format!("{id}-failed")) && failure.contains('%'));
+        assert!(failure.contains(&format!("{id}-failed")) && failure.contains("66%"));
     }
     assert_eq!(
         change("/web/work", &format!("op=resume&item={audio}&key={id}")).await,
@@ -1878,6 +1879,13 @@ async fn browser_sign_in_cookie_scope_and_optimistic_progress() {
             .exists([&id])
             .unwrap()
     );
+    db.execute("UPDATE work SET state='mismatch' WHERE id=?", [&id])
+        .unwrap();
+    for path in [format!("/book/{audio}"), format!("/activity?job={id}")] {
+        let mismatch = visit(&path, cookie, "", "").await.2;
+        assert_eq!(mismatch.matches("Analyze again").count(), 1);
+        assert!(!mismatch.contains("Retry"));
+    }
     // A fresh attempt must not destroy a working alignment, even on cancel.
     db.execute("UPDATE work SET state='ready' WHERE id=?", [&id])
         .unwrap();

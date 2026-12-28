@@ -69,6 +69,38 @@ An alias can narrow the candidates. New Audiobookshelf catalog imports retain th
 
 Send independent `import` operations for verified places. These skip listening history and automatic following. For a paired migration use `hold: true` on the first write and `hold: false` on the second. The first receipt and both editions in the owner's catalog expose `migrationHold: {id, first}`, the first operation ID and the edition it changed. Send that ID in `holdId` on the second write. A rejected second write leaves the hold in place. After discarding a local import, refresh both places and send `action: "release"` with `holdId` from either edition to retain both current server places. A late second write cannot complete an abandoned hold. To replace a reviewed place, use `action: "replace"` with `confirmed: true`. Include the current base and, for a pair, both generations, pairRevision and otherBase.
 
+## Tracking read-along analysis
+
+The paired editions share an `analysis` object for the latest job. Its `id` identifies the attempt, and `revision` protects job controls. A checkpoint update can change the catalog snapshot without invalidating those controls. In this example, speech recognition stopped at 19% after 42 completed windows.
+
+```json
+{
+  "id": "job-id",
+  "state": "failed",
+  "revision": 4,
+  "progress": 19,
+  "checkpoint": { "cursor": 42, "progress": 19 },
+  "cause": "inference",
+  "note": "Speech recognition stopped. Retry to continue from the last saved passage."
+}
+```
+
+The cursor counts completed audio windows, including skipped passages. Zero means no window has completed. The checkpoint percentage matches `progress` and survives failure. A retry continues the same job at the next window. Isolated invalid timestamps produce no guessed anchors. The normal coverage checks still apply.
+
+Use `cause` for decisions. The optional explanation in `note` contains only known server messages. A null cause means there is no specific issue. An older server may omit both `cause` and `checkpoint`.
+
+| State | Cause | Next step |
+| --- | --- | --- |
+| queued | gpu_memory | Wait for available GPU memory. The server checks automatically. |
+| failed | model_start | Retry after the server can load the speech model. |
+| failed | gpu_start | Retry after the server can start the GPU. |
+| failed | inference | Retry from the saved passage after speech recognition stopped. |
+| failed | storage | Retry after freeing server storage. |
+| failed | processing | Retry after checking the source files. |
+| failed | mismatch | Too few passages matched. Use `again` for a fresh analysis. |
+
+A failed replacement leaves the previous compatible map available. The `again` action creates a new job from the beginning.
+
 ## Installing read-along results
 
 A completed job can have paragraph cues only. Request re-analysis to create a word map. A prior usable map remains available during re-analysis. `GET /v1/maps/{mapId}` requires current download permission and access to both editions. Validate the ID, version, edition IDs and generations, ordered tracks, spine hashes and word bounds before switching maps. The maximum response is 32 MiB.
