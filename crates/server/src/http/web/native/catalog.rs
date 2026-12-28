@@ -4,8 +4,14 @@ pub(super) fn pair<'a>(b: &'a Book, m: &'a Book) -> (&'a Book, &'a Book) {
     if b.kind == "epub" { (b, m) } else { (m, b) }
 }
 pub(super) fn follow(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<(String, i64)> {
-    let mode=c.query_row("SELECT coalesce((SELECT mode FROM native_follow WHERE user=?1 AND ebook=?2 AND audio=?3),(SELECT follow FROM preferences WHERE user=?1),'ask')",params![u.id,e.id,a.id],|r|r.get(0))?;
-    let revision = rev(c, "preference", &u.id, "")? + rev(c, "follow", &u.id, &e.id)?;
+    let mode=c.query_row("SELECT coalesce((SELECT mode FROM native_follow WHERE user=?1 AND ebook=audio AND ebook IN (?2,?3) AND mode='apart'),(SELECT mode FROM native_follow WHERE user=?1 AND ebook=?2 AND audio=?3),(SELECT follow FROM preferences WHERE user=?1 AND ?2<>?3),'ask')",params![u.id,e.id,a.id],|r|r.get(0))?;
+    let revision = rev(c, "preference", &u.id, "")?
+        + rev(c, "follow", &u.id, &e.id)?
+        + if e.id != a.id {
+            rev(c, "follow", &u.id, &a.id)?
+        } else {
+            0
+        };
     Ok((mode, revision))
 }
 pub(super) fn job(c: &Connection, e: &Book, a: &Book) -> Api<Option<Value>> {
@@ -105,6 +111,10 @@ fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
         if u.download {
             result["mapId"] = json!(map_id(c, e, a)?);
         }
+    } else {
+        let (mode, revision) = follow(c, u, b, b)?;
+        result["follow"] = json!(mode);
+        result["followRevision"] = json!(revision);
     }
     Ok(result)
 }

@@ -3,9 +3,11 @@
 use super::*;
 use crate::catalog::recording;
 mod catalog;
+mod change;
 pub(in crate::http) fn routes() -> Router<App> {
     Router::new()
         .route("/v1/info", get(info))
+        .route("/v1/change", post(change::apply))
         .route("/v1/catalog", get(catalog::list))
         .route("/v1/changes", get(catalog::list))
         .route("/v1/items/{id}", get(catalog::detail))

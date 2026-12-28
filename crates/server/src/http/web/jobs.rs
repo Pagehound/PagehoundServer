@@ -33,45 +33,100 @@ pub(super) async fn submit(
     Form(f): Form<CommandForm>,
 ) -> Api<Response> {
     let raw = validate(&s, &h, &f.csrf)?;
-    let job=request(&s,raw,true,move|c,u,_|{
-        let b=book(c,&u.id,&f.item)?;
-        let access=rights(c,u)?;
-        if f.op=="start"{
-            let mut state="queued";
-            let mut ebook=None;
-            if b.kind!="audio"{return Err(BAD)}
-            match f.kind.as_str(){
-                "align"=>{
-                    let e=other(c,u,&b)?.ok_or(CONFLICT)?;
-                    if e.id!=f.key{return Err(CONFLICT)}
-                    if !access.analyze{state="requested"}
-                    ebook=Some(e.id);
-                }
-                "mp3"|"opus"|"m4b" if access.convert=>{
-                    if ![48,64,96,128,192].contains(&f.bitrate)||![1,2].contains(&f.channels){return Err(BAD)}
-                    if f.kind!="m4b" && media::chapters(&b).len()<2{return Err(BAD)}
-                }
-                _=>return Err(FORBIDDEN)
-            }
-            let key=id();
-            if c.execute("INSERT OR IGNORE INTO work(id,owner,item,ebook,kind,state,bitrate,channels,updated) VALUES(?,?,?,?,?,?,?,?,?)",params![key,u.id,b.id,ebook,f.kind,state,f.bitrate,f.channels,now()])?==0{return Err(CONFLICT)}
-            return Ok(key)
-        }
-        let (state,kind,ebook)=c.query_row("SELECT state,kind,ebook FROM work WHERE id=? AND item=?",params![f.key,b.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).optional()?.ok_or(MISSING)?;
-        if kind=="align" && other(c,u,&b)?.map(|e|e.id)!=ebook{return Err(CONFLICT)}
-        if !(if kind=="align" {access.analyze}else{access.convert}){return Err(FORBIDDEN)}
-        let next=match (f.op.as_str(),state.as_str()){
-            ("pause","running"|"queued")=>"paused",
-            ("resume","paused"|"requested"|"failed")=>"queued",
-            ("cancel","requested"|"running"|"queued"|"paused")=>"canceled",
-            ("discard","ready") if kind!="align"=>"expired",
-            _=>return Err(CONFLICT)
-        };
-        if c.execute("UPDATE OR IGNORE work SET state=?,owner=?,updated=?,auto=0,claim='',note='' WHERE id=?",params![next,u.id,now(),f.key])?!=1{return Err(CONFLICT)}
-        if next=="canceled"{c.execute("DELETE FROM cues WHERE job=?",[&f.key])?;}
-        Ok(f.key)
-    }).await?;
+    let job = request(&s, raw, true, move |c, u, _| apply(c, u, f)).await?;
     Ok(Redirect::to(&format!("/activity?job={job}")).into_response())
+}
+
+pub(super) fn alignment(c: &Connection, u: &User, item: &str, key: &str, op: &str) -> Api<String> {
+    apply(
+        c,
+        u,
+        CommandForm {
+            item: item.into(),
+            key: key.into(),
+            op: op.into(),
+            kind: "align".into(),
+            ..Default::default()
+        },
+    )
+}
+
+fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
+    let b = book(c, &u.id, &f.item)?;
+    let access = rights(c, u)?;
+    if f.op == "start" {
+        let mut state = "queued";
+        let mut ebook = None;
+        if b.kind != "audio" {
+            return Err(BAD);
+        }
+        match f.kind.as_str() {
+            "align" => {
+                let e = other(c, u, &b)?.ok_or(CONFLICT)?;
+                if e.id != f.key {
+                    return Err(CONFLICT);
+                }
+                if !access.analyze {
+                    state = "requested"
+                }
+                ebook = Some(e.id);
+            }
+            "mp3" | "opus" | "m4b" if access.convert => {
+                if ![48, 64, 96, 128, 192].contains(&f.bitrate) || ![1, 2].contains(&f.channels) {
+                    return Err(BAD);
+                }
+                if f.kind != "m4b" && media::chapters(&b).len() < 2 {
+                    return Err(BAD);
+                }
+            }
+            _ => return Err(FORBIDDEN),
+        }
+        let key = id();
+        if c.execute("INSERT OR IGNORE INTO work(id,owner,item,ebook,kind,state,bitrate,channels,updated) VALUES(?,?,?,?,?,?,?,?,?)",params![key,u.id,b.id,ebook,f.kind,state,f.bitrate,f.channels,now()])?==0{return Err(CONFLICT)}
+        return Ok(key);
+    }
+    let (state, kind, ebook) = c
+        .query_row(
+            "SELECT state,kind,ebook FROM work WHERE id=? AND item=?",
+            params![f.key, b.id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(MISSING)?;
+    if kind == "align" && other(c, u, &b)?.map(|e| e.id) != ebook {
+        return Err(CONFLICT);
+    }
+    if !(if kind == "align" {
+        access.analyze
+    } else {
+        access.convert
+    }) {
+        return Err(FORBIDDEN);
+    }
+    let next = match (f.op.as_str(), state.as_str()) {
+        ("pause", "running" | "queued") => "paused",
+        ("resume", "paused" | "requested" | "failed") => "queued",
+        ("cancel", "requested" | "running" | "queued" | "paused") => "canceled",
+        ("discard", "ready") if kind != "align" => "expired",
+        _ => return Err(CONFLICT),
+    };
+    if c.execute(
+        "UPDATE OR IGNORE work SET state=?,owner=?,updated=?,auto=0,claim='',note='' WHERE id=?",
+        params![next, u.id, now(), f.key],
+    )? != 1
+    {
+        return Err(CONFLICT);
+    }
+    if next == "canceled" {
+        c.execute("DELETE FROM cues WHERE job=?", [&f.key])?;
+    }
+    Ok(f.key)
 }
 
 pub(crate) fn start(store: Store) -> Result<()> {

@@ -337,24 +337,10 @@ pub(super) async fn update(
         for k in ["title","subtitle","publisher","isbn","asin","language","publishedYear","description"]{
             data[k]=json!(get(k));
         }
-        let mut series=data["series"].as_array().cloned().unwrap_or_default();
-        let name=get("seriesName");
-        if name.is_empty(){if !series.is_empty(){series.remove(0);}}
-        else{
-            let mut list=if let Some(v)=series.first().filter(|v|v["name"]==name){v.clone()}
-                else{directories::lists(c,u,&b.library,true)?.into_iter().find(|v|v["name"]==name).map(|v|json!({"id":v["id"],"name":name})).unwrap_or_else(||json!({"id":id(),"name":name}))};
-            list["sequence"]=json!(get("sequence"));
-            if series.is_empty(){series.push(list)}else{series[0]=list}
-        }
-        data["series"]=json!(series);
+        set_series(c,u,&b,&mut data,get("seriesName"),get("sequence"))?;
         data["updated"]=json!(at);
         let source=if edition_id(get("edition")){format!("Open Library · {}",get("edition"))}else{"Manual edit".into()};
-        let n=c.execute("INSERT INTO metadata(item,data,original,revision,updated,source,cover) SELECT ?1,?2,'{}',1,?3,?4,?5
-            WHERE ?6=0 OR EXISTS(SELECT 1 FROM metadata WHERE item=?1 AND revision=?6)
-            ON CONFLICT(item) DO UPDATE SET data=excluded.data,revision=revision+1,updated=excluded.updated,
-                source=excluded.source,cover=coalesce(excluded.cover,metadata.cover) WHERE metadata.revision=?6",
-            params![b.id,data.to_string(),at,source,cover,rev])?;
-        if n!=1{return Err(CONFLICT)}
+        persist(c,&b,&data,&source,cover,rev,at)?;
         Ok(path)
     }).await;
     match result{
@@ -362,4 +348,106 @@ pub(super) async fn update(
         Err(Error(Code::CONFLICT))=>Ok((Code::CONFLICT,document("Metadata changed",html!{main.message{h1{"Metadata changed"}p{"Another edit was saved first. Your changes have not been applied."}a href="/library"{"Reload library"}}},false)).into_response()),
         Err(e)=>Err(e)
     }
+}
+
+fn set_series(
+    c: &Connection,
+    u: &User,
+    b: &Book,
+    data: &mut Value,
+    name: &str,
+    sequence: &str,
+) -> Api<()> {
+    let mut series = data["series"].as_array().cloned().unwrap_or_default();
+    if name.is_empty() {
+        if !series.is_empty() {
+            series.remove(0);
+        }
+    } else {
+        let mut list = if let Some(v) = series.first().filter(|v| v["name"] == name) {
+            v.clone()
+        } else {
+            directories::lists(c, u, &b.library, true)?
+                .into_iter()
+                .find(|v| v["name"] == name)
+                .map(|v| json!({"id":v["id"],"name":name}))
+                .unwrap_or_else(|| json!({"id":id(),"name":name}))
+        };
+        list["sequence"] = json!(sequence);
+        if series.is_empty() {
+            series.push(list)
+        } else {
+            series[0] = list
+        }
+    }
+    data["series"] = json!(series);
+
+    Ok(())
+}
+fn persist(
+    c: &Connection,
+    b: &Book,
+    data: &Value,
+    source: &str,
+    cover: Option<Vec<u8>>,
+    rev: i64,
+    at: i64,
+) -> Api<()> {
+    let n=c.execute("INSERT INTO metadata(item,data,original,revision,updated,source,cover) SELECT ?1,?2,'{}',1,?3,?4,?5
+            WHERE ?6=0 OR EXISTS(SELECT 1 FROM metadata WHERE item=?1 AND revision=?6)
+            ON CONFLICT(item) DO UPDATE SET data=excluded.data,revision=revision+1,updated=excluded.updated,
+                source=excluded.source,cover=coalesce(excluded.cover,metadata.cover) WHERE metadata.revision=?6",
+            params![b.id,data.to_string(),at,source,cover,rev])?;
+    if n != 1 {
+        return Err(CONFLICT);
+    }
+
+    Ok(())
+}
+pub(super) fn native_edit(c: &Connection, u: &User, b: &Book, f: &Value, base: i64) -> Api<i64> {
+    operator(c, u)?;
+    let mut data = b.info.clone();
+    let at = now();
+    for field in ["title", "author", "description"] {
+        if let Some(x) = f.get(field) {
+            let value = x.as_str().ok_or(BAD)?.trim();
+            if value.len() > if field == "description" { 64000 } else { 4096 }
+                || field == "title" && value.is_empty()
+            {
+                return Err(BAD);
+            }
+            if field == "author" && b.author != value {
+                data["contributors"] = json!(split(value, ';'));
+            }
+            data[field] = json!(value);
+        }
+    }
+    if let Some(genres) = f.get("genres") {
+        let list = genres.as_array().ok_or(BAD)?;
+        if list.len() > 256
+            || list
+                .iter()
+                .any(|g| g.as_str().is_none_or(|g| g.len() > 256))
+        {
+            return Err(BAD);
+        }
+        data["genres"] = genres.clone();
+    }
+    if f.get("series").is_some() || f.get("number").is_some() {
+        let name = f["series"]
+            .as_str()
+            .unwrap_or_else(|| b.info["series"][0]["name"].as_str().unwrap_or_default())
+            .trim();
+        let number = f["number"]
+            .as_str()
+            .unwrap_or_else(|| b.info["series"][0]["sequence"].as_str().unwrap_or_default())
+            .trim();
+        if name.len() > 4096 || number.len() > 128 {
+            return Err(BAD);
+        }
+        set_series(c, u, b, &mut data, name, number)?;
+    }
+    data["updated"] = json!(at);
+    persist(c, b, &data, "Manual edit", None, base, at)?;
+    Ok(base + 1)
 }
