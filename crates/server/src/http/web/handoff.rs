@@ -58,27 +58,25 @@ pub(super) fn switch(
             && !p.finished
         {
             let choice = if reading {
-                if let Some((part, para)) = native::web_cue(c, e, &id, mp.seconds)? {
-                    Some((
+                native::web_cue(c, e, &id, mp.seconds)?.map(|(part, para)| {
+                    (
                         format!("/read/{}?spine={part}&paragraph={para}", e.id),
                         format!("Read where you listened · {}", view::clock(mp.seconds)),
                         part != p.spine || para.abs_diff(p.paragraph) > 1,
-                    ))
-                } else {
-                    None
-                }
-            } else if let Some(sec) = native::web_page(c, u, e, a, &id)? {
-                Some((
-                    format!("/listen/{}?at={sec}", a.id),
-                    format!(
-                        "Listen from section {} · {}",
-                        mp.spine + 1,
-                        view::clock(sec)
-                    ),
-                    (sec - p.seconds).abs() > 12.,
-                ))
+                    )
+                })
             } else {
-                None
+                native::web_page(c, u, e, a, &id)?.map(|sec| {
+                    (
+                        format!("/listen/{}?at={sec}", a.id),
+                        format!(
+                            "Listen from section {} · {}",
+                            mp.spine + 1,
+                            view::clock(sec)
+                        ),
+                        (sec - p.seconds).abs() > 12.,
+                    )
+                })
             };
             if let Some((url, label, different)) = choice
                 && different
