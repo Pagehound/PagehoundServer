@@ -145,6 +145,22 @@ pub(crate) fn start(store: Store) -> Result<()> {
             let _ = fs::remove_dir_all(item.path());
         }
     }
+    // Fingerprints are computed sequentially, outside the writer lock.
+    // A missing or invalid EPUB does not stall jobs or server startup.
+    let profiles = store.clone();
+    thread::spawn(move || {
+        loop {
+            let worked = profiles
+                .connect()
+                .and_then(|c| native::profiles::index_next(&c))
+                .unwrap_or(false);
+            thread::sleep(if worked {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(30)
+            });
+        }
+    });
     for index in 0..3 {
         let db = store.clone();
         thread::spawn(move || {

@@ -29,7 +29,7 @@ fn set(c: &Connection, u: &User, b: &Book, target: &Value, history: bool) -> Api
             )?;
         }
     } else {
-        let spine = target["spine"].as_i64().ok_or(BAD)?;
+        let spine = profiles::raw(c, b, target["spine"].as_i64().ok_or(BAD)?)?;
         let para = target["paragraph"].as_i64().ok_or(BAD)?;
         c.execute("INSERT INTO reading VALUES(?,?,?,?,?,?,?) ON CONFLICT(user,item) DO UPDATE SET spine=excluded.spine,paragraph=excluded.paragraph,
             revision=excluded.revision,updated=excluded.updated,finished=excluded.finished",params![u.id,b.id,spine,para,next,at,finished])?;
@@ -304,7 +304,9 @@ fn propagate(
         target["paragraph"] = json!(para);
         target["anchor"] = json!({"word":word,"version":1,"generation":recording(&e.tracks)});
     } else {
-        let part = source["spine"].as_i64().ok_or(BAD)?;
+        let Some(part) = source["spine"].as_i64() else {
+            return Ok(());
+        };
         let at = if let Some(word) = source["anchor"]["word"].as_i64() {
             if source["anchor"].get("version").is_some() && source["anchor"]["version"] != 1 {
                 return Ok(());

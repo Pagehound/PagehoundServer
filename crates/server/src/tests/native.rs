@@ -256,7 +256,7 @@ async fn native_conditional_writes_are_durable_and_private() {
         &p.e,
         "bookmark",
         0,
-        json!({"label":"Here","spine":1,"paragraph":3,"anchor":{"word":17}}),
+        json!({"label":"Here","spine":0,"paragraph":3,"anchor":{"word":17}}),
     );
     let r = p.send(&mark, 200).await;
     assert_eq!(r["bookmark"], mark["id"]);
@@ -643,4 +643,54 @@ async fn interrupted_import_needs_current_revisions_to_replace_or_release() {
     replace["confirmed"] = json!(true);
     assert_eq!(p.send(&replace, 200).await["place"]["seconds"], 3.);
     assert_eq!(p.item(&p.e).await["place"]["anchor"]["word"], 1);
+}
+
+#[tokio::test]
+async fn mobile_spine_and_web_bookmarks_survive_non_linear_front_matter() {
+    let mut p = Pair::new().await;
+    let c = p.store.connect().unwrap();
+    // Simulate a managed copy whose scanner digest is namespaced.
+    c.execute(
+        "UPDATE items SET digest='copy:'||digest WHERE kind='epub'",
+        [],
+    )
+    .unwrap();
+    assert!(http::web::native::profiles::index_next(&c).unwrap());
+    assert!(!http::web::native::profiles::index_next(&c).unwrap());
+    p.refresh().await;
+    let profile = &p.e["textProfile"];
+    assert_eq!(profile["version"], 1);
+    assert_eq!(profile["spine"].as_array().unwrap().len(), 1);
+    let words = pagehound_trial::text::words_for_index(
+        include_str!("../../../analysis/fixtures/meadow.txt"),
+        true,
+    );
+    assert_eq!(profile["spine"][0]["words"], words.len());
+    let mark = Pair::op(
+        &p.e,
+        "bookmark",
+        0,
+        json!({"label":"Opening","spine":0,"paragraph":1}),
+    );
+    p.send(&mark, 200).await;
+    let page = p.movement(false, json!({"spine":0,"paragraph":1,"anchor":{"word":2}}));
+    p.send(&page, 200).await;
+    assert_eq!(
+        c.query_row("SELECT spine FROM marks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        c.query_row("SELECT spine FROM reading", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    p.refresh().await;
+    assert_eq!(p.e["place"]["spine"], 0);
+    assert_eq!(p.e["bookmarks"][0]["spine"], 0);
+    c.execute("UPDATE reading SET spine=0,revision=revision+1", [])
+        .unwrap();
+    p.refresh().await;
+    assert!(p.e["place"]["spine"].is_null());
+    assert!(p.e["place"]["anchor"].is_null());
 }

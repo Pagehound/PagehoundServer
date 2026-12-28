@@ -109,6 +109,7 @@ fn edit(c: &Connection, u: &User, b: &Book, f: &Value, kind: &str, base: i64) ->
                 let key = f["id"].as_str().ok_or(BAD)?;
                 let label = f["label"].as_str().unwrap_or_default().trim();
                 let (sec, spine, para, anchor) = coordinates(b, f)?;
+                let spine = profiles::raw(c, b, spine)?;
                 if label.len() > 300 {
                     return Err(BAD);
                 }
@@ -227,7 +228,7 @@ fn analysis(c: &Connection, u: &User, b: &Book, f: &Value, base: i64) -> Api<Val
 }
 fn collection(c: &Connection, u: &User, key: &str, f: &Value, base: i64) -> Api<Value> {
     if let Some(generation) = f["generation"].as_str().filter(|s| !s.is_empty())
-        && generation != identity(c)?["generation"].to_string()
+        && generation.parse::<i64>().ok() != identity(c)?["generation"].as_i64()
     {
         return Err(CONFLICT);
     }

@@ -289,9 +289,15 @@ pub(crate) fn inspect(
         "oversized metadata"
     );
     f.rewind()?;
+    t.digest = track_digest(&mut f, t.bytes)?;
+    ensure!(t.matches(&f.metadata()?), "media changed during read");
+    Ok(t)
+}
+
+fn track_digest(f: &mut impl Read, len: u64) -> Result<String> {
     let mut hash = Sha256::new();
-    hash.update(format!("{}:", t.bytes));
-    let mut remaining = t.bytes;
+    hash.update(format!("{}:", len));
+    let mut remaining = len;
     let mut block = vec![0; 524288];
     while remaining > 0 {
         let n = remaining.min(block.len() as u64) as usize;
@@ -299,9 +305,22 @@ pub(crate) fn inspect(
         hash.update(format!("{:x}", Sha256::digest(&block[..n])));
         remaining -= n as u64;
     }
-    t.digest = format!("{:x}", hash.finalize());
-    ensure!(t.matches(&f.metadata()?), "media changed during read");
-    Ok(t)
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+#[test]
+fn mobile_file_identity_crosses_block_boundaries() {
+    // Same vector as Sniff Reader MediaIdentityTest.
+    let data = (0..524307).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    let hash = track_digest(&mut data.as_slice(), data.len() as u64).unwrap();
+    assert_eq!(
+        hash,
+        "7b934e1e04e979d3d3835582dcb3569d41faf47647490c425aa9a767d01d2a2e"
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(hash.as_bytes())),
+        "69961920727ae73845a0187e7c83d468ae61856dcfc3a365a107439a58f72d3d"
+    );
 }
 
 fn number(t: &Track) -> Option<u32> {

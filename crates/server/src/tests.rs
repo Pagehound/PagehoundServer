@@ -392,6 +392,19 @@ fn accepted_epub_restores_to_a_new_root_with_bookmarks_and_place() {
     )
     .unwrap();
     drop(c);
+    let mut db = s.connect().unwrap();
+    db.execute_batch(include_str!("http/catalog.sql")).unwrap();
+    db.execute_batch(include_str!("http/web/schema.sql"))
+        .unwrap();
+    http::web::native::init(&mut db).unwrap();
+    let generation = |db: &rusqlite::Connection| {
+        db.query_row("SELECT generation FROM native_identity", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let before = generation(&db);
+    drop(db);
     let path = dir.path().join("save.age");
     s.backup(&path, PASSWORD.into()).unwrap();
     fs::remove_dir_all(&s.0).unwrap();
@@ -399,6 +412,7 @@ fn accepted_epub_restores_to_a_new_root_with_bookmarks_and_place() {
     restored.restore(&path, PASSWORD.into()).unwrap();
     restored.scan(false).unwrap();
     let c = restored.connect().unwrap();
+    assert_ne!(before, generation(&c));
     let (newroot,tracks)=c.query_row("SELECT root,tracks FROM reading_copies JOIN items ON items.id=item WHERE active=1 AND item='managed'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap();
     let decoded: Vec<crate::catalog::Track> = serde_json::from_str(&tracks).unwrap();
     assert_eq!(track.digest, decoded[0].digest);

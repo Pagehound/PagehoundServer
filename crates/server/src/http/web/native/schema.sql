@@ -65,3 +65,7 @@ CREATE TRIGGER IF NOT EXISTS native_pair_cleanup AFTER DELETE ON pairs BEGIN
  DELETE FROM native_follow WHERE ebook=old.ebook AND audio=old.audio;
  DELETE FROM native_previous WHERE item IN (old.ebook,old.audio) OR other IN (old.ebook,old.audio);
 END;
+CREATE TABLE IF NOT EXISTS native_text(
+ item TEXT PRIMARY KEY REFERENCES items ON DELETE CASCADE, generation TEXT NOT NULL,
+ reading_order TEXT NOT NULL, profile TEXT, description TEXT NOT NULL
+) STRICT;

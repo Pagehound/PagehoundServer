@@ -6,6 +6,7 @@ mod catalog;
 mod change;
 mod maps;
 mod positions;
+pub(crate) mod profiles;
 pub(super) use catalog::follow;
 pub(super) use positions::{blocked, resolve};
 pub(in crate::http) use positions::{external, hold};
@@ -30,7 +31,7 @@ pub(in crate::http) fn routes() -> Router<App> {
         .layer(DefaultBodyLimit::max(128 * 1024))
 }
 
-pub(in crate::http) fn init(c: &mut Connection) -> rusqlite::Result<()> {
+pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(include_str!("native/schema.sql"))?;
     tx.execute(
@@ -54,6 +55,7 @@ pub(in crate::http) fn init(c: &mut Connection) -> rusqlite::Result<()> {
         ("native_held", "held", "$.user", "$.item"),
         ("pairs", "pair", "''", "$.ebook|$.audio"),
         ("work", "analysis", "''", "$.item|$.ebook"),
+        ("native_text", "profile", "''", "$.item"),
         ("metadata", "metadata", "''", "$.item"),
         ("edition_aliases", "alias", "''", "$.item"),
         ("items", "edition", "''", "$.id"),

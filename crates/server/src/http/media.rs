@@ -48,8 +48,9 @@ pub(super) struct Package {
     zip: ZipArchive<File>,
     cover: Option<String>,
     pub(super) spine: Vec<String>,
+    pub(super) linear: Vec<usize>,
     toc: Vec<String>,
-    description: String,
+    pub(super) description: String,
     pub(super) language: Option<String>,
 }
 fn xml(src: &str) -> Result<Document<'_>> {
@@ -121,6 +122,14 @@ impl Package {
             !spine.is_empty() && spine.len() <= 4096,
             "invalid reading order"
         );
+        // Web places persist raw OPF offsets. Readium exposes only the
+        // linear reading order. Keep both indexes without renumbering history.
+        let linear = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("itemref"))
+            .enumerate()
+            .filter_map(|(i, n)| (n.attribute("linear") != Some("no")).then_some(i))
+            .collect();
         let mut labels = HashMap::new();
         if let Some(nav) = ncx.or(nav)
             && let Ok(bytes) = entry(&mut zip, &nav, 1048576)
@@ -170,6 +179,7 @@ impl Package {
             zip,
             cover,
             spine,
+            linear,
             toc,
             description,
             language: doc

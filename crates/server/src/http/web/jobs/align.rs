@@ -171,6 +171,14 @@ fn mobile_word_offsets_are_bound_to_normalized_text() {
         json!({"words":4,"sha256":digest("cafe's one 42 after")})
     );
     assert_eq!(
+        mobile.spine[0]["sha256"],
+        "86671fd3f7225ab2dcb5ee26ef5bcde91561e7493555227b2bf6ceb185ac1973"
+    );
+    assert_eq!(
+        mobile.spine[1]["sha256"],
+        "6effe1dfa4fe8853f55b5c6d6f684bdc2ef0237cab451d72e0562342e7de73cc"
+    );
+    assert_eq!(
         mobile.offsets,
         vec![Some(0), Some(1), Some(2), None, Some(3), Some(4), Some(5)]
     );
@@ -223,10 +231,18 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
     let mut mobile = MobileIndex::default();
     for part in 0..epub.spine.len() {
         let lines = epub.paragraphs(part)?;
-        mobile.section(&lines, legacy)?;
+        let chapter = epub.linear.binary_search(&part).ok();
+        if chapter.is_some() {
+            mobile.section(&lines, legacy)?;
+        }
         for (para, line) in lines.into_iter().enumerate() {
             let tokens = words_for_index(&line, legacy);
             ensure!(words.len() + tokens.len() < 800000, "Book too large");
+            if chapter.is_none() {
+                mobile
+                    .offsets
+                    .extend(std::iter::repeat_n(None, tokens.len()));
+            }
             loc.extend(std::iter::repeat_n((part, para), tokens.len()));
             words.extend(tokens);
         }
@@ -396,10 +412,11 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
                         && stamp > latest
                         && stamp < (j.book.duration() * 1000.) as i64
                         && let Some(word) = mobile.offsets[n]
+                        && let Ok(chapter) = epub.linear.binary_search(&part)
                     {
                         tx.execute(
                             "INSERT INTO native_cues VALUES(?,?,?,?,?)",
-                            params![j.key, stamp, word as i64, part as i64, para as i64],
+                            params![j.key, stamp, word as i64, chapter as i64, para as i64],
                         )?;
                         latest = stamp;
                     }

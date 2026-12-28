@@ -41,11 +41,24 @@ fn marks(c: &Connection, u: &User, b: &Book, revision: i64) -> Api<Vec<Value>> {
         Ok(json!({"id":r.get::<_,String>(0)?,"seconds":r.get::<_,f64>(1)?,"spine":r.get::<_,i64>(2)?,
              "paragraph":r.get::<_,i64>(3)?,"label":r.get::<_,String>(4)?,"anchor":anchor,"revision":revision,"added":r.get::<_,i64>(6)?}))
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut list: Vec<Value> = rows.collect::<rusqlite::Result<_>>()?;
+    if b.kind == "epub" && !list.is_empty() {
+        let order = profiles::order(c, b)?;
+        for mark in &mut list {
+            let raw = mark["spine"].as_u64().ok_or(CONFLICT)? as usize;
+            mark["spine"] = json!(order.binary_search(&raw).ok());
+        }
+    }
+    Ok(list)
 }
 
 pub(super) fn current(c: &Connection, u: &User, b: &Book) -> Api<Value> {
     let p = place(c, u, b)?;
+    let spine = if b.kind == "epub" && p.revision > 0 {
+        profiles::order(c, b)?.binary_search(&p.spine).ok()
+    } else {
+        Some(p.spine)
+    };
     let anchor = c
         .query_row(
             "SELECT anchor FROM native_anchor WHERE user=? AND item=? AND revision=?",
@@ -55,7 +68,7 @@ pub(super) fn current(c: &Connection, u: &User, b: &Book) -> Api<Value> {
         .optional()?
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
     Ok(
-        json!({"revision":p.revision,"seconds":p.seconds,"spine":p.spine,"paragraph":p.paragraph,"updated":p.updated,"finished":p.finished,"anchor":anchor}),
+        json!({"revision":p.revision,"seconds":p.seconds,"spine":spine,"paragraph":p.paragraph,"updated":p.updated,"finished":p.finished,"anchor":anchor}),
     )
 }
 fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
@@ -106,6 +119,25 @@ fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
         "rating":ratings::get(c,u,b)?.unwrap_or_default(),"ratingRevision":rev(c,"rating",&u.id,&b.id)?,
         "bookmarks":marks(c,u,b,mr)?,"bookmarksRevision":mr,"follow":"ask","followRevision":0
     });
+    if b.kind == "epub" {
+        let row = c
+            .query_row(
+                "SELECT profile,description FROM native_text WHERE item=? AND generation=?",
+                params![b.id, recording(&b.tracks)],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if let Some((profile, description)) = row {
+            if u.download
+                && let Some(data) = profile
+            {
+                result["textProfile"] = serde_json::from_str(&data).map_err(|_| CONFLICT)?;
+            }
+            if b.info["description"].is_null() {
+                result["description"] = json!(description);
+            }
+        }
+    }
     if let Some(mate) = other(c, u, b)? {
         let (e, a) = pair(b, &mate);
         let (mode, revision) = follow(c, u, e, a)?;
@@ -216,9 +248,18 @@ fn page(c: &Connection, u: &User, q: Page) -> Reply {
     }
     // Delta rows replace complete editions, including the bookmark list.
     // Grant changes invalidate the whole snapshot, even midway through a page.
-    let mut list=c.prepare("SELECT i.id,i.active FROM items i JOIN grants g ON g.library=i.library WHERE g.user=?1 AND i.id>?2 AND i.kind IN ('epub','audio') AND
-            ((?3<0 AND i.active) OR (?3>=0 AND EXISTS(SELECT 1 FROM native_versions WHERE user IN ('',?1) AND seq>?3
-            AND (item=i.id OR item IN (SELECT CASE WHEN ebook=i.id THEN audio ELSE ebook END FROM joined_books WHERE user=?1 AND i.id IN (ebook,audio)))))) ORDER BY i.id LIMIT 51")?;
+    let mut list = c.prepare(
+        "WITH changed(item) AS MATERIALIZED (
+        SELECT DISTINCT item FROM native_versions WHERE ?3>=0 AND user IN ('',?1) AND seq>?3
+    ), affected(item) AS (
+        SELECT item FROM changed
+        UNION SELECT ebook FROM joined_books WHERE user=?1 AND audio IN changed
+        UNION SELECT audio FROM joined_books WHERE user=?1 AND ebook IN changed
+    )
+    SELECT i.id,i.active FROM items i JOIN grants g ON g.library=i.library
+    WHERE g.user=?1 AND i.id>?2 AND i.kind IN ('epub','audio') AND
+        ((?3<0 AND i.active) OR (?3>=0 AND i.id IN affected)) ORDER BY i.id LIMIT 51",
+    )?;
     let mut items = vec![];
     let mut removed = vec![];
     let mut last = String::new();

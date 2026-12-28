@@ -1,0 +1,74 @@
+# Pagehound native API v1
+
+Use HTTPS and JSON. Send the access token as `Authorization: Bearer …` on each authenticated request. Clients must keep tokens on the configured origin, reject redirects and omit cookies. Paths returned by the server start at the origin root.
+
+## Signing in
+
+1. `GET /v1/info` returns `product` (Pagehound), `version` (1), `instance` (stable ID) and `generation` (positive 64-bit integer). A restore changes the generation and revokes existing logins.
+2. `POST /v1/session` accepts `username`, `password` and optional `preview: true`. A preview issues a 15-minute access token for the account, catalog and item comparison. It has no refresh token, file access or editing rights.
+3. Confirm the preview with `POST /v1/activate`. Discard it with `POST /v1/logout`. Activation consumes the preview. A normal session or activation includes `accessToken` and `refreshToken`.
+4. `POST /v1/refresh` accepts `refreshToken` and rotates both tokens. Serialize refreshes per login. Access tokens last an hour and the login lasts 30 days. On expiry preserve local changes and require sign-in to the same account.
+5. `GET /v1/me` returns discovery fields, `userId`, `username`, `libraries` (ID and name), `download`, `analyze`, `manage`, `metadata`, `markRead` and `finishRevision`. These fields also accompany session and catalog responses. Scope local state by server origin, instance, generation, user ID and the installation's own binding.
+
+## Synchronizing a library
+
+Fetch `GET /v1/catalog`. Keep requesting the returned `cursor` until it is null. Each response contains up to 50 editions. Stage the whole snapshot before publishing it locally. Keep the first page's `collections` list, including private and shared collections. Each has `id`, `name`, `shared`, `revision` and an ordered `items` array of edition IDs.
+
+Send the preceding `snapshot` as `since` to either `/v1/catalog` or `/v1/changes` for deltas. Keep `since` fixed across pages. Replace full edition records from `items` and remove IDs in `removed`. A deleted bookmark disappears from the replacement edition. A changed or invalid cursor returns HTTP 410. Discard that partial response and request a fresh snapshot. A grant change also requires a fresh snapshot.
+
+`GET /v1/items/{id}` returns a single edition. Each EPUB or recording has an opaque ID and a content generation. `pair` is the authorized companion ID, if any. A user's `place`, `rating`, `bookmarks`, `follow` and held listener candidates travel with the edition. `GET /v1/bookmarks?item={id}` returns only that edition's personal bookmarks.
+
+The `cover`, contributor portraits and ordered `tracks[].path` are authenticated paths. Stream-only accounts get playback paths for audio and an empty EPUB path. Original files support byte ranges and ETags. Recheck permissions before using downloaded media. A path alone does not confer access.
+
+The track field `sha256` is the scanner's block digest. Hash the ASCII decimal byte count, a colon and the consecutive lowercase hexadecimal SHA-256 digests of 524288-byte blocks. The final block can be shorter. Hash the ordered track digests joined by a vertical bar to obtain the edition generation. Both outer hashes are SHA-256 encoded as lowercase hex.
+
+## Sending changes
+
+Send one operation at a time to `POST /v1/change`. The operation ID is a new UUID. Persist the full payload before sending it. If the response is lost, replay the same operation with the same ID. Pagehound commits a successful write and its receipt together. Reusing a successful ID with a different payload returns HTTP 409.
+
+```json
+{
+  "id": "c19efb78-bc59-4625-9cfa-6d85178d7964",
+  "kind": "rating",
+  "item": "edition-id",
+  "generation": "edition-generation",
+  "base": 2,
+  "stars": 5,
+  "pairRevision": 1,
+  "otherGeneration": "companion-generation",
+  "otherBase": 3
+}
+```
+
+Use the current edition generation for all edition writes. Include the companion generation on paired edits. Use the resource's own revision as `base`, including zero when it is absent. A successful receipt includes `revision` and, when applicable, `otherRevision`. Apply a receipt only to a later change based on the version it consumed. HTTP 401 requires renewed credentials. HTTP 403 indicates a permission denial, 404 an inaccessible target and 409 a stale or conflicting edit. Refresh and let the reader choose before issuing a replacement operation.
+
+| Kind | Base | Fields |
+| --- | --- | --- |
+| rating | ratingRevision | stars from 1 to 5, or 0 to clear. Include pairRevision and the companion rating revision as otherBase. |
+| bookmark | bookmarksRevision | seconds for audio or spine and paragraph for EPUB, optional anchor and label. The operation UUID is the bookmark ID. |
+| unbookmark | bookmarksRevision | bookmark ID in bookmark |
+| metadata | metadataRevision | title, author, description, genres, series and number. Requires edit permission. |
+| collection | collection revision | item is the collection ID, a fresh UUID on create. Send action create, rename, add, remove or delete. Include name or member as appropriate. Use the instance generation as a decimal string. Shared collections are read-only. |
+| join, separate | pairRevision | other is the companion ID, otherBase its pair revision. Requires management permission. |
+| analysis | analysis.revision | action start, pause, resume, retry, cancel, again or approve. Include pairRevision and the current job ID in job when present. The receipt includes job. |
+| follow | followRevision | mode ask, apart or together and pairRevision. Standalone editions support apart and ask. |
+| finishPreference | finishRevision | item is the authenticated user ID. Send markRead as a boolean. |
+| place | place.revision | Direct coordinates and finished. For a pair include pairRevision, otherBase for the companion place, mapId and followRevision. |
+| resolve | place.revision | held is the candidate ID. Send choice keep or accept. |
+| import | place.revision | Direct coordinates and pairRevision. See migration below. |
+
+Use zero-based reading order, excluding non-linear EPUB entries. An anchor may contain the generation, a version 1 global word, a bounded Readium locator, chapter fraction and context. A web place outside the linear spine has a null spine and needs review. Audio uses absolute seconds. If a track is supplied, its zero-based index, digest and offset must agree with the timestamp. Anchors have a 16 KiB limit.
+
+A direct move may update the companion once. The receipt contains `place` and, only if changed, `otherPlace`. Send `consent: true` only for an explicit **Ask me** decision for the current pair and map. Unmatched passages leave the other place alone. Automatic seeks require a recording longer than 15 seconds and at least 15 seconds remaining. Explicit `action: "finish"` and `action: "reset"` apply to both formats. For `action: "undo"`, supply the earlier direct coordinates. The server can restore the companion from the preceding change if neither place has moved.
+
+## Importing an old device
+
+An alias can narrow the candidates. New Audiobookshelf catalog imports retain the source item ID. Older imports may have no alias. Check all track hashes, sizes and order. The server indexes EPUB `textProfile` in the background for matching rewritten copies. A profile is optional and does not authorize using a different file for a map.
+
+Send independent `import` operations for verified places. These skip listening history and automatic following. For a paired migration use `hold: true` on the first write and `hold: false` on the second. A rejected second write leaves the hold in place. To retain the server place, use `action: "release"` on the second edition. To replace a reviewed place, use `action: "replace"` with `confirmed: true`. Include the current base and, for a pair, both generations, pairRevision and otherBase.
+
+## Installing read-along results
+
+A completed job can have paragraph cues only. Request re-analysis to create a word map. A prior usable map remains available during re-analysis. `GET /v1/maps/{mapId}` requires current download permission and access to both editions. Validate the ID, version, edition IDs and generations, ordered tracks, spine hashes and word bounds before switching maps. The maximum response is 32 MiB.
+
+Each spine record contains a word count and the SHA-256 of version 1 words separated by one ASCII space, without a trailing space. The shared test vector `Café’s ONE 42`, `二`, `after` normalizes to `cafe's one 42 after`. Anchors are arrays of milliseconds, global word, spine and paragraph. Gaps are half-open millisecond intervals. Neither device should infer a position inside a gap. Installing a map never moves progress.
