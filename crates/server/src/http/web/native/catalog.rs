@@ -115,7 +115,7 @@ fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
         "description":b.info["description"].as_str().unwrap_or_default(),"genres":b.info["genres"].as_array().cloned().unwrap_or_default(),
         "narrators":b.info["narrators"].as_array().cloned().unwrap_or_default(),"metadataRevision":metadata,
         "tracks":tracks,"chapters":chapters,"place":current(c,u,b)?,"held":held,
-        "pair":null,"pairRevision":rev(c,"pair","",&b.id)?,"mapId":null,"analysis":null,
+        "pair":null,"tied":false,"pairRevision":rev(c,"pair","",&b.id)?,"mapId":null,"analysis":null,
         "rating":ratings::get(c,u,b)?.unwrap_or_default(),"ratingRevision":rev(c,"rating",&u.id,&b.id)?,
         "bookmarks":marks(c,u,b,mr)?,"bookmarksRevision":mr,"follow":"ask","followRevision":0
     });
@@ -160,8 +160,13 @@ fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
                     .exists(params![u.id, a.id])?
             );
         }
-        if u.download {
-            result["mapId"] = json!(map_id(c, e, a)?);
+        if u.download
+            && let Some(map) = map_id(c, e, a)?
+        {
+            result["tied"] = json!(
+                mode != "apart" && !blocked(c, u, e, a)? && positions::tied(c, u, e, a, &map)?
+            );
+            result["mapId"] = json!(map);
         }
     } else {
         let (mode, revision) = follow(c, u, b, b)?;

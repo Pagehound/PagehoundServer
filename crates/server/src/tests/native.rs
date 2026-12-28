@@ -854,3 +854,69 @@ async fn held_live_sessions_follow_order_and_ignore_replays() {
         assert_eq!(i["revision"], 2);
     }
 }
+
+#[tokio::test]
+async fn explicit_choice_can_retie_unchanged_source_and_only_exact_ties_are_visible() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    p.mode("apart").await;
+    p.send(&p.movement(true, json!({"seconds":1.})), 200).await;
+    p.refresh().await;
+    p.send(
+        &p.movement(false, json!({"spine":0,"paragraph":2,"anchor":{"word":2}})),
+        200,
+    )
+    .await;
+    p.refresh().await;
+    let choose = |p: &Pair| {
+        p.movement(
+            true,
+            json!({"seconds":1.,"consent":true,"otherGeneration":p.e["generation"]}),
+        )
+    };
+    p.send(&choose(&p), 409).await;
+    p.mode("together").await;
+    assert_eq!(p.e["tied"], false);
+    assert_eq!(p.a["tied"], false);
+    let receipt = p.send(&choose(&p), 200).await;
+    assert_eq!(receipt["revision"], 1);
+    assert_eq!(receipt["otherPlace"]["anchor"]["word"], 1);
+    p.refresh().await;
+    assert_eq!(p.e["tied"], true);
+    assert_eq!(p.a["tied"], true);
+    let c = p.store.connect().unwrap();
+    for col in ["reading", "listening", "pair"] {
+        c.execute(&format!("UPDATE native_tie SET {col}={col}-1"), [])
+            .unwrap();
+        assert_eq!(p.item(&p.a).await["tied"], false);
+        c.execute(&format!("UPDATE native_tie SET {col}={col}+1"), [])
+            .unwrap();
+    }
+    c.execute("UPDATE native_tie SET map='old'", []).unwrap();
+    assert_eq!(p.item(&p.e).await["tied"], false);
+    let before = get(&p.app, "/v1/catalog", &p.token, 200).await;
+    // A confirmed choice can restore the tie without changing either place.
+    let ack = p.send(&choose(&p), 200).await;
+    assert_eq!(ack["revision"], 1);
+    assert!(ack["otherRevision"].is_null());
+    let d = get(
+        &p.app,
+        &format!("/v1/changes?since={}", before["snapshot"].as_str().unwrap()),
+        &p.token,
+        200,
+    )
+    .await;
+    assert_eq!(d["items"].as_array().unwrap().len(), 2);
+    assert!(
+        d["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["tied"] == true)
+    );
+    let old = p.player().await;
+    p.send(&p.movement(true, json!({"seconds":2.})), 200).await;
+    assert_eq!(p.item(&p.e).await["tied"], true);
+    p.sync(&old, 4., 409).await;
+    assert_eq!(p.item(&p.e).await["tied"], false);
+}

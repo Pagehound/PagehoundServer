@@ -70,6 +70,7 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
             "(SELECT user FROM marks WHERE id=$.id)",
             "(SELECT item FROM marks WHERE id=$.id)",
         ),
+        ("native_tie", "tie", "$.user", "$.ebook|$.audio"),
         ("native_migration", "migration", "$.user", "$.ebook|$.audio"),
         ("native_held", "held", "$.user", "$.item"),
         ("pairs", "pair", "''", "$.ebook|$.audio"),

@@ -16,7 +16,7 @@ Fetch `GET /v1/catalog`. Keep requesting the returned `cursor` until it is null.
 
 Send the preceding `snapshot` as `since` to either `/v1/catalog` or `/v1/changes` for deltas. Keep `since` fixed across pages. Replace full edition records from `items` and remove IDs in `removed`. A deleted bookmark disappears from the replacement edition. A changed or invalid cursor returns HTTP 410. Discard that partial response and request a fresh snapshot. A grant change also requires a fresh snapshot.
 
-`GET /v1/items/{id}` returns a single edition. Each EPUB or recording has an opaque ID and a content generation. `pair` is the authorized companion ID, if any. A user's `place`, `rating`, `bookmarks`, `follow` and held listener candidates travel with the edition. `GET /v1/bookmarks?item={id}` returns only that edition's personal bookmarks.
+`GET /v1/items/{id}` returns a single edition. Each EPUB or recording has an opaque ID and a content generation. `pair` is the authorized companion ID, if any. `tied` is true only for a verified match of both current places, the pair and map, with no unresolved hold. A user's `place`, `rating`, `bookmarks`, `follow` and held listener candidates travel with the edition. `GET /v1/bookmarks?item={id}` returns only that edition's personal bookmarks.
 
 The `cover`, contributor portraits and ordered `tracks[].path` are authenticated paths. Stream-only accounts get playback paths for audio and an empty EPUB path. Original files support byte ranges and ETags. Recheck permissions before using downloaded media. A path alone does not confer access.
 
@@ -61,7 +61,7 @@ Use zero-based reading order, excluding non-linear EPUB entries. An anchor may c
 
 An unresolved listening session has a stable candidate ID and a separate revision. A later observation from that session can be a rewind. Fetch `/v1/changes` even if the saved place did not change. A stale candidate or saved place rejects both choices with HTTP 409.
 
-A direct move may update the companion once. The receipt contains `place` and, only if changed, `otherPlace`. Send `consent: true` only for an explicit **Ask me** decision for the current pair and map. Unmatched passages leave the other place alone. Automatic seeks require a recording longer than 15 seconds and at least 15 seconds remaining. Explicit `action: "finish"` and `action: "reset"` apply to both formats. For `action: "undo"`, supply the earlier direct coordinates. The server can restore the companion from the preceding change if neither place has moved.
+A direct move may update the companion once. The receipt contains `place` and, only if changed, `otherPlace`. Send `consent: true` only for an explicit **Ask me** decision or a reader choosing which place to use after **Keep together** diverges. Send the chosen current coordinates even if unchanged. The server checks consent against both revisions, the pair, preference, map and active holds. Unmatched passages leave the other place alone. Automatic seeks require a recording longer than 15 seconds and at least 15 seconds remaining. Explicit `action: "finish"` and `action: "reset"` apply to both formats. For `action: "undo"`, supply the earlier direct coordinates. The server can restore the companion from the preceding change if neither place has moved.
 
 ## Importing an old device
 

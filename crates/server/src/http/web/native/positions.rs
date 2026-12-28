@@ -207,7 +207,7 @@ pub(super) fn apply(
                     "DELETE FROM native_previous WHERE user=? AND item=?",
                     params![u.id, b.id],
                 )?;
-            } else if revision != base {
+            } else if revision != base || f["consent"] == true {
                 propagate(c, u, b, &m, base, Some(f))?;
             }
             let after = place(c, u, &m)?.revision;
@@ -245,6 +245,19 @@ pub(in crate::http::web) fn blocked(c: &Connection, u: &User, e: &Book, a: &Book
     Ok(c.prepare("SELECT 1 FROM native_migration WHERE user=?1 AND ebook=?2 AND audio=?3 UNION ALL SELECT 1 FROM native_held WHERE user=?1 AND item=?3")?.exists(params![u.id,e.id,a.id])?)
 }
 
+// A preview of a shared place requires the exact pair, map and both
+// revisions. A previous tie through an unmatched passage is insufficient.
+pub(in crate::http::web) fn tied(
+    c: &Connection,
+    u: &User,
+    e: &Book,
+    a: &Book,
+    map: &str,
+) -> Api<bool> {
+    Ok(c.prepare("SELECT 1 FROM native_tie WHERE user=? AND ebook=? AND audio=? AND map=? AND pair=? AND reading=? AND listening=?")?
+        .exists(params![u.id,e.id,a.id,map,rev(c,"pair","",&e.id)?,place(c,u,e)?.revision,place(c,u,a)?.revision])?)
+}
+
 fn propagate(
     c: &Connection,
     u: &User,
@@ -263,6 +276,9 @@ fn propagate(
     let mut target = current(c, u, m)?;
     let other_rev = target["revision"].as_i64().ok_or(CONFLICT)?;
     let id = catalog::map_id(c, e, a)?;
+    if consent && (mode == "apart" || id.is_none()) {
+        return Err(CONFLICT);
+    }
     if let Some(f) = request {
         let expected = f["mapId"].as_str().filter(|s| !s.is_empty());
         if expected != id.as_deref() || Some(follow_revision) != f["followRevision"].as_i64() {
