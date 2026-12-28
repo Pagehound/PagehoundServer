@@ -357,7 +357,15 @@ fn propagate(
     }
     if let Some(f) = request {
         let expected = f["mapId"].as_str().filter(|s| !s.is_empty());
-        if expected != id.as_deref() || Some(follow_revision) != f["followRevision"].as_i64() {
+        if Some(follow_revision) != f["followRevision"].as_i64() {
+            return Err(CONFLICT);
+        }
+        // The device may still be verifying a replacement. Save the direct
+        // observation without letting a map it hasn't accepted move the mate.
+        if expected.is_none() && id.is_some() && !consent {
+            return Ok(());
+        }
+        if expected != id.as_deref() {
             return Err(CONFLICT);
         }
     }

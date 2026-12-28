@@ -609,6 +609,31 @@ async fn native_prologue_follows_one_verified_move_and_preserves_independent_pla
     assert_eq!(p.item(&p.e).await["place"]["anchor"]["word"], 3);
 }
 #[tokio::test]
+async fn native_map_turnover_allows_only_the_direct_observation_without_a_map() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    p.mode("together").await;
+    let mut observation = p.movement(true, json!({"seconds":1.}));
+    observation["mapId"] = json!("retired");
+    p.send(&observation, 409).await;
+    observation["mapId"] = json!("");
+    observation["consent"] = json!(true);
+    p.send(&observation, 409).await;
+    observation["consent"] = json!(false);
+    let ack = p.send(&observation, 200).await;
+    assert_eq!(ack["place"]["seconds"], 1.);
+    assert_eq!(ack["tied"], false);
+    assert!(ack.get("otherPlace").is_none());
+    p.refresh().await;
+    assert_eq!(p.e["place"]["revision"], 0);
+    let verified = p.movement(true, json!({"seconds":2.}));
+    assert_eq!(
+        p.send(&verified, 200).await["otherPlace"]["anchor"]["word"],
+        2
+    );
+}
+
+#[tokio::test]
 async fn native_gaps_consent_boundary_marks_and_undo() {
     let mut p = Pair::new().await;
     p.mapped().await;
