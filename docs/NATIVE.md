@@ -65,7 +65,7 @@ A direct move may update the companion once. The receipt contains `place` and, o
 
 An alias can narrow the candidates. New Audiobookshelf catalog imports retain the source item ID. Older imports may have no alias. Check all track hashes, sizes and order. The server indexes EPUB `textProfile` in the background for matching rewritten copies. A profile is optional and does not authorize using a different file for a map.
 
-Send independent `import` operations for verified places. These skip listening history and automatic following. For a paired migration use `hold: true` on the first write and `hold: false` on the second. A rejected second write leaves the hold in place. To retain the server place, use `action: "release"` on the second edition. To replace a reviewed place, use `action: "replace"` with `confirmed: true`. Include the current base and, for a pair, both generations, pairRevision and otherBase.
+Send independent `import` operations for verified places. These skip listening history and automatic following. For a paired migration use `hold: true` on the first write and `hold: false` on the second. The first receipt and both editions in the owner's catalog expose `migrationHold: {id, first}`, the first operation ID and the edition it changed. Send that ID in `holdId` on the second write. A rejected second write leaves the hold in place. After discarding a local import, refresh both places and send `action: "release"` with `holdId` from either edition to retain both current server places. A late second write cannot complete an abandoned hold. To replace a reviewed place, use `action: "replace"` with `confirmed: true`. Include the current base and, for a pair, both generations, pairRevision and otherBase.
 
 ## Installing read-along results
 

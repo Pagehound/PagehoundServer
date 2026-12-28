@@ -38,6 +38,16 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
         "INSERT OR IGNORE INTO native_identity VALUES(1,?,1+(random() & 4611686018427387903),0)",
         [id()],
     )?;
+    if !tx
+        .prepare("SELECT 1 FROM pragma_table_info('native_migration') WHERE name='hold_id'")?
+        .exists([])?
+    {
+        // Existing unfinished imports still need an identity for an explicit release.
+        tx.execute_batch(
+            "ALTER TABLE native_migration ADD COLUMN hold_id TEXT NOT NULL DEFAULT '';
+            UPDATE native_migration SET hold_id=lower(hex(randomblob(16)));",
+        )?;
+    }
     // Web, CLI imports and listeners can all change the same resources.
     // Maintain the clocks in SQLite so they cannot miss another writer.
     for (table, kind, user, keys) in [

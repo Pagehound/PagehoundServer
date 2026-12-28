@@ -47,27 +47,28 @@ fn migration(c: &Connection, u: &User, b: &Book, m: &Book, f: &Value, revision: 
     let pair = rev(c, "pair", "", &e.id)?;
     if f["hold"] == true {
         if c.execute(
-            "INSERT OR IGNORE INTO native_migration VALUES(?,?,?,?,?,?)",
-            params![u.id, e.id, a.id, b.id, revision, pair],
+            "INSERT OR IGNORE INTO native_migration VALUES(?,?,?,?,?,?,?)",
+            params![u.id, e.id, a.id, b.id, revision, pair,f["id"].as_str()],
         )? != 1
         {
             return Err(CONFLICT);
         }
-    } else if let Some((first, version, joined)) = c
+    } else if let Some((first, version, joined, hold)) = c
         .query_row(
-            "SELECT first,revision,pair FROM native_migration WHERE user=? AND ebook=? AND audio=?",
+            "SELECT first,revision,pair,hold_id FROM native_migration WHERE user=? AND ebook=? AND audio=?",
             params![u.id, e.id, a.id],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             },
         )
         .optional()?
     {
-        if first != m.id
+        if first != m.id || f["holdId"] != hold
             || (f["action"] != "replace" && version != place(c, u, m)?.revision)
             || joined != pair
         {
@@ -77,6 +78,9 @@ fn migration(c: &Connection, u: &User, b: &Book, m: &Book, f: &Value, revision: 
             "DELETE FROM native_migration WHERE user=? AND ebook=? AND audio=?",
             params![u.id, e.id, a.id],
         )?;
+    } else if !f["holdId"].is_null() {
+        // A deferred second write cannot complete a hold that was abandoned.
+        return Err(CONFLICT);
     }
     c.execute(
         "DELETE FROM native_tie WHERE user=? AND ebook=? AND audio=?",
@@ -122,11 +126,14 @@ pub(super) fn apply(
         if f["otherGeneration"] != recording(&m.tracks) {
             return Err(CONFLICT);
         }
-        c.execute(
-            "DELETE FROM native_migration WHERE user=? AND ebook=? AND audio=? AND first=?",
-            params![u.id, e.id, a.id, m.id],
-        )?;
-        return Ok(json!({"revision":base,"place":old}));
+        if c.execute(
+            "DELETE FROM native_migration WHERE user=? AND ebook=? AND audio=? AND hold_id=?",
+            params![u.id, e.id, a.id, f["holdId"].as_str().ok_or(CONFLICT)?],
+        )? != 1
+        {
+            return Err(CONFLICT);
+        }
+        return Ok(json!({"revision":base,"place":old,"migrationHold":null}));
     }
     if (import || kind == "place") && f.get("pairRevision").is_some() {
         check(
@@ -165,6 +172,11 @@ pub(super) fn apply(
         let (e, a) = pair(b, &m);
         if import {
             migration(c, u, b, &m, f, revision)?;
+            result["migrationHold"] = if f["hold"] == true {
+                json!({"id":f["id"],"first":b.id})
+            } else {
+                Value::Null
+            };
         } else {
             check(
                 f["pairRevision"].as_i64().ok_or(CONFLICT)?,
@@ -209,7 +221,7 @@ pub(super) fn apply(
                 }
             }
         }
-    } else if f["hold"] == true || f["consent"] == true {
+    } else if f["hold"] == true || !f["holdId"].is_null() || f["consent"] == true {
         return Err(CONFLICT);
     }
     Ok(result)

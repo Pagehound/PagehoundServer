@@ -145,10 +145,15 @@ fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
         result["follow"] = json!(mode);
         result["followRevision"] = json!(revision);
         result["analysis"] = json!(job(c, e, a)?);
-        result["migrationHeld"] = json!(
-            c.prepare("SELECT 1 FROM native_migration WHERE user=? AND ebook=? AND audio=?")?
-                .exists(params![u.id, e.id, a.id])?
-        );
+        let migration = c
+            .query_row(
+                "SELECT hold_id,first FROM native_migration WHERE user=? AND ebook=? AND audio=?",
+                params![u.id, e.id, a.id],
+                |r| Ok(json!({"id":r.get::<_,String>(0)?,"first":r.get::<_,String>(1)?})),
+            )
+            .optional()?;
+        result["migrationHeld"] = json!(migration.is_some());
+        result["migrationHold"] = json!(migration);
         if b.kind == "epub" {
             result["listeningHeld"] = json!(
                 c.prepare("SELECT 1 FROM native_held WHERE user=? AND item=?")?

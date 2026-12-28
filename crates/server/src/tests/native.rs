@@ -561,7 +561,7 @@ async fn native_import_hold_is_restartable_and_never_logs_playback() {
         &p.e,
         "import",
         0,
-        json!({"spine":0,"paragraph":3,"anchor":{"word":3},"hold":false}),
+        json!({"spine":0,"paragraph":3,"anchor":{"word":3},"hold":false,"holdId":first["id"]}),
     );
     second["pairRevision"] = json!(7);
     p.send(&second, 409).await;
@@ -620,14 +620,19 @@ async fn interrupted_import_needs_current_revisions_to_replace_or_release() {
     p.sync(&p.player().await, 2., 200).await;
     p.refresh().await;
     assert_eq!(p.e["place"]["anchor"]["word"], 1);
-    let second = Pair::op(&p.a, "import", 0, json!({"seconds":3.,"hold":false}));
+    let second = Pair::op(
+        &p.a,
+        "import",
+        0,
+        json!({"seconds":3.,"hold":false,"holdId":first["id"]}),
+    );
     p.send(&second, 409).await;
     assert_eq!(p.item(&p.e).await["migrationHeld"], true);
     let mut release = Pair::op(
         &p.a,
         "import",
         1,
-        json!({"action":"release","otherBase":0,"otherGeneration":p.e["generation"]}),
+        json!({"action":"release","holdId":first["id"],"otherBase":0,"otherGeneration":p.e["generation"]}),
     );
     p.send(&release, 409).await;
     release["otherBase"] = json!(1);
@@ -693,4 +698,63 @@ async fn mobile_spine_and_web_bookmarks_survive_non_linear_front_matter() {
     p.refresh().await;
     assert!(p.e["place"]["spine"].is_null());
     assert!(p.e["place"]["anchor"].is_null());
+}
+
+#[tokio::test]
+async fn discarded_import_can_be_abandoned_from_fresh_catalog_only_by_its_owner() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    let first = Pair::op(&p.a, "import", 0, json!({"seconds":2.,"hold":true}));
+    let identity = json!({"id":first["id"],"first":p.a["id"]});
+    assert_eq!(p.send(&first, 200).await["migrationHold"], identity);
+    // The originating installation has discarded its account and queue.
+    p.token = sign_in(&p.app, "manager").await["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let catalog = get(&p.app, "/v1/catalog", &p.token, 200).await;
+    for item in catalog["items"].as_array().unwrap() {
+        assert_eq!(item["migrationHold"], identity);
+    }
+    for item in get(&p.app, "/v1/catalog", &p.reader, 200).await["items"]
+        .as_array()
+        .unwrap()
+    {
+        assert!(item["migrationHold"].is_null());
+    }
+    let mut release = Pair::op(
+        &p.a,
+        "import",
+        0,
+        json!({"action":"release","holdId":identity["id"],
+        "otherGeneration":p.e["generation"],"otherBase":0}),
+    );
+    call(
+        &p.app,
+        "POST",
+        "/v1/change",
+        &p.reader,
+        release.clone(),
+        409,
+    )
+    .await;
+    release["base"] = json!(1);
+    release["holdId"] = json!(storage::id());
+    p.send(&release, 409).await;
+    release["holdId"] = identity["id"].clone();
+    let ack = p.send(&release, 200).await;
+    assert_eq!(p.send(&release, 200).await, ack);
+    assert_eq!(ack["place"]["seconds"], 2.);
+    let late = Pair::op(
+        &p.e,
+        "import",
+        0,
+        json!({"spine":0,"paragraph":1,"hold":false,"holdId":identity["id"]}),
+    );
+    p.send(&late, 409).await;
+    p.refresh().await;
+    assert_eq!(p.a["migrationHeld"], false);
+    assert_eq!(p.e["migrationHeld"], false);
+    assert_eq!(p.e["place"]["revision"], 0);
+    assert_eq!(p.a["place"]["revision"], 1);
 }

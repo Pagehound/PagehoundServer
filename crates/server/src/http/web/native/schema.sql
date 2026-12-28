@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS native_preview(
 ) STRICT;
 CREATE TABLE IF NOT EXISTS native_migration(
  user TEXT REFERENCES users, ebook TEXT REFERENCES items, audio TEXT REFERENCES items,
- first TEXT NOT NULL, revision INTEGER NOT NULL, pair INTEGER NOT NULL, PRIMARY KEY(user,ebook,audio)
+ first TEXT NOT NULL, revision INTEGER NOT NULL, pair INTEGER NOT NULL, hold_id TEXT NOT NULL, PRIMARY KEY(user,ebook,audio)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS native_resolved(
  user TEXT REFERENCES users, item TEXT REFERENCES items, source TEXT,
