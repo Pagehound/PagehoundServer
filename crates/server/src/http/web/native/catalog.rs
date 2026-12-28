@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::{HashMap, VecDeque};
 
 pub(super) fn pair<'a>(b: &'a Book, m: &'a Book) -> (&'a Book, &'a Book) {
     if b.kind == "epub" { (b, m) } else { (m, b) }
@@ -64,15 +65,19 @@ pub(super) async fn author(State(s): State<App>, h: HeaderMap, Path(id): Path<St
 pub(super) fn job(c: &Connection, e: &Book, a: &Book) -> Api<Option<Value>> {
     let rev = rev(c, "analysis", "", &a.id)?;
     Ok(c.query_row("SELECT id,state,progress,note,cursor FROM work WHERE kind='align' AND item=? AND ebook=? ORDER BY updated DESC,rowid DESC LIMIT 1",
-        params![a.id,e.id],|r|{
-            let state=r.get::<_,String>(1)?;
-            let name=job_state(&state);
-            let progress = r.get::<_, i64>(2)?;
-            let (cause, note) = jobs::analysis_issue(&state, &r.get::<_,String>(3)?);
-            Ok(json!({"id":r.get::<_,String>(0)?,"state":name,"progress":progress,
-                "note":note,"cause":cause,"revision":rev,
-                "checkpoint":{"cursor":r.get::<_,i64>(4)?,"progress":progress}}))
-        }).optional()?)
+        params![a.id,e.id],|r| job_data(r,rev)).optional()?)
+}
+
+fn job_data(r: &rusqlite::Row<'_>, rev: i64) -> rusqlite::Result<Value> {
+    let state = r.get::<_, String>(1)?;
+    let name = job_state(&state);
+    let progress = r.get::<_, i64>(2)?;
+    let (cause, note) = jobs::analysis_issue(&state, &r.get::<_, String>(3)?);
+    Ok(
+        json!({"id":r.get::<_,String>(0)?,"state":name,"progress":progress,
+        "note":note,"cause":cause,"revision":rev,
+        "checkpoint":{"cursor":r.get::<_,i64>(4)?,"progress":progress}}),
+    )
 }
 pub(in crate::http::web) fn map_id(c: &Connection, e: &Book, a: &Book) -> Api<Option<String>> {
     Ok(c.query_row("SELECT w.id FROM work w JOIN native_maps m ON w.id=m.job
@@ -154,7 +159,7 @@ fn names(value: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
+fn describe(c: &Connection, u: &User, b: &Book, opening: Option<&Opening>) -> Api<Value> {
     let mut offset = 0.;
     let path = if u.download { "files" } else { "playback" };
     let tracks=b.tracks.iter().enumerate().map(|(i,t)|{
@@ -247,7 +252,16 @@ fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
         result["pair"] = json!(mate.id);
         result["follow"] = json!(mode);
         result["followRevision"] = json!(revision);
-        result["analysis"] = json!(job(c, e, a)?);
+        result["analysis"] = match opening {
+            Some(view) => view
+                .jobs
+                .get(&a.id)
+                .map(|s| serde_json::from_str(s))
+                .transpose()
+                .map_err(|_| EXPIRED)?
+                .unwrap_or_default(),
+            None => json!(job(c, e, a)?),
+        };
         let migration = c
             .query_row(
                 "SELECT hold_id,first FROM native_migration WHERE user=? AND ebook=? AND audio=?",
@@ -320,10 +334,109 @@ pub(super) struct Page {
 }
 const EXPIRED: Error = Error(Code::GONE);
 
-pub(super) async fn list(State(s): State<App>, h: HeaderMap, Query(q): Query<Page>) -> Reply {
-    preview_request(&s, &h, false, move |c, u| page(c, u, q)).await
+// Only analysis checkpoints can move without changing a resource revision.
+// Keep those fields from page one, never whole books, connections or WAL readers.
+// A cache miss has the original 410/restart behavior. Every page authenticates,
+// rechecks grants and reads all other fields in a fresh SQLite transaction.
+#[derive(Default)]
+pub(in crate::http) struct Catalogs(Mutex<VecDeque<Arc<Opening>>>);
+struct Opening {
+    at: Instant,
+    prefix: String,
+    seq: i64,
+    clocks: HashMap<String, (i64, i64)>,
+    jobs: HashMap<String, String>,
 }
-fn page(c: &Connection, u: &User, q: Page) -> Reply {
+impl Catalogs {
+    fn remember(&self, c: &Connection, u: &User, prefix: String, seq: i64) -> Api<()> {
+        let mut view = Opening {
+            at: Instant::now(),
+            prefix,
+            seq,
+            clocks: HashMap::new(),
+            jobs: HashMap::new(),
+        };
+        let mut clocks = c.prepare(
+            "SELECT item,rev,seq FROM native_versions WHERE user='' AND kind='analysis'",
+        )?;
+        let mut rows = clocks.query([])?;
+        while let Some(r) = rows.next()? {
+            view.clocks.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
+        }
+        // Same newest-job ordering and public fields as job(). A pair and its
+        // permissions cannot change without expiring the opening.
+        let mut stmt = c.prepare(
+            "SELECT w.id,w.state,w.progress,w.note,w.cursor,w.item
+            FROM work w JOIN joined_books j ON j.audio=w.item AND j.ebook=w.ebook
+            WHERE j.user=? AND w.kind='align' ORDER BY w.updated DESC,w.rowid DESC",
+        )?;
+        let mut rows = stmt.query([&u.id])?;
+        while let Some(r) = rows.next()? {
+            let audio: String = r.get(5)?;
+            if !view.jobs.contains_key(&audio) {
+                let rev = view.clocks.get(&audio).map_or(0, |v| v.0);
+                view.jobs.insert(audio, job_data(r, rev)?.to_string());
+            }
+        }
+        let mut cache = self.0.lock().map_err(|_| BUSY)?;
+        cache.retain(|x| x.prefix != view.prefix && x.at.elapsed() < Duration::from_secs(300));
+        cache.push_front(Arc::new(view));
+        // Limit both concurrent walks and retained history for large libraries.
+        // One large walk can always complete. Job JSON has only a UUID, numbers
+        // and bounded public status strings, never the worker's diagnostics.
+        cache.truncate(32);
+        let mut records = 0;
+        let keep = cache
+            .iter()
+            .take_while(|x| {
+                records += x.clocks.len() + x.jobs.len();
+                records <= 65536
+            })
+            .count();
+        cache.truncate(keep.max(1));
+        Ok(())
+    }
+    fn find(&self, prefix: &str) -> Api<Arc<Opening>> {
+        self.0
+            .lock()
+            .map_err(|_| BUSY)?
+            .iter()
+            .find(|x| x.prefix == prefix && x.at.elapsed() < Duration::from_secs(300))
+            .cloned()
+            .ok_or(EXPIRED)
+    }
+}
+impl Opening {
+    // A heartbeat can overwrite the analysis sequence again after a state
+    // transition. Always compare the control revision, not just the last tick.
+    fn validate(&self, c: &Connection, u: &User, since: i64) -> Api<Vec<String>> {
+        let mut changes =
+            c.prepare("SELECT kind,item,rev FROM native_versions WHERE user IN ('',?) AND seq>?")?;
+        let mut rows = changes.query(params![u.id, self.seq])?;
+        let mut late = Vec::new();
+        while let Some(r) = rows.next()? {
+            if r.get::<_, String>(0)? != "analysis" {
+                return Err(EXPIRED);
+            }
+            let item: String = r.get(1)?;
+            let &(rev, previous) = self.clocks.get(&item).ok_or(EXPIRED)?;
+            if r.get::<_, i64>(2)? != rev {
+                return Err(EXPIRED);
+            }
+            // Do not introduce a newly-changed item into an in-flight delta.
+            if previous <= since {
+                late.push(item);
+            }
+        }
+        Ok(late)
+    }
+}
+
+pub(super) async fn list(State(s): State<App>, h: HeaderMap, Query(q): Query<Page>) -> Reply {
+    let app = s.clone();
+    preview_request(&s, &h, false, move |c, u| page(c, u, q, &app.catalogs)).await
+}
+fn page(c: &Connection, u: &User, q: Page, cache: &Catalogs) -> Reply {
     let mut v = account_info(c, u)?;
     let seq: i64 = c.query_row(
         "SELECT coalesce(max(seq),0) FROM native_versions WHERE user IN ('',?)",
@@ -351,14 +464,29 @@ fn page(c: &Connection, u: &User, q: Page) -> Reply {
     } else {
         -1
     };
-    let token = snapshot(seq);
-    let prefix = format!("{}.", digest(&format!("{token}:{since}")));
-    let after = q
-        .cursor
-        .as_ref()
-        .map(|cur| cur.strip_prefix(&prefix).ok_or(EXPIRED))
-        .transpose()?
-        .unwrap_or_default();
+    let prefix_for = |n| digest(&format!("{}:{since}", snapshot(n)));
+    let mut opening = None;
+    let mut late = Vec::new();
+    let after = if let Some(cursor) = &q.cursor {
+        let (prefix, key) = cursor.split_once('.').ok_or(EXPIRED)?;
+        if key.is_empty() {
+            return Err(EXPIRED);
+        }
+        if prefix != prefix_for(seq) {
+            let view = cache.find(prefix)?;
+            if view.seq >= seq || prefix != prefix_for(view.seq) {
+                return Err(EXPIRED);
+            }
+            late = view.validate(c, u, since)?;
+            opening = Some(view);
+        }
+        key
+    } else {
+        ""
+    };
+    let pinned = opening.as_ref().map_or(seq, |frame| frame.seq);
+    let token = snapshot(pinned);
+    let prefix = prefix_for(pinned);
     if after.is_empty() {
         v["collections"] = json!(collections(c, u)?);
     }
@@ -367,6 +495,7 @@ fn page(c: &Connection, u: &User, q: Page) -> Reply {
     let mut list = c.prepare(
         "WITH changed(item) AS MATERIALIZED (
         SELECT DISTINCT item FROM native_versions WHERE ?3>=0 AND user IN ('',?1) AND seq>?3
+        AND (kind<>'analysis' OR item NOT IN (SELECT value FROM json_each(?4)))
     ), affected(item) AS (
         SELECT item FROM changed
         UNION SELECT ebook FROM joined_books WHERE user=?1 AND audio IN changed
@@ -381,12 +510,12 @@ fn page(c: &Connection, u: &User, q: Page) -> Reply {
     let mut last = String::new();
     let mut size = v.to_string().len() + 256;
     let mut cursor = None;
-    for row in list.query_map(params![u.id, after, since], |r| {
+    for row in list.query_map(params![u.id, after, since, json!(late).to_string()], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
     })? {
         let (key, active) = row?;
         let row = if active {
-            describe(c, u, &book(c, &u.id, &key)?)?
+            describe(c, u, &book(c, &u.id, &key)?, opening.as_deref())?
         } else {
             json!(key)
         };
@@ -395,7 +524,7 @@ fn page(c: &Connection, u: &User, q: Page) -> Reply {
             if last.is_empty() {
                 return Err(Error(Code::PAYLOAD_TOO_LARGE));
             }
-            cursor = Some(format!("{prefix}{last}"));
+            cursor = Some(format!("{prefix}.{last}"));
             break;
         }
         if active {
@@ -404,6 +533,9 @@ fn page(c: &Connection, u: &User, q: Page) -> Reply {
             removed.push(row)
         }
         last = key;
+    }
+    if q.cursor.is_none() && cursor.is_some() {
+        cache.remember(c, u, prefix, seq)?;
     }
     v["cursor"] = json!(cursor);
     v["snapshot"] = json!(token);
@@ -414,7 +546,7 @@ fn page(c: &Connection, u: &User, q: Page) -> Reply {
 
 pub(super) async fn detail(State(s): State<App>, h: HeaderMap, Path(key): Path<String>) -> Reply {
     preview_request(&s, &h, false, move |c, u| {
-        describe(c, u, &book(c, &u.id, &key)?).map(Json)
+        describe(c, u, &book(c, &u.id, &key)?, None).map(Json)
     })
     .await
 }

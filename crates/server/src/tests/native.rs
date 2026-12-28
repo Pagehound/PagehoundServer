@@ -1824,3 +1824,94 @@ async fn appearance_round_trip_and_conflicts() {
     request["revision"] = custom["revision"].clone();
     call(&p.app, "PUT", path, &p.reader, request, 409).await;
 }
+
+#[tokio::test]
+async fn native_catalog_pages_pin_checkpoints_and_replay_later_ticks() {
+    let mut p = Pair::new().await;
+    p.join().await;
+    let c = p.store.connect().unwrap();
+    let a = p.a["id"].as_str().unwrap();
+    let e = p.e["id"].as_str().unwrap();
+    // Sort both halves after the filler so both are read after progress moved.
+    c.execute("INSERT INTO work(id,owner,item,ebook,kind,state,bitrate,channels,updated) SELECT 'align-test',id,?,?,'align','running',0,0,42 FROM users WHERE username='manager'",[a,e]).unwrap();
+    c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<614)
+        INSERT INTO items SELECT '!'||i,library,'digest-'||i,active,added,title,author,kind,tracks FROM n CROSS JOIN items WHERE kind='audio';").unwrap();
+    let tick = || {
+        c.execute("UPDATE work SET cursor=cursor+1,progress=progress+1,note='working' WHERE id='align-test'",[]).unwrap()
+    };
+    let mut original_cursor = String::new();
+    for count in [616, 614] {
+        let path = if count == 614 {
+            // All filler rows changed, the pair itself should enter only the next delta.
+            c.execute_batch("UPDATE work SET cursor=0,progress=0 WHERE id='align-test'")
+                .unwrap();
+            let baseline = get(&p.app, "/v1/catalog", &p.token, 200).await;
+            c.execute_batch("UPDATE items SET title='new title' WHERE id LIKE '!%'")
+                .unwrap();
+            format!(
+                "/v1/changes?since={}",
+                baseline["snapshot"].as_str().unwrap()
+            )
+        } else {
+            "/v1/catalog".to_string()
+        };
+        let mut page = get(&p.app, &path, &p.token, 200).await;
+        let snapshot = page["snapshot"].as_str().unwrap().to_owned();
+        let mut found = std::collections::HashSet::new();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert_eq!(page["snapshot"], snapshot);
+            for item in page["items"].as_array().unwrap() {
+                let key = item["id"].as_str().unwrap();
+                assert!(found.insert(key.to_owned()));
+                if key == a || key == e {
+                    assert_eq!(item["analysis"]["checkpoint"]["cursor"], 0);
+                }
+            }
+            let Some(cursor) = page["cursor"].as_str() else {
+                break;
+            };
+            let separator = if path.contains('?') { '&' } else { '?' };
+            let next = format!("{path}{separator}cursor={cursor}");
+            tick();
+            if pages == 1 {
+                get(&p.app, &next, &p.reader, 410).await;
+                if count == 616 {
+                    original_cursor = next.clone();
+                }
+            }
+            page = get(&p.app, &next, &p.token, 200).await;
+        }
+        assert_eq!(pages, 13);
+        assert_eq!(found.len(), count);
+        let delta = get(
+            &p.app,
+            &format!("/v1/changes?since={snapshot}"),
+            &p.token,
+            200,
+        )
+        .await;
+        assert_eq!(delta["items"].as_array().unwrap().len(), 2);
+        for row in delta["items"].as_array().unwrap() {
+            assert_eq!(row["analysis"]["checkpoint"]["cursor"], 12);
+        }
+    }
+    get(&p.app, &original_cursor, &p.token, 410).await;
+    let page = get(&p.app, "/v1/catalog", &p.token, 200).await;
+    let next = format!("/v1/catalog?cursor={}", page["cursor"].as_str().unwrap());
+    c.execute_batch("UPDATE work SET state='paused' WHERE id='align-test'")
+        .unwrap();
+    tick();
+    get(&p.app, &next, &p.token, 410).await;
+
+    let page = get(&p.app, "/v1/catalog", &p.token, 200).await;
+    let next = format!("/v1/catalog?cursor={}", page["cursor"].as_str().unwrap());
+    tick();
+    c.execute(
+        "DELETE FROM grants WHERE user=?",
+        [page["userId"].as_str().unwrap()],
+    )
+    .unwrap();
+    get(&p.app, &next, &p.token, 410).await;
+}

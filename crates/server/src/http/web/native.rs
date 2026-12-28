@@ -3,6 +3,7 @@
 use super::*;
 use crate::catalog::recording;
 mod catalog;
+pub(in crate::http) use catalog::Catalogs;
 mod change;
 mod maps;
 mod positions;
@@ -126,7 +127,7 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
             let mut body = String::new();
             for key in keys.split('|') {
                 let key = key.replace('$', row);
-                // Progress ticks invalidate snapshots but leave job controls
+                // Progress ticks advance the delta clock but leave controls
                 // usable until the actual state or job identity changes.
                 let increment = if table == "work" && op == "UPDATE" {
                     "(NEW.state<>OLD.state)"
