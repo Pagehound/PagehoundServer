@@ -44,13 +44,7 @@ fn choices(name: &str) -> &'static [(&'static str, &'static str)] {
             ("mp3", "MP3 chapters"),
             ("opus", "Opus chapters"),
         ],
-        "bitrate" => &[
-            ("96", "96 kbps"),
-            ("48", "48 kbps"),
-            ("64", "64 kbps"),
-            ("128", "128 kbps"),
-            ("192", "192 kbps"),
-        ],
+        "bitrate" => jobs::BITRATES,
         "zip" => &[("7", "7 days"), ("1", "1 day"), ("30", "30 days")],
         "pair" => &[("yes", "On"), ("no", "Off")],
         _ => &[("no", "Off"), ("yes", "On")],
@@ -230,7 +224,7 @@ fn fields(section: &str) -> &'static [Field] {
             (
                 "bitrate",
                 "Bitrate",
-                "Managers can change this for each conversion.",
+                "Match source targets the recording’s average bitrate. You can override it for each book.",
             ),
             (
                 "zip",

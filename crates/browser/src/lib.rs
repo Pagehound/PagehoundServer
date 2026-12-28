@@ -674,10 +674,17 @@ pub fn start() {
         if matches!(id.as_str(), "mode" | "theme" | "night") {
             appearance::update()
         }
-        if id == "kbps"
+        if matches!(id.as_str(), "kbps" | "channels")
             && let Some(e) = get("estimate")
+            && let Some(rate) = get("kbps").and_then(|el| el.dyn_into::<HtmlSelectElement>().ok())
         {
-            let mb = (num(&e, "data-duration") * v.parse::<f64>().unwrap_or(96.) / 8000.).ceil();
+            let kbps = rate.value().parse::<f64>().unwrap_or_else(|_| {
+                let mono = get("channels")
+                    .and_then(|el| el.dyn_into::<HtmlSelectElement>().ok())
+                    .is_some_and(|s| s.value() == "1");
+                num(&e, if mono { "data-mono" } else { "data-source" })
+            });
+            let mb = (num(&e, "data-duration") * kbps / 8000.).ceil();
             e.set_text_content(Some(&format!("About {mb} MB")))
         }
         if select.class_name() == "speed"

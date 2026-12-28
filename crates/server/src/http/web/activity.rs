@@ -16,15 +16,7 @@ pub(super) fn defaults(
     } else {
         &fmt
     };
-    let kbps = setting(
-        c,
-        "bitrate",
-        match format {
-            "opus" => "48",
-            "mp3" => "128",
-            _ => "96",
-        },
-    )?;
+    let kbps = setting(c, "bitrate", jobs::BITRATES[0].0)?;
     let days = setting(c, "zip", "7")?;
     Ok((format.to_owned(), kbps, days))
 }
@@ -36,6 +28,8 @@ pub(super) fn convert(c: &Connection, u: &User, b: &Book, key: &str, q: &Options
     let chapters = media::chapters(b);
     let (format, kbps, days) = defaults(c, chapters.len(), &q.format)?;
     let format = format.as_str();
+    let source = jobs::estimate_rate(b, format, 2);
+    let estimate = kbps.parse::<i64>().unwrap_or(source);
     Ok(html! {section.panel{
         a.back href=(format!("/book/{}",b.id)){(b.title)}
         h1{"Convert audio"}
@@ -55,10 +49,11 @@ pub(super) fn convert(c: &Connection, u: &User, b: &Book, key: &str, q: &Options
         form method="post" action="/web/work"{
             (field("csrf",key))(field("item",&b.id))(field("op","start"))(field("kind",format))
             details{summary{"Audio settings"}
-                div.fields{label{"Bitrate" select #kbps name="bitrate"{@for rate in ["48","64","96","128","192"]{option selected[rate==kbps] value=(rate){(rate)" kbps"}}}}
-                label{"Channels" select name="channels"{option value="2"{"Stereo"}option value="1"{"Mono"}}}}
+                div.fields{label{"Bitrate" select #kbps name="bitrate"{@for (rate,label) in jobs::BITRATES{option selected[*rate==kbps] value=(rate){(label)}}}}
+                label{"Channels" select #channels name="channels"{option value="2"{"Stereo"}option value="1"{"Mono"}}}}
+                small{"Match source uses the closest supported rate to the recording’s average."}
             }
-            p #estimate data-duration=(b.duration()){"About "((b.duration()*kbps.parse::<f64>().unwrap_or(96.)/8000.).ceil() as i64)" MB"}
+            p #estimate data-duration=(b.duration()) data-source=(source) data-mono=(jobs::estimate_rate(b,format,1)){"About "((b.duration()*estimate as f64/8000.).ceil() as i64)" MB"}
             button.primary{"Convert to "(format.to_uppercase())}
         }
     }})
@@ -195,7 +190,7 @@ pub(super) fn editions(c: &Connection, u: &User, b: &Book, key: &str) -> Api<Mar
     Ok(html! {
         @for row in st.query_map([&b.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?{
             @let (id,kbps)=row?;
-            details{summary{"M4B · "(kbps)" kbps"}
+            details{summary{"M4B · "(jobs::rate_label(kbps))}
                 @if !tools::embedded(u) {
                     audio controls preload="none" src=(format!("/web/output/{id}?view=play")){}
                     @if u.download{a.line download href=(format!("/web/output/{id}")){"Download M4B"}}
@@ -323,7 +318,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                         }
                         details.technical{summary{"Technical details"}
                             @if analysis{p{(s(6)?)}p data-meter=(format!("{id}-windows")){(cursor)" windows processed"}}
-                            @else{p{(r.get::<_,i64>(8)?)" kbps · "(b.tracks.len())" source tracks"}}
+                            @else{p{(jobs::rate_label(r.get::<_,i64>(8)?))" · "(b.tracks.len())" source tracks"}}
                         }
                     }
                 }

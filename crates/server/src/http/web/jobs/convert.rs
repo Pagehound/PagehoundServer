@@ -1,4 +1,60 @@
 use super::*;
+use lofty::{config::ParseOptions, file::AudioFile, mp4::Mp4File, mpeg::MpegFile};
+
+// Open no extra paths. Read the audio stream properties from the same checked
+// file we pass to FFmpeg. A file-size estimate includes tags and artwork.
+fn audio_kbps(f: &mut fs::File, mime: &str) -> Option<u32> {
+    let options = ParseOptions::new().read_tags(false).read_cover_art(false);
+    match mime {
+        "audio/mpeg" => Some(
+            MpegFile::read_from(f, options)
+                .ok()?
+                .properties()
+                .audio_bitrate(),
+        ),
+        "audio/mp4" => Mp4File::read_from(f, options)
+            .ok()?
+            .properties()
+            .audio_bitrate(),
+        _ => None,
+    }
+    .filter(|v| *v > 0)
+}
+
+fn target(kind: &str, channels: i64, kbps: f64) -> i64 {
+    if kind == "mp3" {
+        // MPEG-1 Layer III at the export sample rate (44.1 kHz).
+        return [
+            32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+        ]
+        .into_iter()
+        .min_by(|a, b| {
+            (kbps - *a as f64)
+                .abs()
+                .total_cmp(&(kbps - *b as f64).abs())
+        })
+        .unwrap();
+    }
+    // Opus accepts up to 256 kbps per channel. AAC at 44.1 kHz
+    // can encode at most 6144 bits per channel per 1024 samples.
+    let limit = if kind == "opus" { 256 } else { 264 };
+    (kbps.round() as i64).clamp(8, limit * channels)
+}
+
+pub(in crate::http::web) fn estimate_rate(b: &Book, kind: &str, channels: i64) -> i64 {
+    target(kind, channels, b.size() as f64 * 0.008 / b.duration())
+}
+
+#[test]
+fn source_targets_respect_encoder_steps_and_channel_limits() {
+    assert_eq!(target("mp3", 2, 66.0), 64);
+    assert_eq!(target("mp3", 2, 159.0), 160);
+    assert_eq!(target("mp3", 1, 15.0), 32);
+    assert_eq!(target("m4b", 2, 123.8), 124);
+    assert_eq!(target("m4b", 1, 320.0), 264);
+    assert_eq!(target("opus", 1, 320.0), 256);
+    assert_eq!(target("opus", 2, 320.0), 320);
+}
 
 fn escape(s: &str) -> String {
     s.replace('\\', "\\\\")
@@ -20,10 +76,15 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
     );
     let mut files = String::new();
     let mut time = 0.;
+    let mut kilobits = 0.;
     // Normalize each source separately. No library filenames enter a concat manifest.
     for (i, t) in b.tracks.iter().enumerate() {
         let mut cmd = ffmpeg();
-        let _file = input(&mut cmd, b, i)?;
+        let mut file = input(&mut cmd, b, i)?;
+        if j.bitrate == 0 {
+            kilobits += audio_kbps(&mut file, &t.mime)
+                .map_or(t.bytes as f64 * 0.008, |rate| f64::from(rate) * t.secs);
+        }
         let part = format!("{i}.flac");
         cmd.args([
             "-map",
@@ -47,6 +108,11 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
         time += t.secs;
         j.checkpoint((time / b.duration() * 32.) as i64, 0)?;
     }
+    let rate = if j.bitrate == 0 {
+        target(&j.kind, j.channels, kilobits / time)
+    } else {
+        j.bitrate
+    };
     fs::write(root.join("tracks"), files)?;
     let result = root.join("result");
     let mut tags = format!(
@@ -107,7 +173,7 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
                     "libopus"
                 },
                 "-b:a",
-                &format!("{}k", j.bitrate),
+                &format!("{rate}k"),
                 &name,
             ]);
             j.command(&mut cmd, 7200)?;
@@ -181,7 +247,7 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
             "-c:a",
             "aac",
             "-b:a",
-            &format!("{}k", j.bitrate),
+            &format!("{rate}k"),
             "-movflags",
             "+faststart",
             "-f",
@@ -201,7 +267,7 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
     }
     let tx = rusqlite::Transaction::new_unchecked(j.c, TransactionBehavior::Immediate)?;
     j.checkpoint(99, 0)?;
-    ensure!(tx.execute("UPDATE work SET state='ready',progress=100,updated=?,expires=CASE WHEN kind IN ('mp3','opus') THEN ? END,claim='' WHERE id=? AND claim=?",params![now(),now()+config(j.c,"zip","7").parse::<i64>().unwrap_or(7)*86400000,j.key,j.claim])?==1,"Claim lost");
+    ensure!(tx.execute("UPDATE work SET state='ready',bitrate=?,progress=100,updated=?,expires=CASE WHEN kind IN ('mp3','opus') THEN ? END,claim='' WHERE id=? AND claim=? AND state='running'",params![rate,now(),now()+config(j.c,"zip","7").parse::<i64>().unwrap_or(7)*86400000,j.key,j.claim])?==1,"Claim lost");
     let destination = output(j.store, &j.key);
     fs::rename(result, &destination)?;
     if let Err(error) = tx.commit() {

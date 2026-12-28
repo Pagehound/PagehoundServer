@@ -85,7 +85,7 @@ fn conversion(c: &Connection, u: &User, f: &manage::Command) -> Reply {
                 op: "start".into(),
                 item: b.id,
                 kind: kind.into(),
-                bitrate: choice("bitrate")?,
+                bitrate: f.get("bitrate").to_owned(),
                 channels: choice("channels")?,
                 ..Default::default()
             },
@@ -104,7 +104,10 @@ fn conversion(c: &Connection, u: &User, f: &manage::Command) -> Reply {
     } else {
         "Chapter exports need at least two chapters.".to_owned()
     };
-    let rates = BITRATES.map(|n| json!({"value":n.to_string(),"label":format!("{n} kbps")}));
+    let rates: Vec<_> = BITRATES
+        .iter()
+        .map(|(v, label)| json!({"value":v,"label":label}))
+        .collect();
     let fields = json!([
         {"key":"format","kind":"choice","label":"Format","value":format,"choices":formats},
         {"key":"bitrate","kind":"choice","label":"Bitrate","value":kbps,"choices":rates},
@@ -146,8 +149,9 @@ fn audio_label(r: &rusqlite::Row<'_>, kind: &str) -> Api<String> {
         "Stereo"
     };
     Ok(format!(
-        "{} · {kbps} kbps · {channels}",
-        kind.to_uppercase()
+        "{} · {} · {channels}",
+        kind.to_uppercase(),
+        rate_label(kbps)
     ))
 }
 

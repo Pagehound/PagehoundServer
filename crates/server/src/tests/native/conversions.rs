@@ -27,6 +27,70 @@ fn submit(area: &str, page: &Value, name: &str) -> Value {
 }
 
 #[tokio::test]
+async fn source_is_the_default_for_admin_and_both_conversion_forms() {
+    let p = Pair::new().await;
+    let cookie = p.open_browser().await;
+    let id = p.a["id"].as_str().unwrap();
+    let url = format!("/convert/{id}");
+    let c = p.store.connect().unwrap();
+    let admin = command(&p.app, &p.token, json!({"area":"admin"}), 200).await;
+    let fields = &action(&admin, "conversion")["fields"];
+    assert_eq!(fields[1]["value"], "source");
+    assert_eq!(fields[1]["choices"][0]["label"], "Match source");
+    let req = json!({"area":"convert","id":id});
+    let form = command(&p.app, &p.token, req.clone(), 200).await;
+    let rate = &action(&form, "start")["fields"][1];
+    assert_eq!(rate["value"], "source");
+    assert_eq!(rate["choices"], fields[1]["choices"]);
+    let html = p.browser(&url, &cookie, "", 200).await.1;
+    assert!(html.contains(r#"selected value="source">Match source"#));
+    let csrf = html
+        .split_once("data-csrf=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let post = format!("csrf={csrf}&op=start&item={id}&kind=m4b&channels=2");
+    for bad in ["", "&bitrate=0", "&bitrate=96x", "&bitrate=096"] {
+        p.browser("/web/work", &cookie, &format!("{post}{bad}"), 400)
+            .await;
+    }
+    let mut action_body = json!({"area":"convert","action":"start","id":id,"revision":form["revision"],
+        "values":{"format":"m4b","channels":"2"}});
+    command(&p.app, &p.token, action_body.clone(), 400).await;
+    action_body["values"]["bitrate"] = json!("source");
+    command(&p.app, &p.token, action_body, 200).await;
+    let activity = json!({"area":"activity"});
+    for op in ["pause", "resume", "cancel"] {
+        let page = command(&p.app, &p.token, activity.clone(), 200).await;
+        assert!(page.to_string().contains("Match source"));
+        command(&p.app, &p.token, submit("activity", &page, op), 200).await;
+    }
+    p.browser("/web/work", &cookie, &format!("{post}&bitrate=source"), 303)
+        .await;
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM work WHERE kind='m4b' AND bitrate=0",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    c.execute("INSERT INTO server_options VALUES ('bitrate','96')", [])
+        .unwrap();
+    let fixed = command(&p.app, &p.token, req, 200).await;
+    assert_eq!(action(&fixed, "start")["fields"][1]["value"], "96");
+    assert!(
+        p.browser(&url, &cookie, "", 200)
+            .await
+            .1
+            .contains(r#"selected value="96">96 kbps"#)
+    );
+}
+
+#[tokio::test]
 async fn conversions_use_audio_choices_and_activity_rejects_stale_controls() {
     let mut p = Pair::new().await;
     let query = json!({"area":"convert","id":p.a["id"]});

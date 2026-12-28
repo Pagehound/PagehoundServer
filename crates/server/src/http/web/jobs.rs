@@ -25,7 +25,7 @@ pub(super) struct CommandForm {
     item: String,
     key: String,
     kind: String,
-    bitrate: i64,
+    bitrate: String,
     channels: i64,
 }
 
@@ -59,6 +59,7 @@ fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
     if f.op == "start" {
         let mut state = "queued";
         let mut ebook = None;
+        let mut bitrate = 0;
         if b.kind != "audio" {
             return Err(BAD);
         }
@@ -74,8 +75,13 @@ fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
                 ebook = Some(e.id);
             }
             "mp3" | "opus" | "m4b" if access.convert => {
-                if !BITRATES.contains(&f.bitrate) || ![1, 2].contains(&f.channels) {
+                if !BITRATES.iter().any(|(v, _)| *v == f.bitrate) || ![1, 2].contains(&f.channels) {
                     return Err(BAD);
+                }
+                // Only the explicit "source" choice queues a conversion with
+                // an unresolved rate. Missing values and numeric zero are invalid.
+                if f.bitrate != "source" {
+                    bitrate = f.bitrate.parse::<i64>().map_err(|_| BAD)?;
                 }
                 if f.kind != "m4b" && media::chapters(&b).len() < 2 {
                     return Err(BAD);
@@ -84,7 +90,7 @@ fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
             _ => return Err(FORBIDDEN),
         }
         let key = id();
-        if c.execute("INSERT OR IGNORE INTO work(id,owner,item,ebook,kind,state,bitrate,channels,updated) VALUES(?,?,?,?,?,?,?,?,?)",params![key,u.id,b.id,ebook,f.kind,state,f.bitrate,f.channels,now()])?==0{return Err(CONFLICT)}
+        if c.execute("INSERT OR IGNORE INTO work(id,owner,item,ebook,kind,state,bitrate,channels,updated) VALUES(?,?,?,?,?,?,?,?,?)",params![key,u.id,b.id,ebook,f.kind,state,bitrate,f.channels,now()])?==0{return Err(CONFLICT)}
         return Ok(key);
     }
     let (state, kind, ebook) = c
@@ -131,7 +137,24 @@ fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
     Ok(f.key)
 }
 
-const BITRATES: [i64; 5] = [48, 64, 96, 128, 192];
+pub(super) const BITRATES: &[(&str, &str)] = &[
+    ("source", "Match source"),
+    ("48", "48 kbps"),
+    ("64", "64 kbps"),
+    ("96", "96 kbps"),
+    ("128", "128 kbps"),
+    ("192", "192 kbps"),
+];
+
+pub(super) fn rate_label(rate: i64) -> String {
+    if rate == 0 {
+        "Match source".into()
+    } else {
+        format!("{rate} kbps")
+    }
+}
+
+pub(super) use convert::estimate_rate;
 
 pub(crate) fn start(store: Store) -> Result<()> {
     let c = store.connect()?;

@@ -126,7 +126,9 @@ pub(in crate::http::web) fn admin_revision(c: &Connection, u: &User) -> Api<Stri
             (SELECT json_group_array(json_array(id,name) ORDER BY id) FROM libraries),
             (SELECT json_group_array(json_array(id,name,light,dark) ORDER BY id) FROM palettes))
          FROM native_identity",[],|r|r.get(0))?;
-    Ok(digest(&json!(["admin", u.id, state]).to_string()))
+    Ok(digest(
+        &json!(["admin", u.id, state, jobs::BITRATES]).to_string(),
+    ))
 }
 
 fn theme_actions(c: &Connection) -> Api<Vec<Value>> {
