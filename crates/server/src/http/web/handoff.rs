@@ -1,24 +1,13 @@
 use super::*;
 
-fn job(c: &Connection, e: &Book, a: &Book) -> Api<Option<String>> {
-    Ok(c.query_row("SELECT id FROM work WHERE state='ready' AND kind='align' AND ebook=? AND item=? ORDER BY updated DESC,rowid DESC LIMIT 1",params![e.id,a.id],|r|r.get(0)).optional()?)
-}
-fn cue(c: &Connection, id: &str, at: f64) -> Api<Option<(usize, usize)>> {
-    if !at.is_finite() || at < 0. {
-        return Err(BAD);
+fn available(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<Option<String>> {
+    if !u.download || native::blocked(c, u, e, a)? || native::follow(c, u, e, a)?.0 == "apart" {
+        return Ok(None);
     }
-    Ok(c.query_row("SELECT spine,para FROM cues WHERE job=?1 AND ms BETWEEN ?2-5000 AND ?2+800 ORDER BY abs(ms-?2) LIMIT 1",params![id,(at*1000.) as i64],|r|Ok((r.get::<_,u32>(0)? as usize,r.get::<_,u32>(1)? as usize))).optional()?)
-}
-fn time(c: &Connection, id: &str, part: usize, para: usize) -> Api<Option<f64>> {
-    Ok(c.query_row(
-        "SELECT ms FROM cues WHERE job=? AND spine=? AND para=? ORDER BY ms LIMIT 1",
-        params![id, part as i64, para as i64],
-        |r| Ok(r.get::<_, i64>(0)? as f64 / 1000.),
-    )
-    .optional()?)
+    native::map_id(c, e, a)
 }
 pub(super) fn summary(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<Markup> {
-    let Some(id) = job(c, e, a)? else {
+    let Some(id) = available(c, u, e, a)? else {
         return Ok(html! {small{"Reading and listening have separate places."}});
     };
     let ep = place(c, u, e)?;
@@ -28,8 +17,8 @@ pub(super) fn summary(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<Marku
         details{summary{"Your place"}
             a.line href=(format!("/read/{}",e.id)){"Reading · section "(ep.spine+1)}
             a.line href=(format!("/listen/{}?at={}",a.id,ap.seconds)){"Listening · "(view::clock(ap.seconds))}
-            @if let Some((part,para))=cue(c,&id,ap.seconds)?{a.line href=(format!("/read/{}?spine={part}&paragraph={para}",e.id)){"Read from narration"}}
-            @if let Some(at)=time(c,&id,ep.spine,ep.paragraph)?{a.line href=(format!("/listen/{}?at={at}",a.id)){"Listen from the page"}}
+            @if let Some((part,para))=native::web_cue(c,e,&id,ap.seconds)?{a.line href=(format!("/read/{}?spine={part}&paragraph={para}",e.id)){"Read from narration"}}
+            @if let Some(at)=native::web_page(c,u,e,a,&id)?{a.line href=(format!("/listen/{}?at={at}",a.id)){"Listen from the page"}}
             a.line href="/settings"{"Switching preferences"}
         }
     })
@@ -61,15 +50,15 @@ pub(super) fn switch(
         let (mode, _) = native::follow(c, u, e, a)?;
         // Automatic movement has already been committed against both
         // revisions. A browser opening a book must never advance it again.
-        if let Some(id) = job(c, e, a)?
+        if let Some(id) = available(c, u, e, a)?
             && mode == "ask"
-            && !native::blocked(c, u, e, a)?
-            && mp.updated > p.updated
+            && (mp.revision > 0 || q.at.is_some())
+            && !native::tied(c, u, e, a, &id)?
             && !mp.finished
             && !p.finished
         {
             let choice = if reading {
-                if let Some((part, para)) = cue(c, &id, mp.seconds)? {
+                if let Some((part, para)) = native::web_cue(c, e, &id, mp.seconds)? {
                     Some((
                         format!("/read/{}?spine={part}&paragraph={para}", e.id),
                         format!("Read where you listened · {}", view::clock(mp.seconds)),
@@ -78,10 +67,7 @@ pub(super) fn switch(
                 } else {
                     None
                 }
-            } else if let Some(sec) = time(c, &id, mp.spine, mp.paragraph)?
-                && a.duration() > 15.
-                && a.duration() - sec >= 15.
-            {
+            } else if let Some(sec) = native::web_page(c, u, e, a, &id)? {
                 Some((
                     format!("/listen/{}?at={sec}", a.id),
                     format!(
@@ -108,7 +94,6 @@ pub(super) fn switch(
             }
         }
     }
-    let _ = q;
     if reading {
         reader(c, u, b, p, key, &target)
     } else {
@@ -133,18 +118,27 @@ pub(super) fn along(c: &Connection, u: &User, e: &Book, key: &str, q: &Options) 
         return Err(MISSING);
     }
     let a = other(c, u, e)?.ok_or(MISSING)?;
-    let id = job(c, e, &a)?.ok_or(MISSING)?;
+    let Some(id) = available(c, u, e, &a)? else {
+        return Ok(html! {section.panel{
+            a.back href=(format!("/book/{}",e.id)){(e.title)}
+            h1{"Read along is paused"}
+            @if native::blocked(c,u,e,&a)? {p{"Resolve the pending places for this book first."}}
+            @else if native::follow(c,u,e,&a)?.0=="apart" {p{"Reading and listening are set to stay apart."}}
+            @else {p{"This pair needs a verified read-along match."}}
+            a.line href=(format!("/read/{}",e.id)){"Read only"}
+            a.line href=(format!("/listen/{}",a.id)){"Listen only"}
+        }});
+    };
     let ep = place(c, u, e)?;
     let ap = place(c, u, &a)?;
-    let mode = settings::prefs(c, u)?.2;
-    let page = time(c, &id, ep.spine, ep.paragraph)?;
+    // The writer commits a verified automatic move once. Opening a browser
+    // tab never replays it or infers a new tie from the last update time.
     if q.at.is_none()
         && q.spine.is_none()
-        && mode == "ask"
-        && ep.revision > 0
-        && ap.revision > 0
-        && let Some(sec) = page
-        && (sec - ap.seconds).abs() > 12.
+        && !native::tied(c, u, e, &a, &id)?
+        && !ap.finished
+        && let Some(sec) = native::web_page(c, u, e, &a, &id)?
+        && (sec - ap.seconds).abs() >= 0.001
     {
         return Ok(
             html! {section.panel{a.back href=(format!("/book/{}",e.id)){(e.title)}h1{"Where should narration start?"}
@@ -153,16 +147,11 @@ pub(super) fn along(c: &Connection, u: &User, e: &Book, key: &str, q: &Options) 
             }},
         );
     }
-    // Chapter turns also carry an audio time. Only a deliberate change of
-    // position should seek an already mounted player.
-    let mapped = if mode != "apart" && ep.updated > ap.updated && !ep.finished {
-        page
-    } else {
-        None
-    };
-    let seek = q.via != "player" && q.spine.is_none() && q.at.or(mapped).is_some();
-    let at = q.at.or(mapped).unwrap_or(ap.seconds);
-    let spot = cue(c, &id, at)?;
+    // Chapter turns and the currently playing track also carry a time.
+    // Only a manually selected position may seek a mounted player.
+    let seek = q.via != "player" && q.spine.is_none() && q.at.is_some();
+    let at = q.at.unwrap_or(ap.seconds);
+    let spot = native::web_cue(c, e, &id, at)?;
     let part = q.spine.or(spot.map(|x| x.0)).unwrap_or(ep.spine);
     let para = q
         .paragraph
@@ -218,7 +207,7 @@ pub(super) fn player(
     let links = if let Some(e) = other(c, u, b)? {
         html! {
             a data-switch-read href=(format!("/switch/{}?via=read",e.id)){(view::icon(false))" Switch to reading"}
-            @if job(c,&e,b)?.is_some(){a data-voice-book=(b.id) href=(format!("/along/{}",e.id)){"Read along"}}
+            @if available(c,u,&e,b)?.is_some(){a data-voice-book=(b.id) href=(format!("/along/{}",e.id)){"Read along"}}
         }
     } else {
         html! {}
@@ -240,7 +229,7 @@ pub(super) fn reader(
         @if let Some(a)=other(c,u,b)?{
             div.row.readerlinks{
                 a href=(format!("/switch/{}?via=listen",a.id)){(view::icon(true))" Listen"}
-                @if job(c,b,&a)?.is_some(){a href=(format!("/along/{}",b.id)){"Read along"}}
+                @if available(c,u,b,&a)?.is_some(){a href=(format!("/along/{}",b.id)){"Read along"}}
             }
         }
         (view::read(b,p,key,q)?)(view::bookmarks(c,u,b,key)?)

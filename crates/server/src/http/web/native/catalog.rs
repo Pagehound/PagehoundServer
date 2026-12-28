@@ -28,7 +28,7 @@ pub(super) fn job(c: &Connection, e: &Book, a: &Book) -> Api<Option<Value>> {
             Ok(json!({"id":r.get::<_,String>(0)?,"state":name,"progress":r.get::<_,i64>(2)?,"note":r.get::<_,String>(3)?,"revision":rev}))
         }).optional()?)
 }
-pub(super) fn map_id(c: &Connection, e: &Book, a: &Book) -> Api<Option<String>> {
+pub(in crate::http::web) fn map_id(c: &Connection, e: &Book, a: &Book) -> Api<Option<String>> {
     Ok(c.query_row("SELECT w.id FROM work w JOIN native_maps m ON w.id=m.job
         WHERE w.kind='align' AND w.ebook=? AND w.item=? AND w.state='ready' AND m.ebook_generation=? AND m.audio_generation=? AND m.pair=?
         AND EXISTS(SELECT 1 FROM native_cues WHERE job=w.id) ORDER BY w.updated DESC,w.rowid DESC LIMIT 1",

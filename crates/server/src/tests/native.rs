@@ -920,3 +920,155 @@ async fn explicit_choice_can_retie_unchanged_source_and_only_exact_ties_are_visi
     p.sync(&old, 4., 409).await;
     assert_eq!(p.item(&p.e).await["tied"], false);
 }
+
+impl Pair {
+    async fn browser(&self, url: &str, cookie: &str, form: &str, code: u16) -> (String, String) {
+        let mut req = Request::builder()
+            .uri(url)
+            .header("host", "localhost")
+            .header("cookie", cookie);
+        if !form.is_empty() {
+            req = req
+                .method("POST")
+                .header("origin", "https://localhost")
+                .header("content-type", "application/x-www-form-urlencoded");
+        }
+        let r = self
+            .app
+            .clone()
+            .oneshot(req.body(Body::from(form.to_owned())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), code);
+        let token = r
+            .headers()
+            .get("set-cookie")
+            .map(|h| h.to_str().unwrap().split(';').next().unwrap().to_owned())
+            .unwrap_or_default();
+        let body = to_bytes(r.into_body(), 2_000_000).await.unwrap();
+        (token, String::from_utf8(body.to_vec()).unwrap())
+    }
+    async fn open_browser(&self) -> String {
+        let (cookie, html) = self.browser("/", "", "", 200).await;
+        let csrf = html
+            .split("name=\"csrf\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        self.browser(
+            "/web/sign-in",
+            &cookie,
+            &format!("csrf={csrf}&username=manager&password={PASSWORD}"),
+            303,
+        )
+        .await
+        .0
+    }
+}
+
+#[tokio::test]
+async fn web_read_along_observes_pair_overrides_holds_exact_tie_and_boundary() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    let cookie = p.open_browser().await;
+    let c = p.store.connect().unwrap();
+    c.execute_batch("INSERT INTO preferences(user,follow) SELECT id,'together' FROM users WHERE username='manager';
+        INSERT INTO cues SELECT job,ms,1,para FROM native_cues;").unwrap();
+    p.refresh().await;
+    let url = format!("/along/{}", p.e["id"].as_str().unwrap());
+    let along = async |p: &Pair| p.browser(&url, &cookie, "", 200).await.1;
+    let first = Pair::op(&p.a, "import", 0, json!({"seconds":1.,"hold":true}));
+    p.send(&first, 200).await;
+    assert!(along(&p).await.contains("Resolve the pending places"));
+    p.refresh().await;
+    let second = Pair::op(
+        &p.e,
+        "import",
+        0,
+        json!({"spine":0,"paragraph":2,"anchor":{"word":2},"hold":false,"holdId":first["id"]}),
+    );
+    p.send(&second, 200).await;
+    p.refresh().await;
+    c.execute("UPDATE reading SET updated=updated+300000", [])
+        .unwrap();
+    let prompt = along(&p).await;
+    assert!(prompt.contains("Where should narration start?"));
+    assert!(!prompt.contains("data-seek"));
+    assert_eq!(p.item(&p.a).await["place"]["seconds"], 1.);
+    p.mode("apart").await;
+    let locked = p.browser(&format!("{url}?at=2"), &cookie, "", 200).await.1;
+    assert!(locked.contains("set to stay apart"));
+    assert!(!locked.contains("data-seek"));
+    p.mode("together").await;
+    let rejoin = p.movement(true, json!({"seconds":1.,"consent":true}));
+    p.send(&rejoin, 200).await;
+    p.refresh().await;
+    let playing = along(&p).await;
+    assert!(playing.contains("data-at=\"1\""));
+    assert!(!playing.contains("data-seek"));
+    assert!(playing.contains("data-spine=\"1\""));
+    let explicit = p.browser(&format!("{url}?at=2"), &cookie, "", 200).await.1;
+    assert!(explicit.contains("data-seek"));
+    let length = p.a["tracks"][0]["seconds"].as_f64().unwrap();
+    let boundary = ((length - 15.) * 1000.).floor() as i64;
+    // Exercise the same last safe millisecond using each source.
+    for (ms, ok) in [(boundary, true), (boundary + 1, false)] {
+        c.execute("UPDATE native_cues SET ms=? WHERE word=66", [ms])
+            .unwrap();
+        p.send(
+            &p.movement(
+                false,
+                json!({"spine":0,"paragraph":5,"anchor":{"word":66,"offset":ms}}),
+            ),
+            200,
+        )
+        .await;
+        p.refresh().await;
+        let sec = boundary as f64 / 1000.;
+        assert_eq!(p.a["place"]["seconds"], sec);
+        assert_eq!(p.a["tied"], ok);
+        let page = along(&p).await;
+        assert!(page.contains(&format!("data-at=\"{sec}\"")));
+        assert!(!page.contains("data-seek"));
+        assert!(!page.contains("Where should narration start?"));
+    }
+    let old = p.player().await;
+    p.send(&p.movement(true, json!({"seconds":2.})), 200).await;
+    p.sync(&old, 40., 409).await;
+    assert!(along(&p).await.contains("Resolve the pending places"));
+    let book = format!("/book/{}", p.a["id"].as_str().unwrap());
+    let html = p.browser(&book, &cookie, "", 200).await.1;
+    assert!(html.contains("name=\"held_revision\" value=\"1\""));
+    let csrf = html
+        .split("name=\"csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    p.refresh().await;
+    let form = format!(
+        "csrf={csrf}&item={}&base={}&key={}&op=accept",
+        p.a["id"].as_str().unwrap(),
+        p.a["place"]["revision"],
+        p.a["held"][0]["id"].as_str().unwrap()
+    );
+    p.sync(&old, 12., 409).await;
+    p.browser(
+        "/web/change",
+        &cookie,
+        &format!("{form}&held_revision=1"),
+        409,
+    )
+    .await;
+    p.browser(
+        "/web/change",
+        &cookie,
+        &format!("{form}&held_revision=2"),
+        303,
+    )
+    .await;
+    assert_eq!(p.item(&p.a).await["place"]["seconds"], 12.);
+}

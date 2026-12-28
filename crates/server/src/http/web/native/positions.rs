@@ -258,6 +258,76 @@ pub(in crate::http::web) fn tied(
         .exists(params![u.id,e.id,a.id,map,rev(c,"pair","",&e.id)?,place(c,u,e)?.revision,place(c,u,a)?.revision])?)
 }
 
+// The web chooser and accepted moves share the same verified offsets. Never
+// infer a position in a gap, a silent preface or closing credits.
+fn voice_point(c: &Connection, id: &str, seconds: f64) -> Api<Option<(i64, i64, i64)>> {
+    if !seconds.is_finite() || seconds < 0. {
+        return Err(BAD);
+    }
+    let ms = (seconds * 1000.).round() as i64;
+    let Some((at,word,part,para))=c.query_row("SELECT ms,word,spine,para FROM native_cues WHERE job=? AND ms<=? ORDER BY ms DESC LIMIT 1",params![id,ms],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).optional()? else{return Ok(None)};
+    if at != ms
+        && !c
+            .prepare("SELECT 1 FROM native_cues WHERE job=? AND ms>? AND ms<=? AND word<=?")?
+            .exists(params![id, at, at + 5000, word + 12])?
+    {
+        return Ok(None);
+    }
+    Ok(Some((word, part, para)))
+}
+pub(in crate::http::web) fn web_cue(
+    c: &Connection,
+    e: &Book,
+    id: &str,
+    seconds: f64,
+) -> Api<Option<(usize, usize)>> {
+    let Some((_, part, para)) = voice_point(c, id, seconds)? else {
+        return Ok(None);
+    };
+    Ok(Some((profiles::raw(c, e, part)? as usize, para as usize)))
+}
+fn page_time(c: &Connection, source: &Value, id: &str, a: &Book, web: bool) -> Api<Option<f64>> {
+    let Some(part) = source["spine"].as_i64() else {
+        return Ok(None);
+    };
+    let at = if let Some(word) = source["anchor"]["word"].as_i64() {
+        if source["anchor"].get("version").is_some() && source["anchor"]["version"] != 1 {
+            return Ok(None);
+        }
+        c.query_row(
+            "SELECT ms FROM native_cues WHERE job=? AND spine=? AND word=?",
+            params![id, part, word],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    } else if web && source["anchor"].is_null() {
+        c.query_row(
+            "SELECT ms FROM native_cues WHERE job=? AND spine=? AND para=? ORDER BY word LIMIT 1",
+            params![id, part, source["paragraph"].as_i64()],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    Ok(at
+        .map(|ms| ms as f64 / 1000.)
+        .filter(|&sec| sec >= 0. && a.duration() > 15. && a.duration() - sec >= 15.))
+}
+pub(in crate::http::web) fn web_page(
+    c: &Connection,
+    u: &User,
+    e: &Book,
+    a: &Book,
+    id: &str,
+) -> Api<Option<f64>> {
+    let source = current(c, u, e)?;
+    if source["finished"] == true || source["revision"] == 0 {
+        return Ok(None);
+    }
+    page_time(c, &source, id, a, true)
+}
+
 fn propagate(
     c: &Connection,
     u: &User,
@@ -319,43 +389,17 @@ fn propagate(
         return Ok(());
     }
     if b.kind == "audio" {
-        let ms = (source["seconds"].as_f64().ok_or(BAD)? * 1000.).round() as i64;
-        // Never interpolate across a gap, a silent preface or closing credits.
-        let Some((at,word,part,para))=c.query_row("SELECT ms,word,spine,para FROM native_cues WHERE job=? AND ms<=? ORDER BY ms DESC LIMIT 1",params![id,ms],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).optional()? else{return Ok(())};
-        if at != ms
-            && !c
-                .prepare("SELECT 1 FROM native_cues WHERE job=? AND ms>? AND ms<=? AND word<=?")?
-                .exists(params![id, at, at + 5000, word + 12])?
-        {
+        let Some((word, part, para)) = voice_point(c, &id, source["seconds"].as_f64().ok_or(BAD)?)?
+        else {
             return Ok(());
-        }
+        };
         target["spine"] = json!(part);
         target["paragraph"] = json!(para);
         target["anchor"] = json!({"word":word,"version":1,"generation":recording(&e.tracks)});
     } else {
-        let Some(part) = source["spine"].as_i64() else {
+        let Some(sec) = page_time(c, &source, &id, a, request.is_none())? else {
             return Ok(());
         };
-        let at = if let Some(word) = source["anchor"]["word"].as_i64() {
-            if source["anchor"].get("version").is_some() && source["anchor"]["version"] != 1 {
-                return Ok(());
-            }
-            c.query_row(
-                "SELECT ms FROM native_cues WHERE job=? AND spine=? AND word=?",
-                params![id, part, word],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-        } else if request.is_none() {
-            c.query_row("SELECT ms FROM native_cues WHERE job=? AND spine=? AND para=? ORDER BY word LIMIT 1",params![id,part,source["paragraph"].as_i64()],|r|r.get::<_,i64>(0)).optional()?
-        } else {
-            None
-        };
-        let Some(at) = at else { return Ok(()) };
-        let sec = at as f64 / 1000.;
-        if a.duration() - sec < 15. {
-            return Ok(());
-        }
         target["seconds"] = json!(sec);
         target["anchor"] = Value::Null;
     }
