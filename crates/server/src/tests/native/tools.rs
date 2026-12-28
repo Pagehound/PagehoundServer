@@ -196,7 +196,18 @@ async fn one_browser_per_device_with_ordinary_form_protection() {
     .await;
     p.browser("/admin", &cookie, "", 200).await;
     p.browser("/web/photo/missing", &previous, "", 401).await;
-    p.browser("/web/audio/x/1", &cookie, "", 403).await;
+    for path in [
+        "/web/audio/x/1",
+        "/web/download/x/1",
+        "/web/output/x",
+        "/web/position",
+        "/along/x",
+        "/switch/x",
+        "/listen/x",
+        "/read/x",
+    ] {
+        p.browser(path, &cookie, "", 403).await;
+    }
     p.close_grant(&p.reader, &first).await;
     p.browser("/admin", &cookie, "", 200).await;
     let next = p.grant(&p.token).await;
@@ -214,6 +225,7 @@ async fn one_browser_per_device_with_ordinary_form_protection() {
         303,
     )
     .await;
+    p.browser("/web/photo/missing", &cookie, "", 401).await;
     assert_eq!(get(&p.app, "/v1/catalog", &p.token, 200).await, before);
     let cookie = p.tool_cookie(&p.grant(&p.token).await).await;
     call(&p.app, "POST", "/v1/logout", &p.token, Value::Null, 200).await;
@@ -231,6 +243,29 @@ async fn one_browser_per_device_with_ordinary_form_protection() {
             .exists([])
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn web_browser_can_sign_out_the_whole_app_as_one_device() {
+    let p = Pair::new().await;
+    let app = p.tool_cookie(&p.grant(&p.token).await).await;
+    let web = p.open_browser().await;
+    let settings = p.browser("/settings", &web, "", 200).await.1;
+    assert!(settings.contains("Other sessions (1)"));
+    let path = format!("/book/{}", p.a["id"].as_str().unwrap());
+    let play = format!("href=\"/listen/{}", p.a["id"].as_str().unwrap());
+    assert!(p.browser(&path, &web, "", 200).await.1.contains(&play));
+    assert!(!p.browser(&path, &app, "", 200).await.1.contains(&play));
+    p.browser(
+        "/web/change",
+        &web,
+        &format!("csrf={}&op=revoke", csrf(&web)),
+        303,
+    )
+    .await;
+    get(&p.app, "/v1/me", &p.token, 401).await;
+    p.browser("/web/photo/missing", &app, "", 401).await;
+    p.browser("/admin", &web, "", 200).await;
 }
 
 #[tokio::test]

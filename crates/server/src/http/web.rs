@@ -184,22 +184,25 @@ async fn web_headers(
         req.headers_mut().insert(header::HOST, host);
     }
     let raw = cookie(req.headers());
-    if raw.as_deref().is_some_and(|v| v.starts_with("t-"))
+    let blocked = raw.as_deref().is_some_and(|v| v.starts_with("t-"))
         && [
             "/read/",
             "/listen/",
+            "/switch/",
+            "/along/",
             "/web/audio/",
             "/web/position",
             "/web/download/",
             "/web/output/",
         ]
         .iter()
-        .any(|prefix| req.uri().path().starts_with(prefix))
-    {
-        return FORBIDDEN.into_response();
-    }
+        .any(|prefix| req.uri().path().starts_with(prefix));
     let day = appearance::hint(req.headers());
-    let mut response = next.run(req).await;
+    let mut response = if blocked {
+        FORBIDDEN.into_response()
+    } else {
+        next.run(req).await
+    };
     let style = appearance::finish(&s, &mut response, raw, day).await;
     let h = response.headers_mut();
     h.insert(header::CONTENT_SECURITY_POLICY,header::HeaderValue::from_str(&format!("default-src 'none'; img-src 'self'; style-src 'self'{style}; font-src 'self'; media-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")).unwrap());

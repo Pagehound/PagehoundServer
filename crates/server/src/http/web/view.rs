@@ -109,6 +109,9 @@ fn resume(b: &Book, p: &Place, primary: bool, paired: bool) -> Markup {
     }}
 }
 fn buttons(c: &Connection, u: &User, b: &Book, p: &Place, mate: Option<&Book>) -> Api<Markup> {
+    if tools::embedded(u) {
+        return Ok(html! {});
+    }
     let Some(m) = mate else {
         return Ok(resume(b, p, true, false));
     };
@@ -431,7 +434,7 @@ pub(super) fn bookmarks(c: &Connection, u: &User, b: &Book, key: &str) -> Api<Ma
             @if r.get::<_,Option<i64>>(6)?.is_some(){
                 span.grow{"Bookmark removed"}form method="post" action="/web/change"{(controls)button name="op" value="restore"{"Undo"}}
             }@else{
-                a.grow href=(to){(icon(audio))" "(location)@if !label.is_empty(){p{(label)}}}
+                a.grow href=[(!tools::embedded(u)).then_some(to)]{(icon(audio))" "(location)@if !label.is_empty(){p{(label)}}}
                 details id=(format!("mark-{id}")){summary{"Edit"}form method="post" action="/web/change"{(controls)
                     label{"Private note" input name="label" value=(label) maxlength="100";}
                     button name="op" value="note"{"Save note"}button name="op" value="unmark"{"Remove"}
@@ -544,7 +547,7 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
             @if let (Some(a),Some(e))=(audio,ebook){
                 section #activity{
                     (activity::status(c,u,a,key,&Options{job:e.id.clone(),..Default::default()})?)
-                    (handoff::summary(c,u,e,a)?)
+                    @if !tools::embedded(u) { (handoff::summary(c,u,e,a)?) }
                 }
             }
             section.editions{

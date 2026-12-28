@@ -119,8 +119,10 @@ pub(super) async fn open(
         || h.get_all("sec-fetch-dest").iter().any(|v| v != "document")
         || h.get_all(header::COOKIE).iter().any(|v| {
             v.to_str().map_or(true, |line| {
-                line.split(';')
-                    .any(|part| part.trim().starts_with("__Host-pagehound="))
+                line.split(';').any(|part| {
+                    part.split_once('=')
+                        .is_some_and(|(name, _)| name.trim() == COOKIE)
+                })
             })
         })
     {
