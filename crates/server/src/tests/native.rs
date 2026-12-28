@@ -1027,8 +1027,12 @@ async fn charset_recovery_retries_old_missing_profiles_once() {
     store.scan(false).unwrap();
     let mut c = store.connect().unwrap();
     let _app = http::router(store.clone()).unwrap();
-    c.execute_batch("DROP TABLE native_charset_retry;
-        INSERT INTO native_text SELECT id,digest,'[0]',NULL,'Existing' FROM items WHERE kind='epub';").unwrap();
+    c.execute_batch(
+        "ALTER TABLE native_profile_retry RENAME TO native_charset_retry;
+        INSERT INTO native_text SELECT id,digest,'[0]',NULL,'Existing' FROM items WHERE kind='epub';
+        INSERT INTO native_charset_retry SELECT id FROM items WHERE title='Recover';",
+    )
+    .unwrap();
     c.execute("UPDATE items SET active=2 WHERE title='Recover'", [])
         .unwrap();
     init(&mut c).unwrap();

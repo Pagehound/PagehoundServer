@@ -64,13 +64,47 @@ fn xml(src: &str) -> Result<Document<'_>> {
         },
     )?)
 }
-// Some EPUB generators emit an HTML charset declaration in an otherwise
-// XHTML chapter. Retry only the head, with the same XML limits and no DTD.
+// Keep strict XML limits for both the original input and the one repair attempt.
 fn chapter_xml<'a>(src: &'a str, repaired: &'a mut String) -> Result<Document<'a>> {
     let error = match xml(src) {
         Ok(doc) => return Ok(doc),
         Err(e) => e,
     };
+    // Some image-only covers have an extra closing div directly under body.
+    // Only remove the exact stray line reported by the parser. Never guess
+    // about text or omit a section, since every spine index must stay stable.
+    if let Some(roxmltree::Error::UnexpectedCloseTag(expected, actual, pos)) = error.downcast_ref()
+        && expected == "body"
+        && actual == "div"
+    {
+        let mut lines = src.split_inclusive('\n');
+        let offset: usize = lines
+            .by_ref()
+            .take(pos.row.saturating_sub(1) as usize)
+            .map(str::len)
+            .sum();
+        if let Some(line) = lines.next().filter(|s| s.trim() == "</div>") {
+            repaired.clear();
+            repaired.push_str(&src[..offset]);
+            repaired.push_str(&src[offset + line.len()..]);
+            let doc = xml(repaired)?;
+            if let Some(body) = doc
+                .root_element()
+                .children()
+                .find(|n| n.has_tag_name("body"))
+                && body.attribute("class") == Some("cover")
+                && body.descendants().any(|n| n.has_tag_name("img"))
+                && body
+                    .descendants()
+                    .filter(|n| n.is_text())
+                    .all(|n| n.text().unwrap_or("").trim().is_empty())
+            {
+                return Ok(doc);
+            }
+        }
+        return Err(error);
+    }
+    // HTML-style charset declarations in otherwise XHTML chapters.
     let Some((head, rest)) = src.split_once("</head>") else {
         return Err(error);
     };
@@ -85,6 +119,22 @@ fn chapter_xml<'a>(src: &'a str, repaired: &'a mut String) -> Result<Document<'a
     repaired.push_str("</head>");
     repaired.push_str(rest);
     xml(repaired)
+}
+
+#[test]
+fn recover_only_an_image_cover_with_one_stray_div() {
+    let mut buf = String::new();
+    let src = "<html><head><title>Été</title></head>\r\n<body class='cover'><div><img/></div>\r\n</div>\r\n<a id='a'/></body></html>";
+    let doc = chapter_xml(src, &mut buf).unwrap();
+    assert!(doc.descendants().any(|n| n.has_tag_name("img")));
+    for bad in [
+        src.replace("<img/>", "<img/>Words"),
+        src.replace("cover", "chapter"),
+        src.replace("<img/>", ""),
+        src.replace("</div>\r\n<a", "</div>\r\n</div>\r\n<a"),
+    ] {
+        assert!(chapter_xml(&bad, &mut buf).is_err());
+    }
 }
 
 #[test]
