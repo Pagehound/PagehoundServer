@@ -1,9 +1,15 @@
 //! Native clients use the same grants, positions, jobs and files as the
 //! browser and listeners. Browser cookies are never accepted on this router.
 use super::*;
+use crate::catalog::recording;
+mod catalog;
 pub(in crate::http) fn routes() -> Router<App> {
     Router::new()
         .route("/v1/info", get(info))
+        .route("/v1/catalog", get(catalog::list))
+        .route("/v1/changes", get(catalog::list))
+        .route("/v1/items/{id}", get(catalog::detail))
+        .route("/v1/bookmarks", get(catalog::bookmarks))
         .route("/v1/session", post(session))
         .route("/v1/activate", post(activate))
         .route("/v1/refresh", post(rotate))
@@ -40,6 +46,7 @@ pub(in crate::http) fn init(c: &mut Connection) -> rusqlite::Result<()> {
         ("pairs", "pair", "''", "$.ebook|$.audio"),
         ("work", "analysis", "''", "$.item|$.ebook"),
         ("metadata", "metadata", "''", "$.item"),
+        ("edition_aliases", "alias", "''", "$.item"),
         ("items", "edition", "''", "$.id"),
         ("native_follow", "follow", "$.user", "$.ebook|$.audio"),
         ("preferences", "preference", "$.user", "''"),

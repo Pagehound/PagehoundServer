@@ -71,7 +71,7 @@ impl Store {
         let mut query=db.prepare("SELECT b.id,coalesce(json_extract(audioFiles,'$[0].metadata.path'),json_extract(ebookFile,'$.metadata.path')),
             coalesce(json_extract(audioFiles,'$[0].metadata.size'),json_extract(ebookFile,'$.metadata.size')),coverPath,
             json_object('title',b.title,'description',b.description,'subtitle',subtitle,'publishedYear',cast(publishedYear as text),'publisher',publisher,
-            'language',language,'isbn',isbn,'asin',asin,'explicit',explicit,'abridged',abridged,'tags',tags,'genres',genres,'narrators',narrators),audioFiles
+            'language',language,'isbn',isbn,'asin',asin,'explicit',explicit,'abridged',abridged,'tags',tags,'genres',genres,'narrators',narrators),audioFiles,i.id
             FROM books b JOIN libraryItems i ON b.id=i.mediaId WHERE i.isInvalid=0 AND i.isMissing=0")?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
@@ -147,7 +147,7 @@ impl Store {
                 .map(|p| portrait(metadata, &p))
                 .transpose()?;
             covers += usize::from(cover.is_some());
-            prepared.push((original, rel, size, data, cover));
+            prepared.push((original, rel, size, data, cover, row.get::<_, String>(6)?));
         }
         ensure!(!prepared.is_empty(), "no matching books");
         // Resolve every destination path again inside the same transaction
@@ -167,11 +167,15 @@ impl Store {
                 params![lib, name, bio, photo, asin],
             )?;
         }
-        for (original, rel, size, data, cover) in prepared {
+        for (original, rel, size, data, cover, external) in prepared {
             let key:String=tx.query_row("SELECT id FROM items WHERE library=? AND active=1 AND json_array_length(tracks)=1
                 AND json_extract(tracks,'$[0].rel')=? AND json_extract(tracks,'$[0].bytes')=?",
                 params![lib,rel.to_str(),size],|r|r.get(0)).context("item does not match the scanned path and size")?;
             matched+=tx.execute("INSERT INTO metadata VALUES(?1,?2,?2,1,?3,'Audiobookshelf',?4,?4) ON CONFLICT(item) DO NOTHING",params![key,data.to_string(),now(),cover])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO edition_aliases VALUES(?,'audiobookshelf',?)",
+                params![key, external],
+            )?;
             books.insert(original, key);
         }
         ensure!(!books.is_empty(), "no matching books");

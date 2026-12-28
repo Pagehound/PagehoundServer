@@ -1,0 +1,217 @@
+use super::*;
+
+pub(super) fn pair<'a>(b: &'a Book, m: &'a Book) -> (&'a Book, &'a Book) {
+    if b.kind == "epub" { (b, m) } else { (m, b) }
+}
+pub(super) fn follow(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<(String, i64)> {
+    let mode=c.query_row("SELECT coalesce((SELECT mode FROM native_follow WHERE user=?1 AND ebook=?2 AND audio=?3),(SELECT follow FROM preferences WHERE user=?1),'ask')",params![u.id,e.id,a.id],|r|r.get(0))?;
+    let revision = rev(c, "preference", &u.id, "")? + rev(c, "follow", &u.id, &e.id)?;
+    Ok((mode, revision))
+}
+pub(super) fn job(c: &Connection, e: &Book, a: &Book) -> Api<Option<Value>> {
+    let rev = rev(c, "analysis", "", &a.id)?;
+    Ok(c.query_row("SELECT id,state,progress,note FROM work WHERE kind='align' AND item=? AND ebook=? ORDER BY updated DESC,rowid DESC LIMIT 1",
+        params![a.id,e.id],|r|{
+            let state=r.get::<_,String>(1)?;
+            let name=match state.as_str() {"ready"=>"complete","mismatch"=>"failed",other=>other};
+            Ok(json!({"id":r.get::<_,String>(0)?,"state":name,"progress":r.get::<_,i64>(2)?,"note":r.get::<_,String>(3)?,"revision":rev}))
+        }).optional()?)
+}
+pub(super) fn map_id(c: &Connection, e: &Book, a: &Book) -> Api<Option<String>> {
+    Ok(c.query_row("SELECT w.id FROM work w JOIN native_maps m ON w.id=m.job
+        WHERE w.kind='align' AND w.ebook=? AND w.item=? AND w.state='ready' AND m.ebook_generation=? AND m.audio_generation=? AND m.pair=?
+        AND EXISTS(SELECT 1 FROM native_cues WHERE job=w.id) ORDER BY w.updated DESC,w.rowid DESC LIMIT 1",
+        params![e.id,a.id,recording(&e.tracks),recording(&a.tracks),rev(c,"pair","",&e.id)?],|r|r.get(0)).optional()?)
+}
+fn marks(c: &Connection, u: &User, b: &Book, revision: i64) -> Api<Vec<Value>> {
+    let mut stmt=c.prepare("SELECT m.id,m.seconds,m.spine,m.paragraph,m.label,n.anchor,m.added FROM marks m LEFT JOIN native_mark n ON m.id=n.id WHERE user=? AND item=? AND NOT EXISTS(SELECT 1 FROM removed_marks r WHERE r.id=m.id) ORDER BY m.added,m.id")?;
+    let rows=stmt.query_map(params![u.id,b.id],|r|{
+        let anchor=r.get::<_,Option<String>>(5)?.and_then(|s|serde_json::from_str::<Value>(&s).ok());
+        Ok(json!({"id":r.get::<_,String>(0)?,"seconds":r.get::<_,f64>(1)?,"spine":r.get::<_,i64>(2)?,
+             "paragraph":r.get::<_,i64>(3)?,"label":r.get::<_,String>(4)?,"anchor":anchor,"revision":revision,"added":r.get::<_,i64>(6)?}))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn current(c: &Connection, u: &User, b: &Book) -> Api<Value> {
+    let p = place(c, u, b)?;
+    let anchor = c
+        .query_row(
+            "SELECT anchor FROM native_anchor WHERE user=? AND item=? AND revision=?",
+            params![u.id, b.id, p.revision],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    Ok(
+        json!({"revision":p.revision,"seconds":p.seconds,"spine":p.spine,"paragraph":p.paragraph,"updated":p.updated,"finished":p.finished,"anchor":anchor}),
+    )
+}
+fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
+    let mut offset = 0.;
+    let path = if u.download { "files" } else { "playback" };
+    let tracks=b.tracks.iter().enumerate().map(|(i,t)|{
+        let url=format!("/v1/{path}/{}/{}",b.id,i+1);
+        let value=json!({"path":if !u.download && b.kind!="audio"{""}else{&url},"mime":t.mime,"bytes":t.bytes,"seconds":t.secs,"offset":offset,"sha256":t.digest,"title":t.title});
+        offset+=t.secs;
+        value
+    }).collect::<Vec<_>>();
+    let times = if b.kind == "audio" {
+        media::chapters(b)
+    } else {
+        vec![]
+    };
+    let chapters=times.iter().enumerate().map(|(i,(start,title))|
+        json!({"start":start,"title":title,"end":times.get(i+1).map(|v|v.0).unwrap_or(offset)})
+    ).collect::<Vec<_>>();
+    let mut contributors = directories::contributors(b);
+    for person in &mut contributors {
+        person["portrait"] = json!(format!(
+            "/v1/portraits/{}",
+            person["id"].as_str().unwrap_or_default()
+        ));
+    }
+    let mut stmt = c.prepare("SELECT source,external FROM edition_aliases WHERE item=?")?;
+    let aliases = stmt
+        .query_map([&b.id], |r| {
+            Ok(json!({"source":r.get::<_,String>(0)?,"id":r.get::<_,String>(1)?}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut stmt=c.prepare("SELECT id,seconds,revision,updated FROM native_held WHERE user=? AND item=? ORDER BY updated,id")?;
+    let held=stmt.query_map(params![u.id,b.id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"seconds":r.get::<_,f64>(1)?,"revision":r.get::<_,i64>(2)?,"updated":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mr = rev(c, "marks", &u.id, &b.id)?;
+    let metadata: i64 = c.query_row("SELECT revision FROM editions WHERE id=?", [&b.id], |r| {
+        r.get(0)
+    })?;
+    let series = &b.info["series"][0];
+    let mut result = json!({
+        "id":b.id,"library":b.library,"kind":b.kind,"generation":recording(&b.tracks),"title":b.title,
+        "author":b.author,"contributors":contributors,"aliases":aliases,"added":b.added,"cover":format!("/v1/covers/{}",b.id),
+        "series":series["name"].as_str().unwrap_or_default(),"number":series["sequence"].as_str().unwrap_or_default(),
+        "description":b.info["description"].as_str().unwrap_or_default(),"genres":b.info["genres"].as_array().cloned().unwrap_or_default(),
+        "narrators":b.info["narrators"].as_array().cloned().unwrap_or_default(),"metadataRevision":metadata,
+        "tracks":tracks,"chapters":chapters,"place":current(c,u,b)?,"held":held,
+        "pair":null,"pairRevision":rev(c,"pair","",&b.id)?,"mapId":null,"analysis":null,
+        "rating":ratings::get(c,u,b)?.unwrap_or_default(),"ratingRevision":rev(c,"rating",&u.id,&b.id)?,
+        "bookmarks":marks(c,u,b,mr)?,"bookmarksRevision":mr,"follow":"ask","followRevision":0
+    });
+    if let Some(mate) = other(c, u, b)? {
+        let (e, a) = pair(b, &mate);
+        let (mode, revision) = follow(c, u, e, a)?;
+        result["pair"] = json!(mate.id);
+        result["follow"] = json!(mode);
+        result["followRevision"] = json!(revision);
+        result["analysis"] = json!(job(c, e, a)?);
+        if u.download {
+            result["mapId"] = json!(map_id(c, e, a)?);
+        }
+    }
+    Ok(result)
+}
+
+fn collections(c: &Connection, u: &User) -> Api<Vec<Value>> {
+    let mut stmt=c.prepare("SELECT id,name,0 FROM collections WHERE user=?1 UNION ALL SELECT id,name,1 FROM shelves WHERE library IN (SELECT library FROM grants WHERE user=?1) ORDER BY name,id")?;
+    let mut out = vec![];
+    for row in stmt.query_map([&u.id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
+        ))
+    })? {
+        let (key, name, shared) = row?;
+        let (sql, revision) = if shared {
+            (
+                "SELECT item FROM shelf_books WHERE shelf=?1 AND item IN (SELECT id FROM items JOIN grants USING(library) WHERE user=?2 AND active) ORDER BY rank,item",
+                rev(c, "shelf", "", &key)?,
+            )
+        } else {
+            (
+                "SELECT item FROM membership WHERE collection=?1 AND item IN (SELECT id FROM items JOIN grants USING(library) WHERE user=?2 AND active) ORDER BY added,item",
+                rev(c, "collection", &u.id, &key)?,
+            )
+        };
+        let items = c
+            .prepare(sql)?
+            .query_map(params![key, u.id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out.push(json!({"id":key,"name":name,"shared":shared,"revision":revision,"items":items}));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Page {
+    cursor: Option<String>,
+    since: Option<String>,
+}
+const EXPIRED: Error = Error(Code::GONE);
+
+pub(super) async fn list(State(s): State<App>, h: HeaderMap, Query(q): Query<Page>) -> Reply {
+    preview_request(&s,&h,false,move|c,u|{
+        let mut v=account_info(c,u)?;
+        let seq:i64=c.query_row("SELECT coalesce(max(seq),0) FROM native_versions WHERE user IN ('',?)",[&u.id],|r|r.get(0))?;
+        let snapshot=|n:i64|format!("{n}-{}",digest(&format!("{}/{}/{}/{n}",v["instance"],v["generation"],u.id)));
+        let since=if let Some(token)=q.since {
+            let n=token.split_once('-').and_then(|(n,_)|n.parse::<i64>().ok()).ok_or(EXPIRED)?;
+            if n>seq||snapshot(n)!=token||c.prepare("SELECT 1 FROM native_versions WHERE user IN ('',?) AND kind IN ('reset','preference') AND seq>?")?.exists(params![u.id,n])?{
+                return Err(EXPIRED)
+            }
+            n
+        }else{-1};
+        let token=snapshot(seq);
+        let prefix=format!("{}.",digest(&format!("{token}:{since}")));
+        let after=q.cursor.as_ref().map(|cur|cur.strip_prefix(&prefix).ok_or(EXPIRED)).transpose()?.unwrap_or_default();
+        if after.is_empty() {
+            v["collections"]=json!(collections(c,u)?);
+        }
+        // Delta rows replace complete editions, including the bookmark list.
+        // Grant changes invalidate the whole snapshot, even midway through a page.
+        let mut list=c.prepare("SELECT i.id,i.active FROM items i JOIN grants g ON g.library=i.library WHERE g.user=?1 AND i.id>?2 AND i.kind IN ('epub','audio') AND
+            ((?3<0 AND i.active) OR (?3>=0 AND EXISTS(SELECT 1 FROM native_versions WHERE user IN ('',?1) AND item=i.id AND seq>?3))) ORDER BY i.id LIMIT 51")?;
+        let mut items=vec![];
+        let mut removed=vec![];
+        let mut last=String::new();
+        let mut size=v.to_string().len()+256;
+        let mut cursor=None;
+        for row in list.query_map(params![u.id,after,since],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?)))?{
+            let (key,active)=row?;
+            let row=if active{describe(c,u,&book(c,&u.id,&key)?)?}else{json!(key)};
+            size+=row.to_string().len()+1;
+            if size>8*1024*1024||items.len()+removed.len()>=50{
+                if last.is_empty(){return Err(Error(Code::PAYLOAD_TOO_LARGE))}
+                cursor=Some(format!("{prefix}{last}"));
+                break;
+            }
+            if active {items.push(row)}else{removed.push(row)}
+            last=key;
+        }
+        v["cursor"]=json!(cursor);
+        v["snapshot"]=json!(token);
+        v["items"]=Value::Array(items);
+        v["removed"]=Value::Array(removed);
+        Ok(Json(v))
+    }).await
+}
+
+pub(super) async fn detail(State(s): State<App>, h: HeaderMap, Path(key): Path<String>) -> Reply {
+    preview_request(&s, &h, false, move |c, u| {
+        describe(c, u, &book(c, &u.id, &key)?).map(Json)
+    })
+    .await
+}
+#[derive(Deserialize)]
+pub(super) struct Selected {
+    item: String,
+}
+pub(super) async fn bookmarks(
+    State(s): State<App>,
+    h: HeaderMap,
+    Query(q): Query<Selected>,
+) -> Reply {
+    s.request(&h,false,move|c,u|{
+        let b=book(c,&u.id,&q.item)?;
+        let r=rev(c,"marks",&u.id,&b.id)?;
+        Ok(Json(json!({"item":b.id,"generation":recording(&b.tracks),"revision":r,"bookmarks":marks(c,u,&b,r)?})))
+    }).await
+}

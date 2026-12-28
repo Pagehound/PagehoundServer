@@ -87,3 +87,45 @@ async fn preview_is_read_only_and_single_use() {
     get(&app, "/v1/me", t, 401).await;
     get(&app, "/v1/me", bound["accessToken"].as_str().unwrap(), 200).await;
 }
+#[tokio::test]
+async fn native_catalog_restarts_on_change_and_scopes_deltas() {
+    let (_dir, s, root) = setup();
+    mp3(&root.join("original.mp3"), 37);
+    s.scan(false).unwrap();
+    s.user("reader", PASSWORD, &["Shelf".into()], true).unwrap();
+    let app = http::router(s.clone()).unwrap();
+    let c = s.connect().unwrap();
+    let item = &catalog(&s)[0];
+    // Replicate the small scanner record so the fixture spans two pages.
+    c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50)
+        INSERT INTO items SELECT 'copy-'||i,library,'digest-'||i,active,added,title,author,kind,tracks FROM n CROSS JOIN items;").unwrap();
+    let session = sign_in(&app, "reader").await;
+    let t = session["accessToken"].as_str().unwrap();
+    let a = get(&app, "/v1/catalog", t, 200).await;
+    assert_eq!(a["items"].as_array().unwrap().len(), 50);
+    let cur = format!("/v1/catalog?cursor={}", a["cursor"].as_str().unwrap());
+    let b = get(&app, &cur, t, 200).await;
+    assert!(b["cursor"].is_null());
+    assert_eq!(a["snapshot"], b["snapshot"]);
+    assert_eq!(b["items"].as_array().unwrap().len(), 1);
+    let delta = format!("/v1/changes?since={}", a["snapshot"].as_str().unwrap());
+    let user = session["userId"].as_str().unwrap();
+    c.execute(
+        "INSERT INTO ratings VALUES(?,?,4,1)",
+        rusqlite::params![user, item],
+    )
+    .unwrap();
+    c.execute("UPDATE items SET active=0 WHERE id='copy-2'", [])
+        .unwrap();
+    get(&app, &cur, t, 410).await;
+    let v = get(&app, &delta, t, 200).await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["items"][0]["rating"], 4);
+    assert_eq!(v["items"][0]["ratingRevision"], 1);
+    assert_eq!(v["removed"], json!(["copy-2"]));
+    c.execute("DELETE FROM grants WHERE user=?", [user])
+        .unwrap();
+    get(&app, &delta, t, 410).await;
+    assert_eq!(get(&app, "/v1/catalog", t, 200).await["items"], json!([]));
+    get(&app, &format!("/v1/items/{item}"), t, 404).await;
+}
