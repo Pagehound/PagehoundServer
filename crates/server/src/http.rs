@@ -225,7 +225,7 @@ async fn open_login<T: Send + 'static>(
     .await
 }
 
-fn issue(c: &Connection, login: &str) -> Reply {
+fn issue_tokens(c: &Connection, login: &str) -> Api<(User, String, String)> {
     let access = format!("{}{}", id(), id());
     let refresh = format!("{}{}", id(), id());
     let hashed = digest(&access);
@@ -236,7 +236,11 @@ fn issue(c: &Connection, login: &str) -> Reply {
     {
         return Err(DENIED);
     }
-    let user = authenticate(c, &hashed)?;
+    Ok((authenticate(c, &hashed)?, access, refresh))
+}
+
+fn issue(c: &Connection, login: &str) -> Reply {
+    let (user, access, refresh) = issue_tokens(c, login)?;
     let Json(mut result) = account(c, &user)?;
     result["user"]["accessToken"] = json!(access);
     result["user"]["refreshToken"] = json!(refresh);
@@ -336,6 +340,7 @@ pub fn router(store: Store) -> anyhow::Result<Router> {
     store
         .connect()?
         .execute_batch(include_str!("http/web/schema.sql"))?;
+    web::native::init(&mut store.connect()?)?;
     crate::storage::uploads::rebind(&store, &store.connect()?)?;
     let server = Arc::new(Server {
         store,
@@ -374,6 +379,7 @@ pub fn router(store: Store) -> anyhow::Result<Router> {
         }
     });
     Ok(Router::new()
+        .merge(web::native::routes())
         .route("/status", get(status))
         .route("/ping", get(compat::ping))
         .route("/login", post(login))

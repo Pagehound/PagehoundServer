@@ -2228,3 +2228,5 @@ fn command_line_role_changes_protect_owner_and_revoke_sessions() {
     assert!(s.disable("first").is_err());
     s.disable("second").unwrap();
 }
+
+mod native;

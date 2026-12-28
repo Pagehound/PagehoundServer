@@ -76,6 +76,16 @@ impl Store {
             !c.prepare("PRAGMA foreign_key_check")?.exists([])?,
             "database reference check failed"
         );
+        // A valid cursor or offline edit from the discarded timeline must
+        // never become current just because a restored counter catches up.
+        if c.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_identity'")?
+            .exists([])?
+        {
+            c.execute(
+                "UPDATE native_identity SET generation=1+(random() & 4611686018427387903)",
+                [],
+            )?;
+        }
         let uploads = uploads::restore(self, &c)?;
         let editions = self.unpack_editions(&c)?;
         c.execute_batch(

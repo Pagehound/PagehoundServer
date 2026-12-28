@@ -20,6 +20,7 @@ mod import;
 pub(crate) mod jobs;
 mod members;
 mod metadata;
+pub(super) mod native;
 use members::rights;
 mod ratings;
 mod settings;
