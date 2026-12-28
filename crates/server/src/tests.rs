@@ -1841,6 +1841,27 @@ async fn browser_sign_in_cookie_scope_and_optimistic_progress() {
             303
         );
     }
+    // A failed recognition keeps the checkpoint, even when the job is retried.
+    db.execute(
+        "UPDATE work SET state='failed',progress=66,cursor=1 WHERE id=?",
+        [&id],
+    )
+    .unwrap();
+    let failure = visit(&format!("/activity?job={id}"), cookie, "", "")
+        .await
+        .2;
+    assert!(failure.contains("Needs attention") && failure.contains("Retry"));
+    assert!(failure.contains("checked") && !failure.contains("Analyze again"));
+    assert_eq!(
+        change("/web/work", &format!("op=resume&item={audio}&key={id}")).await,
+        303
+    );
+    assert!(
+        db.prepare("SELECT 1 FROM work WHERE id=? AND state='queued' AND cursor=1 AND progress=66")
+            .unwrap()
+            .exists([&id])
+            .unwrap()
+    );
     // A fresh attempt must not destroy a working alignment, even on cancel.
     db.execute("UPDATE work SET state='ready' WHERE id=?", [&id])
         .unwrap();

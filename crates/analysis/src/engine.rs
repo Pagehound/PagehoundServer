@@ -84,14 +84,13 @@ impl Pieces {
         );
         self.token.clear();
     }
-    fn finish(mut self, len: usize) -> Result<Vec<Word>> {
+    fn finish(mut self, len: usize) -> Option<Vec<Word>> {
         self.flush();
         self.words.retain(|w| (w.ms as usize) * (RATE / 1000) < len);
-        ensure!(
-            self.words.windows(2).all(|w| w[0].ms <= w[1].ms),
-            "non-monotonic timestamps"
-        );
-        Ok(self.words)
+        self.words
+            .windows(2)
+            .all(|w| w[0].ms <= w[1].ms)
+            .then_some(self.words)
     }
 }
 
@@ -163,7 +162,9 @@ pub fn zipformer(dir: &Path) -> Result<Box<dyn Engine>> {
                         ensure!(t.is_finite() && t >= 0., "invalid token timing");
                         parts.push(token, (t * 1000.).round() as u32);
                     }
-                    parts.finish(samples.len())
+                    parts
+                        .finish(samples.len())
+                        .context("non-monotonic timestamps")
                 })
                 .collect()
         }
@@ -171,6 +172,36 @@ pub fn zipformer(dir: &Path) -> Result<Box<dyn Engine>> {
     Ok(Box::new(Zip(
         OnlineRecognizer::create(&cfg).context("Zipformer creation failed")?
     )))
+}
+
+// A bad token timestamp is local to this decode. Retry once in two shorter
+// clips on the same worker. Never clamp bad times or bridge an unreliable
+// half with invented anchors. Engine errors still reach the supervisor.
+#[cfg(feature = "whisper")]
+fn timed_window(
+    samples: &[f32],
+    mut decode: impl FnMut(&[f32]) -> Result<Option<Vec<Word>>>,
+) -> Result<Vec<Word>> {
+    if let Some(words) = decode(samples)? {
+        return Ok(words);
+    }
+    // Split at a whole second so the second clip has an exact time origin.
+    let seconds = samples.len() / RATE / 2;
+    if seconds == 0 {
+        return Ok(vec![]);
+    }
+    let (first, second) = samples.split_at(seconds * RATE);
+    let Some(mut words) = decode(first)? else {
+        return Ok(vec![]);
+    };
+    let Some(tail) = decode(second)? else {
+        return Ok(vec![]);
+    };
+    words.extend(tail.into_iter().map(|mut word| {
+        word.ms += (seconds * 1000) as u32;
+        word
+    }));
+    Ok(words)
 }
 
 #[cfg(feature = "whisper")]
@@ -196,45 +227,50 @@ pub fn whisper_language(path: &Path, gpu: bool, lang: &str, base: bool) -> Resul
         eot: i32,
         lang: String,
     }
+    impl Whisper {
+        fn decode(&mut self, samples: &[f32]) -> Result<Option<Vec<Word>>> {
+            let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+            p.set_language(Some(&self.lang));
+            p.set_n_threads(4);
+            p.set_token_timestamps(true);
+            p.set_no_context(true);
+            p.set_temperature_inc(0.);
+            p.set_print_realtime(false);
+            p.set_print_progress(false);
+            p.set_print_special(false);
+            p.set_print_timestamps(false);
+            self.state.full(p, samples)?;
+            let mut parts = Pieces::default();
+            for segment in self.state.as_iter() {
+                parts.flush();
+                let mut pending = Vec::new();
+                let mut start = 0;
+                for i in 0..segment.n_tokens() {
+                    let token = segment.get_token(i).context("missing token")?;
+                    if token.token_id() >= self.eot {
+                        continue;
+                    }
+                    let ticks = token.token_data().t0;
+                    if !(0..=3000).contains(&ticks) {
+                        return Ok(None);
+                    }
+                    // A token boundary can fall inside a UTF-8 code point.
+                    parts.push_bytes(
+                        &mut pending,
+                        &mut start,
+                        token.to_bytes()?,
+                        ticks as u32 * 10,
+                    );
+                }
+            }
+            Ok(parts.finish(samples.len()))
+        }
+    }
     impl Engine for Whisper {
         fn infer(&mut self, inputs: &[&[f32]]) -> Result<Vec<Vec<Word>>> {
             inputs
                 .iter()
-                .map(|samples| {
-                    let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-                    p.set_language(Some(&self.lang));
-                    p.set_n_threads(4);
-                    p.set_token_timestamps(true);
-                    p.set_no_context(true);
-                    p.set_temperature_inc(0.);
-                    p.set_print_realtime(false);
-                    p.set_print_progress(false);
-                    p.set_print_special(false);
-                    p.set_print_timestamps(false);
-                    self.state.full(p, samples)?;
-                    let mut parts = Pieces::default();
-                    for segment in self.state.as_iter() {
-                        parts.flush();
-                        let mut pending = Vec::new();
-                        let mut start = 0;
-                        for i in 0..segment.n_tokens() {
-                            let token = segment.get_token(i).context("missing token")?;
-                            if token.token_id() >= self.eot {
-                                continue;
-                            }
-                            let ticks = token.token_data().t0;
-                            ensure!((0..=3000).contains(&ticks), "invalid Whisper token time");
-                            // A token boundary can fall inside a UTF-8 code point.
-                            parts.push_bytes(
-                                &mut pending,
-                                &mut start,
-                                token.to_bytes()?,
-                                ticks as u32 * 10,
-                            );
-                        }
-                    }
-                    parts.finish(samples.len())
-                })
+                .map(|samples| timed_window(samples, |s| self.decode(s)))
                 .collect()
         }
     }
@@ -283,4 +319,52 @@ fn split_char_and_next_token_keep_separate_timestamps() {
         parts.words.iter().map(|w| w.ms).collect::<Vec<_>>(),
         [180, 240]
     );
+}
+
+#[cfg(all(test, feature = "whisper"))]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_window_is_recovered_on_the_original_timeline() {
+        let mut samples = vec![0.; 26 * RATE];
+        samples[13 * RATE] = 1.;
+        let mut calls = 0;
+        let words = timed_window(&samples, |clip| {
+            calls += 1;
+            if clip.len() == samples.len() {
+                return Ok(None);
+            }
+            assert_eq!(clip.len(), 13 * RATE);
+            Ok(Some(vec![Word {
+                s: String::new(),
+                ms: if clip[0] == 1. { 120 } else { 840 },
+            }]))
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(words.iter().map(|w| w.ms).collect::<Vec<_>>(), [840, 13120]);
+    }
+    #[test]
+    fn bad_timing_is_bounded_and_inference_errors_are_fatal() {
+        let input = vec![0.; RATE * 5];
+        let mut calls = 0;
+        let words = timed_window(&input, |_| {
+            calls += 1;
+            Ok((calls == 2).then(|| {
+                vec![Word {
+                    s: "test".into(),
+                    ms: 0,
+                }]
+            }))
+        })
+        .unwrap();
+        assert!(words.is_empty());
+        assert_eq!(calls, 3);
+        assert!(timed_window(&input, |_| anyhow::bail!("worker failed")).is_err());
+        let mut parts = Pieces::default();
+        parts.push("first", 500);
+        parts.push(" second", 220);
+        assert!(parts.finish(RATE).is_none());
+    }
 }

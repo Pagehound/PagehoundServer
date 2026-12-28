@@ -218,6 +218,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
             None
         };
         let cursor = r.get::<_, i64>(10)?;
+        let checkpoint = analysis && state == "failed" && cursor > 0;
         let value = if analysis {
             completion(&b, cursor, progress)
         } else {
@@ -249,8 +250,8 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                         small{(title)}
                         h2{a href=(format!("/activity?job={id}")){(b.title)}}
                     }
-                    div data-meter=(format!("{id}-{state}-{}",s(6)?)){div.row.meter-label{strong.grow{(label(&state,&kind))} @if active{span{(percent(value))}}}
-                    @if active{
+                    div data-meter=(format!("{id}-{state}-{}",s(6)?)){div.row.meter-label{strong.grow{(label(&state,&kind))} @if active || checkpoint{span{(percent(value))}}}
+                    @if active || checkpoint{
                         (wave(value,!detail))
                         div.row.estimate{
                             @if analysis{span.grow{(length(checked_seconds(&b,cursor)))" of "(length(b.duration()))" checked"}}
@@ -273,7 +274,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                     @if !detail{a.job-link href=(format!("/activity?job={id}")){"View details"}}
                     }
                     @if detail{
-                        @if analysis && !active && !c.prepare("SELECT 1 FROM work WHERE item=? AND kind='align' AND state IN ('running','queued','paused','requested','stopping')")?.exists([&b.id])?{
+                        @if analysis && !active && !(manage && state=="failed") && !c.prepare("SELECT 1 FROM work WHERE item=? AND kind='align' AND state IN ('running','queued','paused','requested','stopping')")?.exists([&b.id])?{
                             (again(key,&b.id,&s(9)?,manage))
                         }
                         @if manage && (analysis||u.download) && (active || state=="failed"){

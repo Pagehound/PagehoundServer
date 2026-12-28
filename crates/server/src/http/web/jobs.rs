@@ -280,6 +280,14 @@ fn requeue(c: &Connection, key: &str, claim: &str, reason: GpuBusy) -> Result<()
     c.execute("UPDATE work SET state='queued',claim='',processor='',note=? WHERE id=? AND claim=? AND state='running'",params![reason.note(),key,claim])?;
     Ok(())
 }
+#[derive(Debug)]
+struct InferenceFailed;
+impl std::fmt::Display for InferenceFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Speech recognition failed")
+    }
+}
+
 fn dispatch(c: &mut Connection, s: &Store, index: usize) -> Result<()> {
     if !c
         .prepare("SELECT 1 FROM work WHERE state='queued'")?
@@ -377,6 +385,9 @@ fn dispatch(c: &mut Connection, s: &Store, index: usize) -> Result<()> {
             match e.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
                 Some(std::io::ErrorKind::StorageFull) => {
                     "Not enough storage. Free some space and retry."
+                }
+                _ if e.is::<InferenceFailed>() => {
+                    "Speech recognition stopped. Retry to continue from the last saved passage."
                 }
                 _ if e.to_string().starts_with("Model") => {
                     "Speech model unavailable. Check the analysis settings and model file."

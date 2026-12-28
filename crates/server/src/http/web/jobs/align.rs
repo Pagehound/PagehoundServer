@@ -274,11 +274,7 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
                         }
                         nearby(index.matches(&spoken, last), expected, tolerance)
                     };
-                    marks = validated(transcript.context(if gpu {
-                        "GPU inference failed"
-                    } else {
-                        "Model inference failed"
-                    })?);
+                    marks = validated(transcript.context(InferenceFailed)?);
                     // Preserve the same matching thresholds on lighter models. Retry
                     // unsupported English speech once, never reuse timing guesses.
                     if !gpu && cpu == Model::Zip && marks.is_empty() && seconds >= 2. {
@@ -290,9 +286,7 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
                             j.profile("CPU · Zipformer INT8 + Whisper base · en")?;
                         }
                         if let Some(worker) = backup.as_mut() {
-                            marks = validated(
-                                worker.infer(j, &bytes).context("Model inference failed")?,
-                            );
+                            marks = validated(worker.infer(j, &bytes).context(InferenceFailed)?);
                         }
                     }
                 }
