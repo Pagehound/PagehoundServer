@@ -114,6 +114,45 @@ pub const ZIP_FILES: [(&str, &str); 4] = [
     ),
 ];
 #[cfg(feature = "zipformer")]
+fn zip_window(tokens: &[String], times: Option<&[f32]>, samples: usize) -> Result<Vec<Word>> {
+    if tokens.is_empty() {
+        return Ok(vec![]);
+    }
+    let times = times.context("no Zipformer timings")?;
+    ensure!(times.len() == tokens.len(), "token timing count");
+    // The recognizer receives a half-second of trailing silence. Drop a
+    // mistimed window without moving its words into a neighboring passage.
+    let end = (samples + RATE / 2) as f32 / RATE as f32;
+    let mut last = 0.;
+    let mut parts = Pieces::default();
+    for (token, &t) in tokens.iter().zip(times) {
+        if !(last..=end).contains(&t) {
+            return Ok(vec![]);
+        }
+        parts.push(token, (t * 1000.).round() as u32);
+        last = t;
+    }
+    Ok(parts.finish(samples).unwrap_or_default())
+}
+
+#[cfg(all(test, feature = "zipformer"))]
+#[test]
+fn zipformer_bad_time_only_skips_its_window() {
+    let tokens = ["first".into(), " second".into()];
+    for bad in [f32::NAN, f32::INFINITY, -1., 0.1, 10.] {
+        assert!(
+            zip_window(&tokens, Some(&[0.2, bad]), RATE)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let words = zip_window(&tokens, Some(&[0.2, 0.4]), RATE).unwrap();
+    assert_eq!(words.iter().map(|w| w.ms).collect::<Vec<_>>(), [200, 400]);
+    assert!(zip_window(&tokens, None, RATE).is_err());
+    assert!(zip_window(&tokens, Some(&[0.2]), RATE).is_err());
+}
+
+#[cfg(feature = "zipformer")]
 pub fn zipformer(dir: &Path) -> Result<Box<dyn Engine>> {
     use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig};
     let mut cfg = OnlineRecognizerConfig::default();
@@ -152,19 +191,7 @@ pub fn zipformer(dir: &Path) -> Result<Box<dyn Engine>> {
                 .zip(inputs)
                 .map(|(s, samples)| {
                     let r = self.0.get_result(s).context("no Zipformer result")?;
-                    if r.tokens.is_empty() {
-                        return Ok(vec![]);
-                    }
-                    let times = r.timestamps.context("no Zipformer timings")?;
-                    ensure!(times.len() == r.tokens.len(), "token timing count");
-                    let mut parts = Pieces::default();
-                    for (token, t) in r.tokens.iter().zip(times) {
-                        ensure!(t.is_finite() && t >= 0., "invalid token timing");
-                        parts.push(token, (t * 1000.).round() as u32);
-                    }
-                    parts
-                        .finish(samples.len())
-                        .context("non-monotonic timestamps")
+                    zip_window(&r.tokens, r.timestamps.as_deref(), samples.len())
                 })
                 .collect()
         }
