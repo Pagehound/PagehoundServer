@@ -120,6 +120,7 @@ pub(super) async fn photo(
     uri: axum::extract::OriginalUri,
 ) -> Api<Response> {
     let h = compat::media_headers(h, &uri)?;
+    let _slot = s.image_slot().await?;
     s.request(&h, false, move |c, u| portrait(c, u, &id)).await
 }
 pub(super) async fn profile(State(s): State<App>, h: HeaderMap, Path(id): Path<String>) -> Reply {

@@ -1315,6 +1315,51 @@ impl Pair {
 }
 
 #[tokio::test]
+async fn series_cover_bursts_keep_every_visible_jacket() {
+    let p = Pair::new().await;
+    let cookie = p.open_browser().await;
+    let c = p.store.connect().unwrap();
+    // Twelve three-book stacks arrive together on a desktop library page.
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&image::RgbImage::new(2, 2))
+        .unwrap();
+    for i in 0..36 {
+        let id = format!("book-{i}");
+        c.execute(
+            "INSERT INTO items SELECT ?1,library,?1,1,0,title,author,kind,tracks FROM items WHERE id=?2",
+            rusqlite::params![id, p.a["id"].as_str()],
+        ).unwrap();
+        let group = format!("series-{}", i / 3);
+        let data = json!({"series":[{"id":group, "name":group, "sequence":i%3+1}]});
+        c.execute(
+            "INSERT INTO metadata VALUES(?,?,'{}',1,1,'test',?,NULL)",
+            rusqlite::params![id, data.to_string(), jpeg],
+        )
+        .unwrap();
+    }
+    let html = p.browser("/series", &cookie, "", 200).await.1;
+    let mut pending = tokio::task::JoinSet::new();
+    for src in html.split("src=\"/web/cover/").skip(1) {
+        let id = src.split('"').next().unwrap();
+        let req = Request::get(format!("/web/cover/{id}"))
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        pending.spawn(p.app.clone().oneshot(req));
+    }
+    assert_eq!(pending.len(), 36);
+    while let Some(result) = pending.join_next().await {
+        let response = result.unwrap().unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "image/jpeg");
+        assert_eq!(to_bytes(response.into_body(), 4096).await.unwrap(), jpeg);
+    }
+    p.browser("/web/cover/book-1", "", "", 401).await;
+    p.browser("/web/cover/missing", &cookie, "", 404).await;
+}
+
+#[tokio::test]
 async fn web_genres_count_visible_books_and_link_both_formats() {
     let mut p = Pair::new().await;
     p.join().await;

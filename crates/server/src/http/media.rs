@@ -487,12 +487,13 @@ pub(super) async fn abs_cover(
     uri: axum::extract::OriginalUri,
 ) -> Api<Response> {
     let h = compat::media_headers(h, &uri)?;
+    let _slot = s.image_slot().await?;
     let b = s
         .request(&h, false, move |c, u| book(c, &u.id, &item))
         .await?;
-    render_cover(s, b).await
+    render_cover(&s, b).await
 }
-pub(super) async fn render_cover(s: App, b: Book) -> Api<Response> {
+pub(super) async fn render_cover(s: &App, b: Book) -> Api<Response> {
     let key = b.id.clone();
     let id = key.clone();
     if let Some(bytes) = s

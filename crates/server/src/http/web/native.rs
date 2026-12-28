@@ -344,13 +344,15 @@ async fn original(
     stream::browser(s, h, method, b, index, login, download).await
 }
 async fn art(State(s): State<App>, h: HeaderMap, Path(key): Path<String>) -> Api<Response> {
+    let _slot = s.image_slot().await?;
     let b = s
         .request(&h, false, move |c, u| book(c, &u.id, &key))
         .await?;
-    media::render_cover(s, b).await
+    media::render_cover(&s, b).await
 }
 
 async fn portrait(State(s): State<App>, h: HeaderMap, Path(key): Path<String>) -> Api<Response> {
+    let _slot = s.image_slot().await?;
     s.request(&h, false, move |c, u| directories::portrait(c, u, &key))
         .await
 }

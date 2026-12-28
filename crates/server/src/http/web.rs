@@ -473,17 +473,18 @@ async fn page(
     }
 }
 async fn photo(State(s): State<App>, h: HeaderMap, Path(id): Path<String>) -> Api<Response> {
-    request(&s, cookie(&h).ok_or(DENIED)?, false, move |c, u, _| {
+    let raw = cookie(&h).ok_or(DENIED)?;
+    let _slot = s.image_slot().await?;
+    request(&s, raw, false, move |c, u, _| {
         directories::portrait(c, u, &id)
     })
     .await
 }
 async fn cover(State(s): State<App>, h: HeaderMap, Path(item): Path<String>) -> Api<Response> {
-    let b = request(&s, cookie(&h).ok_or(DENIED)?, false, move |c, u, _| {
-        book(c, &u.id, &item)
-    })
-    .await?;
-    media::render_cover(s, b).await
+    let raw = cookie(&h).ok_or(DENIED)?;
+    let _slot = s.image_slot().await?;
+    let b = request(&s, raw, false, move |c, u, _| book(c, &u.id, &item)).await?;
+    media::render_cover(&s, b).await
 }
 async fn file(
     State(s): State<App>,

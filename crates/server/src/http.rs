@@ -60,6 +60,7 @@ struct Server {
     store: Store,
     origin: Option<String>,
     provider: Arc<Semaphore>,
+    image_requests: Semaphore,
     artwork: Arc<Semaphore>,
     previews: web::Previews,
     uploads: web::Uploads,
@@ -73,6 +74,16 @@ struct Server {
 }
 type App = Arc<Server>;
 impl Server {
+    // A grid can request dozens of images in one frame. Queue them before
+    // either database lookup, leaving capacity for navigation and playback.
+    // Keep the separate, smaller limit on CPU-intensive image decoding.
+    async fn image_slot(&self) -> Api<tokio::sync::SemaphorePermit<'_>> {
+        tokio::time::timeout(Duration::from_secs(15), self.image_requests.acquire())
+            .await
+            .map_err(|_| BUSY)?
+            .map_err(|_| BUSY)
+    }
+
     async fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Connection) -> Api<T> + Send + 'static,
@@ -350,6 +361,7 @@ pub fn router(store: Store) -> anyhow::Result<Router> {
         previews: web::Previews::default(),
         uploads: web::Uploads::default(),
         inspections: Arc::new(Semaphore::new(4)),
+        image_requests: Semaphore::new(8),
         artwork: Arc::new(Semaphore::new(3)),
         db: Arc::new(Semaphore::new(24)),
         streams: Arc::new(Semaphore::new(16)),
