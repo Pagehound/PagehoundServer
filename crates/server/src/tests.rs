@@ -1847,11 +1847,13 @@ async fn browser_sign_in_cookie_scope_and_optimistic_progress() {
         [&id],
     )
     .unwrap();
-    let failure = visit(&format!("/activity?job={id}"), cookie, "", "")
-        .await
-        .2;
-    assert!(failure.contains("Needs attention") && failure.contains("Retry"));
-    assert!(failure.contains("checked") && !failure.contains("Analyze again"));
+    for path in [format!("/book/{audio}"), format!("/activity?job={id}")] {
+        let failure = visit(&path, cookie, "", "").await.2;
+        assert!(failure.contains("Needs attention") && failure.contains("Retry"));
+        assert!(failure.contains(r#"name="op" value="resume""#));
+        assert!(failure.contains(&id) && !failure.contains("Analyze again"));
+        assert!(failure.contains(&format!("{id}-failed")) && failure.contains('%'));
+    }
     assert_eq!(
         change("/web/work", &format!("op=resume&item={audio}&key={id}")).await,
         303

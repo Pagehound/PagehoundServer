@@ -137,16 +137,22 @@ pub(super) fn status(c: &Connection, u: &User, b: &Book, key: &str, q: &Options)
         @if let Some((id,state,progress,cursor,note))=&row{
             @let running=matches!(state.as_str(),"running"|"paused"|"queued");
             @let value=completion(b,*cursor,*progress);
+            @let show_progress=running || state=="failed" && *cursor>0;
             div data-meter=(format!("{id}-{state}")){div.row.meter-label data-live[running||state=="requested"]{
-                span.grow{(label(state,"align"))} @if running{strong{(percent(value))}}
+                span.grow{(label(state,"align"))} @if show_progress{strong{(percent(value))}}
             }
-            @if running{(wave(value,true))}@if state=="queued"&&!note.is_empty(){p{(note)}}}
+            @if show_progress{(wave(value,true))}@if (state=="queued" || state=="failed")&&!note.is_empty(){p{(note)}}}
             @if ready && state!="ready"{p{"The previous matches are still available."}}
             @else if state=="mismatch"{p{"These editions don’t match closely enough. You can still read and listen separately."}}
-        }
-        @if row.as_ref().is_some_and(|(_,state,_,_,_)|matches!(state.as_str(),"ready"|"failed"|"mismatch"|"canceled")){
-            (again(key,&b.id,&q.job,rights(c,u)?.analyze))
-        }@else if row.is_none(){
+            @if state=="failed" && rights(c,u)?.analyze {
+                form method="post" action="/web/work"{
+                    (field("csrf",key))(field("item",&b.id))(field("key",id))
+                    button.primary name="op" value="resume"{"Retry"}
+                }
+            }@else if matches!(state.as_str(),"ready"|"failed"|"mismatch"|"canceled"){
+                (again(key,&b.id,&q.job,rights(c,u)?.analyze))
+            }
+        }@else{
             p{"Match the narration to the text to switch at the same passage."}
             form method="post" action="/web/work"{
                 (field("csrf",key))(field("op","start"))(field("kind","align"))(field("item",&b.id))(field("key",&q.job))
