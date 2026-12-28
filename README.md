@@ -6,6 +6,10 @@ Pagehound is a self-hosted library for ebooks and audiobooks. Open a book in you
 
 An EPUB and its audiobook share one entry. Pagehound matches the narration to the text on your server. You can follow along as it plays, or listen in an Audiobookshelf-compatible app such as Prologue. When an adaptation skips a passage, Pagehound leaves the two positions available so you can choose where to continue.
 
+[![Continue reading or listening to Alice’s Adventures in Wonderland above a shelf of recent additions.](docs/screenshots/home.jpg)](docs/screenshots/home.jpg)
+
+[More screenshots](#read-and-listen) · [Server guide](docs/SERVER.md) · [Releases](https://github.com/MelonSmasher/Pagehound/releases)
+
 ## Run it with Docker Compose
 
 Choose an image for Linux x86-64 with AVX2. The NVIDIA image needs a GPU with compute capability 7.5 or newer, a CUDA 13 compatible driver and the NVIDIA Container Toolkit.
@@ -43,10 +47,22 @@ The books folder is mounted read-only. The `state` volume holds accounts, progre
 
 ## Read and listen
 
+<p>
+  <a href="docs/screenshots/library.jpg"><img src="docs/screenshots/library.jpg" width="49%" alt="Browse ebooks and audiobooks on the same shelf"></a>
+  <a href="docs/screenshots/book.jpg"><img src="docs/screenshots/book.jpg" width="49%" alt="A paired book with both covers and read-along analysis in progress"></a>
+</p>
+
 - **Add books.** Point Pagehound at EPUB, M4B, M4A or MP3 files, or choose **Library → Upload book**. Keep numbered MP3 tracks together in one folder per audiobook.
 - **Pair editions.** Pagehound joins clear matches automatically. To pair two editions yourself, open a book and choose **More options → Join editions**.
 - **Prepare read-along.** Choose **Analyze editions** on a paired book. The first analysis downloads the speech model. Audio and text stay on the server. You can keep reading or listening while it runs and check progress in **Activity**.
 - **Connect a listening app.** Choose Audiobookshelf in the app and enter the same HTTPS address and credentials. Pagehound implements the [listener features listed here](docs/SERVER.md#what-to-expect). Some clients and offline workflows still need testing.
+
+<p>
+  <a href="docs/screenshots/player.jpg"><img src="docs/screenshots/player.jpg" width="49%" alt="Dark audiobook player with a waveform and chapter list"></a>
+  <a href="docs/screenshots/read-along.jpg"><img src="docs/screenshots/read-along.jpg" width="49%" alt="Read-along in dark mode with a marker beside the narrated paragraph"></a>
+</p>
+
+The sample library uses [Standard Ebooks](https://standardebooks.org/ebooks) covers and [text](https://standardebooks.org/ebooks/lewis-carroll/alices-adventures-in-wonderland/john-tenniel), [LibriVox cover art](https://archive.org/details/alices_adventures_1005_librivox) and synthetic narration.
 
 ## Build from source
 
@@ -56,6 +72,6 @@ docker build --target cuda -t pagehound:local-cuda .
 docker buildx build --target checks --output type=cacheonly .
 ```
 
-The [server guide](docs/SERVER.md) covers native Rust builds, model selection, permissions, conversion and recovery. [Releases](https://github.com/MelonSmasher/Pagehound/releases) include the corresponding container tags.
+The [server guide](docs/SERVER.md) covers native Rust builds, model selection, permissions, conversion and recovery.
 
 Pagehound's original source code is licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (AGPL-3.0-only). See [NOTICE](NOTICE) for artwork, fonts and third-party software.
