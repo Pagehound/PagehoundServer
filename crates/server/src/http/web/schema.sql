@@ -56,6 +56,16 @@ CREATE VIEW IF NOT EXISTS joined_books AS
  SELECT g.user,p.ebook,p.audio FROM pairs p JOIN items e ON e.id=p.ebook AND e.active=1 AND e.kind='epub'
  JOIN items a ON a.id=p.audio AND a.active=1 AND a.kind='audio'
  JOIN grants g ON g.library=e.library JOIN grants ga ON ga.user=g.user AND ga.library=a.library;
+-- A genre on either accessible edition belongs to the whole book. Use the
+-- same work key for the stack, the filtered shelf and book details.
+CREATE VIEW IF NOT EXISTS book_genres AS
+ SELECT g.user,i.id AS item,coalesce(j.ebook,i.id) AS work,
+        trim(x.value,char(9,10,11,12,13,32,160,12288)) AS name
+ FROM editions i JOIN grants g ON g.library=i.library
+ LEFT JOIN joined_books j ON j.user=g.user AND j.audio=i.id
+ JOIN json_each(i.data,'$.genres') x
+ WHERE i.active=1 AND json_type(i.data,'$.genres') IN ('array','text')
+ AND x.type='text' AND name<>'' AND instr(name,char(0))=0;
 CREATE TABLE IF NOT EXISTS theme_preview(user TEXT PRIMARY KEY REFERENCES users, nonce TEXT NOT NULL, name TEXT NOT NULL, source TEXT NOT NULL, light TEXT NOT NULL, dark TEXT NOT NULL, expires INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS ebook_preview(id TEXT PRIMARY KEY, user TEXT NOT NULL REFERENCES users, library TEXT NOT NULL REFERENCES libraries, source TEXT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL, root TEXT NOT NULL, tracks TEXT NOT NULL, expires INTEGER NOT NULL) STRICT;
 

@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Directory {
+    Collections,
+    Series,
+    Genres,
+}
+
 struct Stack {
     id: String,
     name: String,
@@ -10,19 +17,28 @@ struct Stack {
 
 // Keep empty collections, but only count and illustrate books visible to this reader.
 // Use the same group ID and edition grouping as the destination library filter.
-fn stacks(c: &Connection, u: &User, series: bool) -> Api<Vec<Stack>> {
-    let source = if series {
-        "SELECT x.value->>'id', x.value->>'name', 0, i.id, CAST(x.value->>'sequence' AS REAL)
-         FROM visible i, json_each(i.data,'$.series') x"
-    } else {
-        "SELECT s.id,s.name,0,i.id,m.rank FROM shelves s
-         JOIN grants g ON g.library=s.library AND g.user=?1
-         LEFT JOIN shelf_books m ON m.shelf=s.id
-         LEFT JOIN visible i ON i.id=m.item AND i.library=s.library
-         UNION ALL
-         SELECT x.id,x.name,1,i.id,m.added FROM collections x
-         LEFT JOIN membership m ON m.collection=x.id
-         LEFT JOIN visible i ON i.id=m.item WHERE x.user=?1"
+fn stacks(c: &Connection, u: &User, directory: Directory) -> Api<Vec<Stack>> {
+    let source = match directory {
+        Directory::Genres => {
+            "SELECT label,label,0,work,0 FROM (
+                SELECT work,min(name) OVER (PARTITION BY name COLLATE NOCASE) AS label
+                FROM book_genres WHERE user=?1
+            )"
+        }
+        Directory::Series => {
+            "SELECT x.value->>'id', x.value->>'name', 0, i.id, CAST(x.value->>'sequence' AS REAL)
+             FROM visible i, json_each(i.data,'$.series') x"
+        }
+        Directory::Collections => {
+            "SELECT s.id,s.name,0,i.id,m.rank FROM shelves s
+             JOIN grants g ON g.library=s.library AND g.user=?1
+             LEFT JOIN shelf_books m ON m.shelf=s.id
+             LEFT JOIN visible i ON i.id=m.item AND i.library=s.library
+             UNION ALL
+             SELECT x.id,x.name,1,i.id,m.added FROM collections x
+             LEFT JOIN membership m ON m.collection=x.id
+             LEFT JOIN visible i ON i.id=m.item WHERE x.user=?1"
+        }
     };
     let mut query=c.prepare(&format!("WITH visible AS MATERIALIZED (
         SELECT i.id,i.title,i.author,i.kind,i.library,i.data,coalesce(j.ebook,i.id) AS work
@@ -65,11 +81,18 @@ fn stacks(c: &Connection, u: &User, series: bool) -> Api<Vec<Stack>> {
     Ok(groups)
 }
 
-pub(super) fn index(c: &Connection, u: &User, key: &str, series: bool) -> Api<Markup> {
-    let groups = stacks(c, u, series)?;
-    let filter = if series { "series" } else { "collection" };
+pub(super) fn index(c: &Connection, u: &User, key: &str, directory: Directory) -> Api<Markup> {
+    let groups = stacks(c, u, directory)?;
+    let (filter, empty) = match directory {
+        Directory::Series => ("series", "Books with series information will appear here."),
+        Directory::Genres => ("genre", "No books in your library have genres yet."),
+        Directory::Collections => (
+            "collection",
+            "Create a collection, then add books from their book pages.",
+        ),
+    };
     Ok(html! {
-        @if !series{
+        @if directory==Directory::Collections{
             div.shelftop{
                 h1.grow{"Collections"}
                 details{
@@ -83,7 +106,7 @@ pub(super) fn index(c: &Connection, u: &User, key: &str, series: bool) -> Api<Ma
             }
         }
         @if groups.is_empty(){
-            p.muted{(if series{"Books with series information will appear here."}else{"Create a collection, then add books from their book pages."})}
+            p.muted{(empty)}
         }
         div.stacks{
             @for g in groups{
@@ -98,7 +121,7 @@ pub(super) fn index(c: &Connection, u: &User, key: &str, series: bool) -> Api<Ma
                             @for art in g.art{(art)}
                         }
                         h3{(g.name)}
-                        small{(g.count)(if g.count==1{" book"}else{" books"})@if !series&&!g.personal{" · Shared"}}
+                        small{(g.count)(if g.count==1{" book"}else{" books"})@if directory==Directory::Collections&&!g.personal{" · Shared"}}
                     }
                     @if g.personal{
                         details{

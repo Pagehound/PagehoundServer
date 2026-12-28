@@ -49,6 +49,7 @@ pub(super) fn routes(server: App) -> Router<App> {
         .route("/authors", get(page))
         .route("/author/{id}", get(page))
         .route("/series", get(page))
+        .route("/genres", get(page))
         .route("/web/photo/{id}", get(photo))
         .route(
             "/library.css",
@@ -364,6 +365,7 @@ struct Options {
     job: String,
     via: String,
     series: String,
+    genre: String,
     author: String,
     q: String,
     format: String,

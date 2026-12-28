@@ -213,6 +213,8 @@ progress,progress::-webkit-progress-value,progress::-webkit-progress-bar{border-
 .shelftop h1{margin:0;font-size:2.65rem}
 .browse{background:var(--soft);padding:.25rem;border-radius:.85rem;width:fit-content;gap:.12rem}
 .browse a{padding:.5rem 1rem;color:var(--hint);border-radius:.62rem}
+.shelftop>.browse{max-width:100%;flex-wrap:wrap}
+@media(max-width:480px){.shelftop>.browse a{padding-inline:.5rem}}
 .browse a[aria-current]{background:var(--paper);box-shadow:0 1px 4px #0002;color:var(--text);font-weight:600}
 .refine,.feature details.more{margin:0;border:0;padding:0}
 .refine{margin-left:auto}
@@ -447,7 +449,7 @@ progress::-moz-progress-bar{background:var(--link)}
 html[data-custom]{--hint:var(--text)}
 html[data-custom] .swatch.default{color:var(--text)}
 .sheet .search input:focus-visible{outline-width:2px;outline-offset:0}
-/* Cover stacks on the two directory pages. */
+/* Cover stacks on directory pages. */
 .stacks{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(15rem,100%),1fr));gap:3.1rem 2rem;margin:2.8rem 0}
 .group{text-align:center;min-width:0}
 .shelftop>details,.group>details{padding:0;border:0}

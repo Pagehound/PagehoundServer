@@ -1311,6 +1311,158 @@ impl Pair {
 }
 
 #[tokio::test]
+async fn web_genres_count_visible_books_and_link_both_formats() {
+    let mut p = Pair::new().await;
+    p.join().await;
+    let cookie = p.open_browser().await;
+    let visit = async |path: &str| p.browser(path, &cookie, "", 200).await.1;
+    for path in ["/library", "/authors", "/series"] {
+        assert!(visit(path).await.contains(r#"href="/genres">Genres</a>"#));
+    }
+    assert!(
+        visit("/genres")
+            .await
+            .contains("No books in your library have genres yet.")
+    );
+    let c = p.store.connect().unwrap();
+    let unusual = "Sci-Fi & 文学 / #1 + 50% <x>";
+    let url =
+        "/library?genre=Sci%2DFi%20%26%20%E6%96%87%E5%AD%A6%20%2F%20%231%20%2B%2050%25%20%3Cx%3E";
+    for (item, genres) in [
+        (
+            &p.e,
+            json!(["Mystery","  mystery ","","\t",null,1,{"other":"invalid"}]),
+        ),
+        (&p.a, json!(["Mystery", unusual, "Mystery"])),
+    ] {
+        c.execute(
+            "INSERT INTO metadata VALUES(?,?,'{}',1,1,'test',NULL,NULL)",
+            rusqlite::params![item["id"].as_str(), json!({"genres":genres}).to_string()],
+        )
+        .unwrap();
+    }
+    let page = p.movement(false, json!({"spine":0,"paragraph":1}));
+    p.send(&page, 200).await;
+    c.execute_batch("INSERT INTO preferences(user,mode) SELECT id,'contrast' FROM users WHERE username='manager';").unwrap();
+    let index = visit("/genres").await;
+    assert!(index.contains(r#"href="/genres" aria-current="page">Genres</a>"#));
+    assert!(index.contains(r#"data-theme="contrast""#));
+    assert_eq!(index.matches(r#"class="group""#).count(), 2);
+    assert_eq!(index.matches("<small>1 book</small>").count(), 2);
+    assert_eq!(
+        index
+            .matches(&format!("/web/cover/{}", p.e["id"].as_str().unwrap()))
+            .count(),
+        2
+    );
+    assert!(index.find(">Mystery</h3>").unwrap() < index.find(url).unwrap());
+    assert!(!index.contains("<x>"));
+    for item in [&p.e, &p.a] {
+        let book = visit(&format!("/book/{}", item["id"].as_str().unwrap())).await;
+        assert_eq!(book.matches(url).count(), 1);
+        assert_eq!(book.matches("/library?genre=Mystery").count(), 1);
+    }
+    // Only the audio carries this genre, but its paired page is in progress.
+    let shelf = visit(&format!(
+        "{url}&format=both&state=current&sort=recent&view=list"
+    ))
+    .await;
+    assert!(shelf.contains("<h1>Sci-Fi &amp; 文学 / #1 + 50% &lt;x&gt;</h1>"));
+    assert!(shelf.contains(r#"href="/genres">Genres</a>"#));
+    assert!(shelf.contains(r#"name="genre" value="Sci-Fi &amp; 文学 / #1 + 50% &lt;x&gt;""#));
+    assert!(shelf.contains(r#"class="books list""#));
+    assert!(shelf.contains(&format!(r#"href="{url}">Clear filters"#)));
+    assert_eq!(shelf.matches(r#"class="tile""#).count(), 1);
+    assert_eq!(
+        visit("/library?genre=MYSTERY")
+            .await
+            .matches(r#"class="tile""#)
+            .count(),
+        1
+    );
+    p.browser("/library?genre=Myst", &cookie, "", 404).await;
+    // Removing access to one edition removes just its genres and the pair.
+    c.execute_batch(
+        "INSERT INTO libraries VALUES('private','Private','/private');
+        UPDATE items SET library='private' WHERE kind='audio';",
+    )
+    .unwrap();
+    let visible = visit("/genres").await;
+    assert!(!visible.contains(url));
+    assert_eq!(visible.matches("<small>1 book</small>").count(), 1);
+    let unavailable = p.browser(url, &cookie, "", 404).await.1;
+    assert!(unavailable.contains("Genre unavailable"));
+    assert!(unavailable.contains(r#"href="/genres">Browse genres"#));
+    assert!(!unavailable.contains("Sci-Fi"));
+    c.execute("UPDATE items SET active=0 WHERE kind='epub'", [])
+        .unwrap();
+    assert!(
+        visit("/genres")
+            .await
+            .contains("No books in your library have genres yet.")
+    );
+    p.browser("/library?genre=Mystery", &cookie, "", 404).await;
+}
+
+#[tokio::test]
+async fn web_genre_shelf_preserves_filters_and_pages() {
+    let p = Pair::new().await;
+    let cookie = p.open_browser().await;
+    let c = p.store.connect().unwrap();
+    c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<25)
+        INSERT INTO items SELECT 'volume-'||i,library,'digest-'||i,active,i,printf('Volume %02d',i),author,kind,tracks
+        FROM n CROSS JOIN items WHERE kind='audio';
+        INSERT INTO metadata SELECT id,json_object('genres',json_array('Stories','Stories')),'{}',1,1,'test',NULL,NULL
+        FROM items WHERE id LIKE 'volume-%';
+        INSERT INTO metadata SELECT id,json_object('genres','Short Stories'),'{}',1,1,'test',NULL,NULL
+        FROM items WHERE kind='epub';
+        INSERT INTO metadata SELECT id,json_object('genres',json_object('bad','Ignore this')),'{}',1,1,'test',NULL,NULL
+        FROM items WHERE kind='audio' AND id NOT LIKE 'volume-%';").unwrap();
+    let visit = async |path: &str| p.browser(path, &cookie, "", 200).await.1;
+    let index = visit("/genres").await;
+    assert!(index.contains("<small>25 books</small>"));
+    assert!(index.contains(r#"data-size="3""#));
+    assert!(!index.contains("Ignore this"));
+    let page = visit("/library?genre=Stories&format=audio&view=list&sort=added").await;
+    assert_eq!(page.matches(r#"class="tile""#).count(), 24);
+    assert!(page.contains("Page 1 of 2"));
+    let next = page
+        .split_once(">Next</a>")
+        .unwrap()
+        .0
+        .rsplit_once("href=\"")
+        .unwrap()
+        .1
+        .trim_end_matches('"')
+        .replace("&amp;", "&");
+    for field in [
+        "genre=Stories",
+        "format=audio",
+        "view=list",
+        "sort=added",
+        "page=1",
+    ] {
+        assert!(next.contains(field));
+    }
+    let last = visit(&next).await;
+    assert_eq!(last.matches(r#"class="tile""#).count(), 1);
+    assert!(last.contains("Volume 01"));
+    assert!(last.contains("Page 2 of 2"));
+    assert!(
+        visit("/library?genre=Stories&format=epub")
+            .await
+            .contains("No books match.")
+    );
+    assert_eq!(
+        visit("/library?genre=Short%20Stories")
+            .await
+            .matches(r#"class="tile""#)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn web_read_along_observes_pair_overrides_holds_exact_tie_and_boundary() {
     let mut p = Pair::new().await;
     p.mapped().await;

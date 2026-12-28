@@ -1,4 +1,5 @@
 use super::*;
+use stacks::Directory;
 
 struct Tile {
     book: Book,
@@ -33,7 +34,7 @@ pub(super) fn icon(audio: bool) -> Markup {
     html! {svg.format viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"{path d=(d){}}}
 }
 fn browse(section: &str) -> Markup {
-    html! {nav.browse aria-label="Browse by"{@for (name,url) in [("Books","/library"),("Authors","/authors"),("Series","/series")]{
+    html! {nav.browse aria-label="Browse by"{@for (name,url) in [("Books","/library"),("Authors","/authors"),("Series","/series"),("Genres","/genres")]{
         a href=(url) aria-current=[(section==name).then_some("page")]{(name)}
     }}}
 }
@@ -179,6 +180,7 @@ fn tiles(c: &Connection, u: &User, q: &Options) -> Api<(Vec<Tile>, i64)> {
         OR EXISTS(SELECT 1 FROM membership m JOIN collections x ON x.id=m.collection WHERE x.user=?1 AND m.item=i.id AND instr(lower(x.name),lower(?3))))
         AND (?6='' OR EXISTS(SELECT 1 FROM json_each(i.data,'$.series') x WHERE x.value->>'id'=?6))
         AND (?7='' OR EXISTS(SELECT 1 FROM bylines b WHERE b.name=?7 AND b.id=i.id))
+        AND (?8='' OR coalesce(j.ebook,i.id) IN (SELECT work FROM book_genres WHERE user=?1 AND name=?8 COLLATE NOCASE))
         AND (?4='' OR EXISTS(SELECT 1 FROM shelf_books m JOIN shelves x ON x.id=m.shelf WHERE m.item=i.id AND x.library=i.library AND x.id=?4) OR EXISTS(SELECT 1 FROM membership m JOIN collections x ON x.id=m.collection WHERE x.user=?1 AND m.item=i.id AND x.id=?4))
         AND CASE ?5 WHEN 'current' THEN coalesce(p.finished,r.finished)=0 AND coalesce(p.hidden,0)=0 AND (p.seconds>0 OR r.spine>0 OR r.paragraph>0)
         WHEN 'finished' THEN coalesce(p.finished,r.finished)=1 WHEN 'new' THEN NOT EXISTS(SELECT 1 FROM places x WHERE x.item=j.audio AND x.user=?1 AND (x.seconds>0 OR x.finished)) AND NOT EXISTS(SELECT 1 FROM reading x WHERE x.item=j.ebook AND x.user=?1 AND (x.spine>0 OR x.paragraph>0 OR x.finished)) AND (coalesce(p.revision,r.revision,0)=0 OR (coalesce(p.seconds,0)=0 AND coalesce(r.spine,0)=0 AND coalesce(r.paragraph,0)=0 AND coalesce(r.finished,p.finished,0)=0))
@@ -192,7 +194,8 @@ fn tiles(c: &Connection, u: &User, q: &Options) -> Api<(Vec<Tile>, i64)> {
         q.collection,
         q.state,
         q.series,
-        q.author
+        q.author,
+        q.genre
     ];
     let total = c.query_row(&format!("SELECT count(*) FROM ({sql})"), p, |r| r.get(0))?;
     let order = match q.sort.as_str() {
@@ -224,9 +227,17 @@ fn tiles(c: &Connection, u: &User, q: &Options) -> Api<(Vec<Tile>, i64)> {
     Ok((list, total))
 }
 
+fn genre_url(name: &str) -> String {
+    if name.is_empty() {
+        "/library".into()
+    } else {
+        format!("/library?genre={}", enc(name))
+    }
+}
 fn filters(q: &Options) -> Markup {
     html! {form.filters action="/library"{
         (field("q",&q.q))(field("collection",&q.collection))(field("series",&q.series))(field("author",&q.author))
+        @if !q.genre.is_empty(){(field("genre",&q.genre))}
         @for (name,label,current,values) in [
             ("format","Format",&q.format,&[("","All formats"),("epub","Ebooks"),("audio","Audiobooks"),("both","Read and listen")][..]),
             ("state","Progress",&q.state,&[("","Any progress"),("current","In progress"),("new","Not started"),("finished","Finished")][..]),
@@ -236,7 +247,7 @@ fn filters(q: &Options) -> Markup {
             label{(label)select name=(name){@for (val,text) in values{option value=(val) selected[*val==current]{(text)}}}}
         }
         button{"Apply"}
-        @if !q.q.is_empty()|| !q.format.is_empty()|| !q.state.is_empty() || !q.sort.is_empty() || !q.collection.is_empty() {a href="/library"{"Clear filters"}}
+        @if !q.q.is_empty()|| !q.format.is_empty()|| !q.state.is_empty() || !q.sort.is_empty() || !q.collection.is_empty() {a href=(genre_url(&q.genre)){"Clear filters"}}
     }}
 }
 fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
@@ -319,7 +330,9 @@ fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
     }
     let (list, total) = tiles(c, u, q)?;
     let mut title = "Library".to_owned();
-    if !q.collection.is_empty() || !q.series.is_empty() {
+    if !q.genre.is_empty() {
+        title.clone_from(&q.genre);
+    } else if !q.collection.is_empty() || !q.series.is_empty() {
         let series = !q.series.is_empty();
         let wanted = if series { &q.series } else { &q.collection };
         title = directories::lists(c, u, "", series)?
@@ -337,7 +350,7 @@ fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
     }
     let url = |n: u32| {
         format!(
-            "/library?q={}&format={}&state={}&sort={}&view={}&collection={}&series={}&author={}&page={n}",
+            "/library?q={}&format={}&state={}&sort={}&view={}&collection={}&series={}&author={}&genre={}&page={n}",
             enc(&q.q),
             enc(&q.format),
             enc(&q.state),
@@ -345,22 +358,31 @@ fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
             enc(&q.view),
             enc(&q.collection),
             enc(&q.series),
-            enc(&q.author)
+            enc(&q.author),
+            enc(&q.genre)
         )
     };
+    let library = q.collection.is_empty() && q.series.is_empty() && q.genre.is_empty();
+    let filtered = !q.format.is_empty()
+        || !q.state.is_empty()
+        || !q.sort.is_empty()
+        || !q.q.is_empty()
+        || !q.author.is_empty();
     Ok(html! {
+        @if !q.genre.is_empty(){a.back href="/genres"{"Genres"}}
         div.shelftop{
             h1{(title)}
-            @if q.collection.is_empty()&&q.series.is_empty(){(browse("Books"))}
-            @if rights(c,u)?.upload && q.collection.is_empty()&&q.series.is_empty(){a.upload-link href="/upload"{"+ Upload book"}}
+            @if !q.genre.is_empty()&&!filtered{small{(total)(if total==1{" book"}else{" books"})}}
+            @if library{(browse("Books"))}
+            @if rights(c,u)?.upload && library{a.upload-link href="/upload"{"+ Upload book"}}
             details.refine{summary{svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke="currentColor" width="19" height="19" aria-hidden="true"{path d="M2 8h5m4 0h11M2 16h11m4 0h5"{}circle cx="9" cy="8" r="2"{}circle cx="15" cy="16" r="2"{}}"Filter and sort"}(filters(q))}
         }
-        @if !q.format.is_empty()||!q.state.is_empty()||!q.sort.is_empty()||!q.q.is_empty()||!q.author.is_empty(){
+        @if filtered{
             p.row{(total)(if total==1{" result"}else{" results"})
                 @if !q.q.is_empty(){" for “"(q.q)"”"}
                 @if !q.format.is_empty(){" · "(match q.format.as_str(){"both"=>"Read and listen","epub"=>"Ebooks",_=>"Audiobooks"})}
                 @if !q.state.is_empty(){" · "(match q.state.as_str(){"new"=>"Not started","current"=>"In progress",_=>"Finished"})}
-                a href="/library"{"Clear"}
+                a href=(genre_url(&q.genre)){"Clear"}
             }
         }
         @if list.is_empty(){
@@ -428,6 +450,15 @@ pub(super) fn bookmarks(c: &Connection, u: &User, b: &Book, key: &str) -> Api<Ma
 fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bool) -> Api<Markup> {
     let groups = groups(c, u)?;
     let mate = other(c, u, b)?;
+    let genres = c
+        .prepare(
+            "SELECT min(name) FROM book_genres WHERE user=? AND item IN (?,?)
+             GROUP BY name COLLATE NOCASE ORDER BY name COLLATE NOCASE",
+        )?
+        .query_map(params![u.id, b.id, mate.as_ref().map(|m| &m.id)], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let manage = manager(c, u)?;
     let audio = if b.kind == "audio" {
         Some(b)
@@ -549,7 +580,8 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
         }
         @let description=b.info["description"].as_str().filter(|s|!s.is_empty()).map(String::from).unwrap_or_else(||if b.kind=="epub"{crate::abs_catalog::plain(&media::description(b))}else{String::new()});
         p.description{(description)}
-        @for (k,label) in [("publisher","Publisher"),("publishedYear","Published"),("language","Language"),("isbn","ISBN"),("asin","ASIN"),("genres","Genres"),("tags","Tags"),("narrators","Narrated by")]{
+        @if !genres.is_empty(){div.line{small{"Genres"}@for genre in &genres{a href=(genre_url(genre)){(genre)}}}}
+        @for (k,label) in [("publisher","Publisher"),("publishedYear","Published"),("language","Language"),("isbn","ISBN"),("asin","ASIN"),("tags","Tags"),("narrators","Narrated by")]{
             @let v=&b.info[k];
             @let text=v.as_str().map(String::from).unwrap_or_else(||v.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
             @if !text.is_empty(){div.line{small{(label)}span{(text)}}}
@@ -773,12 +805,33 @@ fn settings(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
     }})
 }
 
-pub(super) fn render(c: &Connection, u: &User, key: &str, path: &str, q: Options) -> Api<Response> {
+pub(super) fn render(
+    c: &Connection,
+    u: &User,
+    key: &str,
+    path: &str,
+    mut q: Options,
+) -> Api<Response> {
     if q.q.len() > 512 || q.find.len() > 512 {
         return Err(BAD);
     }
     let (title, body) = match path {
         "/" => ("Continue".to_owned(), shelf(c, u, &q, true)?),
+        "/library" if !q.genre.is_empty() => {
+            let name: Option<String> = c.query_row(
+                "SELECT min(name) FROM book_genres WHERE user=? AND name=? COLLATE NOCASE",
+                params![u.id, q.genre.trim_ascii()],
+                |r| r.get(0),
+            )?;
+            let Some(name) = name else {
+                let body = html! {h1{"Genre unavailable"}a href="/genres"{"Browse genres"}};
+                let mut page = shell(c, u, key, path, &q, "Genre unavailable", body)?;
+                *page.status_mut() = Code::NOT_FOUND;
+                return Ok(page);
+            };
+            q.genre = name;
+            (q.genre.clone(), shelf(c, u, &q, false)?)
+        }
         "/library" => ("Library".to_owned(), shelf(c, u, &q, false)?),
         "/authors" => (
             "Authors".into(),
@@ -799,7 +852,14 @@ pub(super) fn render(c: &Connection, u: &User, key: &str, path: &str, q: Options
             "Series".into(),
             html! {
                 div.shelftop{h1{"Library"}(browse("Series"))}
-                (stacks::index(c,u,key,true)?)
+                (stacks::index(c,u,key,Directory::Series)?)
+            },
+        ),
+        "/genres" => (
+            "Genres".into(),
+            html! {
+                div.shelftop{h1{"Library"}(browse("Genres"))}
+                (stacks::index(c,u,key,Directory::Genres)?)
             },
         ),
         _ if path.starts_with("/portraits/") || path.starts_with("/covers/") => {
@@ -834,7 +894,10 @@ pub(super) fn render(c: &Connection, u: &User, key: &str, path: &str, q: Options
             )
         }
         "/activity" => ("Activity".into(), activity::page(c, u, key, &q)?),
-        "/collections" => ("Collections".to_owned(), stacks::index(c, u, key, false)?),
+        "/collections" => (
+            "Collections".to_owned(),
+            stacks::index(c, u, key, Directory::Collections)?,
+        ),
         "/epub" => ("Convert to EPUB".into(), import::page(c, u, key, &q)?),
         "/upload" => ("Upload book".into(), uploads::page(c, u, key)?),
         "/add-reader" => ("Add reader".into(), members::add_reader(c, u, key, &q)?),
