@@ -164,17 +164,13 @@ pub(super) fn appearance(c: &Connection, u: &User, key: &str) -> Api<Markup> {
                 button.line type="button" data-look="theme" aria-controls="theme-picker" aria-haspopup="dialog"{strong.grow{"Theme"}span #theme-name{}"›"}
                 button.line type="button" data-look="mode" aria-controls="mode-picker" aria-haspopup="dialog"{strong.grow{"Style"}span #style-name{}"›"}
             }
-            div.preview{h2{"A page of your own"}p{"The day began with the sound of rain against the window."}a href="/library"{"Open library"}}
-            p.muted #daylight hidden{}
-            @if install(c,u)?{a.line href="/themes"{"Install a theme"}}
             h2{"Reading and listening"}
             (field("readingRevision",&Reading::load(c,u)?.revision))
-            label{"When switching formats"(select("follow",&follow))}
-            p.muted{"Keep together follows verified passages. Independent places stay separate."}
+            label.line{span.grow{strong{"When switching formats"}small{"Keep together follows your place where the text and audio match."}}(select("follow",&follow))}
             (field("finishRevision",&native::finish_revision(c,u)?.to_string()))
-            label.line{input type="checkbox" name="markRead" checked[c.prepare("SELECT 1 FROM native_finish WHERE user=? AND mark")?.exists([&u.id])?];"Mark the ebook as read when I finish listening"}
-            label.line{input type="checkbox" name="highlight" checked[highlight];"Mark the narrated paragraph"}
-            button.primary{"Save preferences"}
+            label.line{strong.grow{"Mark the ebook as read when I finish listening"}input type="checkbox" name="markRead" checked[c.prepare("SELECT 1 FROM native_finish WHERE user=? AND mark")?.exists([&u.id])?];}
+            label.line{strong.grow{"Mark the narrated paragraph"}input type="checkbox" name="highlight" checked[highlight];}
+            button.primary{span.saved-all{"Save preferences"}span.saved-reading{"Save reading preferences"}}
         }},
     )
 }
@@ -521,7 +517,7 @@ pub(super) async fn update(
 
 // A personal choice changes only the palette and style. Installing a theme
 // still goes through the separately permissioned theme administration route.
-pub(super) fn picker(look: &appearance::Appearance, can_install: bool) -> Markup {
+pub(super) fn picker(look: &appearance::Appearance) -> Markup {
     let themes = &look.choices;
     let (theme, night, mode) = (&look.theme[..], &look.night[..], &look.mode[..]);
     let options = |field: &str, selected: &str| {
@@ -549,7 +545,6 @@ pub(super) fn picker(look: &appearance::Appearance, can_install: bool) -> Markup
                     (options)
                     p.error role="alert" hidden{}
                     div.row.end{
-                        @if name=="theme"&&can_install{a.install href="/themes"{"Install theme"}}
                         button type="button" data-dismiss{"Cancel"}button.primary type="submit"{(if name=="theme"{"Apply theme"}else{"Apply style"})}
                     }
                 }

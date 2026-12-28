@@ -214,7 +214,8 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
     }
     let preview=c.query_row("SELECT nonce,name,source,light,dark FROM theme_preview WHERE user=? AND nonce=? AND expires>?",params![u.id,q.job,now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?;
     Ok(html! {section.panel{
-        a.back href="/settings"{"Appearance"}
+        @if admin(u){a.back href="/admin?view=themes"{"Themes"}}
+        @else{a.back href="/server-tools"{"Server tools"}}
         @if let Some((nonce,name,source,l,d))=preview{
             h1{(name)}p{(source)}
             @let [light,dark]=variants::pair(&l,&d);
@@ -410,11 +411,18 @@ pub(super) async fn confirm(
     Form(f): Form<Confirm>,
 ) -> Api<Response> {
     let raw = validate(&s, &h, &f.csrf)?;
-    let ok = request(&s, raw, true, move |c, u, _| install(c, u, &f.nonce)).await?;
+    let (ok, is_admin) = request(&s, raw, true, move |c, u, _| {
+        Ok((install(c, u, &f.nonce)?, admin(u)))
+    })
+    .await?;
     Ok(Redirect::to(if ok == "expired" {
         "/themes?notice=error"
     } else if ok == "ok" {
-        "/settings?notice=installed"
+        if is_admin {
+            "/admin?view=themes&notice=installed"
+        } else {
+            "/server-tools?notice=installed"
+        }
     } else {
         "/themes?notice=duplicate"
     })

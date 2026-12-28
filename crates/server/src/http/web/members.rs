@@ -470,7 +470,7 @@ pub(super) fn add_reader(c: &Connection, u: &User, key: &str, q: &Options) -> Ap
         return Err(FORBIDDEN);
     }
     Ok(
-        html! {section.panel{a.back href="/settings"{"Account"}h1{"Add reader"}
+        html! {section.panel{a.back href="/server-tools"{"Server tools"}h1{"Add reader"}
           @if q.notice=="added"{p role="status"{"Reader added."}}
           (access_fields(c,u,key,None)?)
         }},

@@ -812,32 +812,54 @@ fn settings(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
         params![u.id, now(), u.login],
         |r| r.get::<_, i64>(0),
     )?;
-    let mut st=c.prepare("SELECT l.name,count(i.id),sum(i.kind='audio'),sum(i.kind='epub') FROM libraries l JOIN grants g ON l.id=g.library LEFT JOIN items i ON i.library=l.id AND i.active=1 WHERE g.user=? GROUP BY l.id ORDER BY l.name")?;
+    let mut st=c.prepare("SELECT l.name,sum(i.kind='audio'),sum(i.kind='epub') FROM libraries l JOIN grants g ON l.id=g.library LEFT JOIN items i ON i.library=l.id AND i.active=1 WHERE g.user=? GROUP BY l.id ORDER BY l.name")?;
     let rows = st
         .query_map([&u.id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
                 r.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                r.get::<_, Option<i64>>(3)?.unwrap_or(0),
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(html! {h1{"Account"}div.settings{
-        h2{(u.name)}
-        @if !tools::embedded(u){form method="post" action="/web/sign-out"{(field("csrf",key))button{"Sign out"}}}
-        @if devices>0{details{summary{"Other sessions ("(devices)")"}p{"Signing out other sessions stops playback on those devices."}
-            form method="post" action="/web/change"{(field("csrf",key))button name="op" value="revoke"{"Sign out other sessions"}}
-        }}@else if q.notice=="revoked"{p{"Other sessions signed out."}}
-        (settings::appearance(c,u,key)?)
-        @if admin(u){a.line href="/admin"{"Administration"}}
-        @else if rights(c,u)?.invite{a.line href="/add-reader"{"Add reader"}}
-        @if rights(c,u)?.convert{a.line href="/epub"{"Convert to EPUB"}}
-        h2{"Libraries"}
-        @for (name,_,audio,epub) in rows{
-            div.line{strong.grow{(name)}span{(epub)" ebooks, "(audio)" audiobooks"}}
+    Ok(html! {section.settings{
+        h1{"Account"}
+        div.preferences{
+            aside{
+                div.identity{
+                    span.avatar aria-hidden="true"{(u.name.chars().next().unwrap_or('?').to_uppercase())}
+                    h2{(u.name)}
+                }
+                @if !rows.is_empty(){
+                    h2{"Libraries"}
+                    @for (name,audio,epub) in rows{
+                        div.line{span.grow{strong{(name)}small{
+                            (epub)(if epub==1{" ebook"}else{" ebooks"})", "(audio)(if audio==1{" audiobook"}else{" audiobooks"})
+                        }}}
+                    }
+                }
+                h2{"Devices"}
+                a.line href="/connect"{"Connect app"}
+                @if devices>0{details{summary{"Other sessions ("(devices)")"}p{"Signing out other sessions stops playback on those devices."}
+                    form method="post" action="/web/change"{(field("csrf",key))button name="op" value="revoke"{"Sign out other sessions"}}
+                }}@else if q.notice=="revoked"{p role="status"{"Other sessions signed out."}}
+                @if !tools::embedded(u){form method="post" action="/web/sign-out"{(field("csrf",key))button{"Sign out"}}}
+            }
+            (settings::appearance(c,u,key)?)
         }
-        a.back href="/connect"{"Connect app"}
+    }})
+}
+
+fn server_tools(c: &Connection, u: &User) -> Api<Markup> {
+    let p = rights(c, u)?;
+    if admin(u) || !(p.install || p.invite || p.convert) {
+        return Err(FORBIDDEN);
+    }
+    Ok(html! {section.panel{
+        h1{"Server tools"}
+        @if p.invite{a.line href="/add-reader"{"Add reader"}}
+        @if p.convert{a.line href="/epub"{"Convert to EPUB"}}
+        @if p.install{a.line href="/themes"{"Install a theme"}}
     }})
 }
 
@@ -943,6 +965,7 @@ pub(super) fn render(
         ),
         "/themes" => ("Themes".into(), themes::page(c, u, key, &q)?),
         "/settings" => ("Account".to_owned(), settings(c, u, key, &q)?),
+        "/server-tools" => ("Server tools".to_owned(), server_tools(c, u)?),
         _ => {
             let (page, id) = path.rsplit_once('/').ok_or(MISSING)?;
             let b = book(c, &u.id, id)?;
@@ -973,7 +996,12 @@ pub(super) fn shell(
     body: Markup,
 ) -> Api<Response> {
     let reading = path.starts_with("/read/") || path.starts_with("/along/") || q.via == "read";
-    let active = if matches!(path, "/settings" | "/activity" | "/admin" | "/themes") {
+    let server_page = matches!(
+        path,
+        "/admin" | "/server-tools" | "/themes" | "/epub" | "/add-reader"
+    );
+    let access = rights(c, u)?;
+    let active = if server_page || matches!(path, "/settings" | "/activity" | "/connect") {
         ""
     } else if path == "/" {
         "/"
@@ -998,6 +1026,18 @@ pub(super) fn shell(
                     @if !reading{img src="/pagehound.png" alt="" width="44" height="44";}
                     "Pagehound"
                 }
+                nav.rail aria-label="Main"{
+                    @for (url,label,d) in [
+                        ("/","Home","M3 10l9-7 9 7v11h-6v-7H9v7H3z"),
+                        ("/library","Library","M4 4v16M9 4v16M14 5l6 15"),
+                        ("/collections","Collections","M4 5h6l2 3h8v11H4z")
+                    ]{
+                        a href=(url) aria-current=[(active==url).then_some("page")]{
+                            svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" aria-hidden="true"{path d=(d){}}
+                            (label)
+                        }
+                    }
+                }
                 a.activity href="/activity"{svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"{path d="M12 2a10 10 0 1 0 10 10H12V2m4 1v1m4 2v1m2 2v1"{}} "Activity"}
                 details.quicksearch{
                     summary #find aria-haspopup="dialog" aria-label="Search library"{svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"{circle cx="10" cy="10" r="7"{}path d="m15 15 6 6"{}}"Search"}
@@ -1005,6 +1045,15 @@ pub(super) fn shell(
                         label.sr for="query"{"Search books, authors and collections"}
                         input #query type="search" name="q" value=(q.q) placeholder="Search your library" maxlength="160";
                         button aria-label="Search" {svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"{circle cx="10" cy="10" r="7"{}path d="m15 15 6 6"{}}}
+                    }
+                }
+                @if admin(u) || access.install || access.invite || access.convert {
+                    @let (url,label)=if admin(u){("/admin","Administration")}else{("/server-tools","Server tools")};
+                    a.server href=(url) aria-label=(label) title=(label) aria-current=[server_page.then_some("page")]{
+                        svg width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none" aria-hidden="true"{
+                            path d="M9.5 4.2 10.3 2h3.4l.8 2.2 2 .85 2.15-1 2.4 2.4-1 2.15.85 2 2.1.75v3.3l-2.1.75-.85 2 1 2.15-2.4 2.4-2.15-1-2 .85-.8 2.2h-3.4l-.8-2.2-2-.85-2.15 1-2.4-2.4 1-2.15-.85-2L1 14.65v-3.3l2.1-.75.85-2-1-2.15 2.4-2.4 2.15 1z" transform="translate(1.2 .3) scale(.9)"{}
+                            circle cx="12" cy="12" r="3.5"{}
+                        }
                     }
                 }
                 div.personal{
@@ -1021,22 +1070,10 @@ pub(super) fn shell(
                     }
                 }
                 a.account href="/settings" aria-label=(format!("Account · {}",u.name)) title=(u.name){span.avatar{(u.name.chars().next().unwrap_or('?').to_uppercase().to_string())}span.username{(u.name)}}
-                @if !reading{(settings::picker(&look,settings::install(c,u)?))}
+                @if !reading{(settings::picker(&look))}
             }
             div.frame{
-                nav.rail aria-label="Main"{
-                    @for (url,label,d) in [
-                        ("/","Home","M3 10l9-7 9 7v11h-6v-7H9v7H3z"),
-                        ("/library","Library","M4 4v16M9 4v16M14 5l6 15"),
-                        ("/collections","Collections","M4 5h6l2 3h8v11H4z")
-                    ]{
-                        a href=(url) aria-current=[(active==url).then_some("page")]{
-                            svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" aria-hidden="true"{path d=(d){}}
-                            (label)
-                        }
-                    }
-                }
-                main tabindex="-1"{div #feedback role="status" hidden{}@if q.notice=="installed"{p role="status"{"Theme installed. Choose it under Appearance."}}@if q.notice=="saved"{p role="status"{"Changes saved."}}(body)}
+                main tabindex="-1"{div #feedback role="status" hidden{}@if q.notice=="installed"{p role="status"{"Theme installed. Readers can now select it."}}@if q.notice=="saved"{p role="status"{"Changes saved."}}(body)}
             }
         }
         div #dock{}

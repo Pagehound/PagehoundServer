@@ -99,8 +99,8 @@ form.row,.filters{align-items:end;margin:1.5rem 0 2rem}
 .grow{flex:1;min-width:6rem}
 .paging{margin:1.5rem 0}
 .paging a{padding:.6rem .2rem}
-.settings,.editor{max-width:48rem}
-.settings>*,.editor>*,.fields{margin-bottom:1.4rem}
+.editor{max-width:48rem}
+.editor>*,.fields{margin-bottom:1.4rem}
 .fields{display:grid;gap:1rem;grid-template-columns:repeat(2,minmax(0,1fr))}
 .fields .wide{grid-column:1/-1}
 .photos{display:grid;gap:1.5rem;grid-template-columns:repeat(auto-fill,minmax(9rem,1fr))}
@@ -167,7 +167,7 @@ button:hover,.dots:hover{background:var(--line)}
 .lead .secondary{background:var(--paper)}
 .dots{display:inline-grid;place-items:center;width:3rem;height:3rem;padding:0;letter-spacing:.06em;color:inherit}
 header{gap:1.55rem;min-height:6rem}
-header a:not(.account),#find{color:inherit}
+header>a:not(.account),#find{color:inherit}
 .brand{margin-right:auto;font-size:1.95rem}
 .activity,#find{display:flex;align-items:center;gap:.48rem}
 #find{font-weight:400;padding:0;background:none}
@@ -178,7 +178,7 @@ header>.quicksearch[open]>#find{margin:0}
 header>.quicksearch[open]>.search{position:absolute;z-index:7;top:5rem;right:0;width:min(100%,32rem);background:var(--bg);border-radius:.6rem;box-shadow:0 .5rem 2rem #21170e24}
 .frame{display:block}
 #view{position:relative}
-.rail{position:absolute;left:50%;top:0;height:6rem;transform:translateX(-50%);display:flex;gap:2rem;align-items:stretch}
+.rail{position:static;display:flex;align-self:stretch;align-items:stretch;gap:2rem;margin-right:auto}
 .rail a,.rail a[aria-current],.rail a:hover{background:none;border-radius:0;padding:0 .15rem;font-weight:450;border-bottom:3px solid transparent}
 .rail a[aria-current]{font-weight:650;border-color:var(--link)}
 .rail svg{display:none}
@@ -236,7 +236,7 @@ progress,progress::-webkit-progress-value,progress::-webkit-progress-bar{border-
 .panes details{margin-top:1rem}
 .edition{display:flex;align-items:center;gap:.7rem;margin-right:1.4rem}
 .edition .jacket{width:auto;height:4.5rem}
-.panel,.settings{max-width:46rem;margin:2.5rem auto}
+.panel{max-width:46rem;margin:2.5rem auto}
 .panel h1,.manage h1{font-size:clamp(2rem,3.1vw,2.8rem)}
 .manage{display:grid;grid-template-columns:17rem 1fr;gap:5rem;max-width:72rem;margin:2rem auto}
 .manage nav{border-right:1px solid var(--line);padding-right:2.2rem}
@@ -248,7 +248,6 @@ progress,progress::-webkit-progress-value,progress::-webkit-progress-bar{border-
 label.line{padding:1.3rem 0}
 .line small{margin-top:.27rem}
 .manage form,.panel form{margin-block:1.5rem}
-.settings button{margin-top:1rem}
 .preview{padding:1.8rem;border-radius:1rem;margin:1rem 0;--bg:var(--custom-bg,var(--tint));background:var(--bg);color:var(--custom-text,var(--text))}
 .preview a{color:var(--custom-accent,var(--link))}
 .preview h2{font-size:1.65rem}
@@ -332,20 +331,19 @@ input.seek{min-height:1.25rem;accent-color:var(--link);padding:0;margin:0;cursor
 [data-reading] .prose p:first-of-type:first-letter{font:600 3.6em/.84 var(--face);float:left;padding-right:.12em}
 @media(max-width:900px){.listening{display:block}.chapters{margin-top:2rem}.transport{gap:.2rem}#dock .audio{gap:.25rem;flex-wrap:wrap}#dock .audio button{font-size:.88rem;padding:.4rem}.audio .seek{max-width:14rem}.audio time{font-size:.8rem}#follow #audio-mark{position:static}}
 /* Desktop navigation and account controls */
-header{gap:1.15rem}
-header .activity,header #find,.personal [data-look]{min-height:2.65rem;padding:.45rem;color:var(--hint);background:transparent;font-weight:450;box-shadow:none;border:0}
-header #find:hover,header .activity:hover,.personal [data-look]:hover{color:var(--link);background:var(--soft);text-decoration:none}
+header{gap:1.15rem;padding-block:0}
+header .activity,header #find,header .server,.personal [data-look]{min-height:2.65rem;padding:.45rem;color:var(--hint);background:transparent;font-weight:450;box-shadow:none;border:0}
+header #find:hover,header .activity:hover,header .server:hover,header .server[aria-current],.personal [data-look]:hover{color:var(--link);background:var(--soft);text-decoration:none}
 header .activity,header #find{border-radius:.6rem}
 .personal{display:flex;align-items:center;gap:.15rem;border-left:1px solid var(--line);padding-left:.95rem}
-.personal [data-look]{display:grid;place-items:center;width:2.6rem;border-radius:50%}
+.personal [data-look],header .server{display:grid;place-items:center;width:2.6rem;border-radius:50%}
 header .account{display:flex;align-items:center;gap:.6rem;background:none;color:var(--text);width:auto;font-weight:550}
 .avatar{width:2.55rem;height:2.55rem;background:var(--tint);color:var(--link);border-radius:50%;display:grid;place-items:center}
 .username{max-width:6.75rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-@media(min-width:831px){.rail{left:45%}}
-@media(min-width:831px) and (max-width:1350px){header{gap:.65rem}.rail{gap:1.25rem;left:44%}.username{max-width:5rem}.activity,#find{font-size:0;gap:0}}
-@media(min-width:831px) and (max-width:1060px){.rail{left:47%}.username{display:none}.brand{font-size:1.35rem}header{gap:.3rem}.personal{padding-left:.25rem}}
-@media(max-width:830px){header{gap:.35rem}.personal{padding:0}.username{display:none}}
-@media(max-width:580px){.brand{font-size:0;gap:0}.personal [data-look],header #find,header .activity{width:2.25rem;padding:.25rem}.personal{border:none}.avatar{width:2.25rem;height:2.25rem}}
+@media(min-width:831px) and (max-width:1350px){header{gap:.65rem}.rail{gap:1.25rem}.username{max-width:5rem}.activity,#find{font-size:0;gap:0}}
+@media(min-width:831px) and (max-width:1060px){.rail{gap:.85rem}.username{display:none}.brand{font-size:1.35rem}header{gap:.3rem}.personal{padding-left:.25rem}}
+@media(max-width:830px){header{gap:.35rem;flex-wrap:wrap;padding-top:1rem}.rail{order:4;flex-basis:100%;margin:0;justify-content:center}.personal{padding:0}.username{display:none}}
+@media(max-width:580px){.brand{font-size:0;gap:0}.personal [data-look],header #find,header .server,header .activity{width:2.25rem;padding:.25rem}.personal{border:none}.avatar{width:2.25rem;height:2.25rem}}
 /* Focused tasks. Without enhancement these remain native details and forms. */
 [data-ready] summary{list-style:none;font-weight:500}
 [data-ready] summary::-webkit-details-marker{display:none}
@@ -561,11 +559,34 @@ body:has([data-reading]) #dock .seek{opacity:1;height:auto}
 .art-confirm .row,.art-upload button{margin-top:1rem}
 @media(max-width:760px){.artwork{display:block;margin:1rem auto}.artwork aside{margin:1rem auto 2rem}.artwork aside :is(.jacket,.face,.initial){max-width:8rem}.artwork h1{font-size:2.1rem}.art-results{gap:1.3rem .75rem;grid-template-columns:repeat(2,minmax(0,1fr))}}
 /* Appearance */
+.settings{max-width:66rem;margin:0 auto}
+.settings h1{font-size:clamp(2.3rem,3.5vw,3rem);margin:0 0 2rem}
+.preferences{display:grid;grid-template-columns:minmax(14rem,1fr) minmax(0,2fr);gap:clamp(2rem,5vw,5rem)}
+.preferences h2{font-size:1.65rem;margin:2.1rem 0 .35rem}
+.preferences aside{padding-right:clamp(1.5rem,3vw,3rem);border-right:1px solid var(--line)}
+.preferences aside>h2{font-size:1.3rem}
+.identity{display:flex;align-items:center;gap:1rem}
+.identity .avatar{flex:none;width:3.25rem;height:3.25rem;font:600 1.6rem var(--heading)}
+.identity h2,#account-settings>h2:first-of-type{margin:0}
+.preferences aside details{border-top:0;border-bottom:1px solid var(--line)}
+.preferences aside>form{margin-top:1.4rem}
+#account-settings .line{padding:1.05rem 0;gap:1rem;cursor:pointer}
+#account-settings input[type=checkbox]{margin:0;accent-color:var(--action)}
+#account-settings .primary{margin-top:1.7rem}
+.saved-reading,[data-controls=dialogs] .saved-all{display:none}
+[data-controls=dialogs] .saved-reading{display:inline}
+.native-look{display:grid;gap:1rem;padding-top:1rem}
+@media(max-width:760px){
+    .settings h1{margin-bottom:1.3rem}
+    .preferences{display:flex;flex-direction:column;gap:2rem}
+    .preferences aside{border:0;padding:0;order:2}
+    #account-settings select{max-width:100%}
+}
 .art-confirm .enhanced-cancel,.account-look,[data-controls=dialogs] .native-look{display:none}
 .sheet .art-confirm .enhanced-cancel{display:inline-flex}
 [data-controls=dialogs] .account-look{display:block}
 .account-look button{width:100%;border-radius:0;background:none;padding-inline:0;text-align:left;border-bottom:1px solid var(--line)}
-.account-look span{color:var(--link);overflow-wrap:anywhere;font-weight:500}
+.account-look span{color:var(--link);overflow-wrap:anywhere;font-weight:500;text-align:right;max-width:60%}
 .account-look button:hover span{text-decoration:underline}
 #theme-picker{width:min(47rem,94vw);max-height:92dvh}
 #theme-picker>h2{margin-bottom:1.25rem}
@@ -599,7 +620,6 @@ body:has([data-reading]) #dock .seek{opacity:1;height:auto}
 #theme-picker:has(#split-colors:checked) .swatch+.swatch{margin-left:0;transform:none}
 .choices .tick{color:var(--link);font-weight:700;visibility:hidden}
 .choices label:has(input:checked) .tick{visibility:visible}
-.look .install{margin-right:auto;font-weight:550}
 #mode-picker{width:min(33rem,94vw)}
 #mode-picker .styles{grid-template-columns:minmax(0,1fr);gap:.5rem}
 #mode-picker .styles label{text-align:left;flex-direction:row;gap:1.1rem;padding:.7rem 1rem}

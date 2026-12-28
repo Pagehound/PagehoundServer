@@ -175,7 +175,7 @@ pub(super) async fn refresh(
         if f.revision==look.revision {return Ok("same".into_response())}
         Ok(Html(html! {
             div #appearance-sync data-appearance-revision=(look.revision) data-theme-id=(look.theme) data-night=(look.night) data-mode=(look.mode) data-palettes=(look.palettes) {
-                (settings::picker(&look,settings::install(c,u)?))
+                (settings::picker(&look))
                 (settings::select("mode",&look.mode))
                 (settings::themes(c,&look.theme,true,"theme")?)
                 (settings::themes(c,&look.night,true,"night")?)

@@ -1319,6 +1319,73 @@ impl Pair {
 }
 
 #[tokio::test]
+async fn personal_settings_are_separate_from_server_tools_and_admin() {
+    let p = Pair::new().await;
+    let cookie = p.open_browser().await;
+    let account = async || p.browser("/settings", &cookie, "", 200).await.1;
+    let personal = |page: &str| {
+        let (header, main) = page.split_once("</header>").unwrap();
+        assert!(main.contains("Reading and listening"));
+        assert!(main.contains("Appearance"));
+        assert!(header.contains("id=\"theme-picker\""));
+        for entry in [
+            "href=\"/admin",
+            "href=\"/server-tools",
+            "href=\"/add-reader",
+            "href=\"/epub",
+        ] {
+            assert!(!main.contains(entry));
+        }
+        assert!(!page.contains("href=\"/themes"));
+        assert!(!page.contains("Install theme"));
+    };
+    let first = account().await;
+    personal(&first);
+    assert!(first.contains("href=\"/admin\""));
+    let admin = p.browser("/admin?view=themes", &cookie, "", 200).await.1;
+    assert!(admin.contains("href=\"/themes\""));
+    assert!(
+        p.browser("/themes", &cookie, "", 200)
+            .await
+            .1
+            .contains("href=\"/admin?view=themes\"")
+    );
+    let c = p.store.connect().unwrap();
+    c.execute_batch(
+        "UPDATE users SET role='user' WHERE username='manager';
+        INSERT INTO managers SELECT id FROM users WHERE username='manager';",
+    )
+    .unwrap();
+    for entry in ["/themes", "/epub", "/add-reader", ""] {
+        c.execute(
+            "INSERT OR REPLACE INTO user_permissions(user,install,convert,invite)
+            SELECT id,?1,?2,?3 FROM users WHERE username='manager'",
+            rusqlite::params![entry == "/themes", entry == "/epub", entry == "/add-reader"],
+        )
+        .unwrap();
+        let page = account().await;
+        personal(&page);
+        assert!(!page.contains("href=\"/admin\""));
+        assert_eq!(page.contains("href=\"/server-tools\""), !entry.is_empty());
+        p.browser("/admin", &cookie, "", 403).await;
+        let tools = p
+            .browser(
+                "/server-tools",
+                &cookie,
+                "",
+                if entry.is_empty() { 403 } else { 200 },
+            )
+            .await
+            .1;
+        for path in ["/themes", "/epub", "/add-reader"] {
+            assert_eq!(tools.contains(&format!("href=\"{path}\"")), path == entry);
+            p.browser(path, &cookie, "", if path == entry { 200 } else { 403 })
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn series_cover_bursts_keep_every_visible_jacket() {
     let p = Pair::new().await;
     let cookie = p.open_browser().await;
@@ -1749,6 +1816,7 @@ async fn appearance_round_trip_and_conflicts() {
     )
     .await;
     let delta = p.browser("/web/appearance", &cookie, &form, 200).await.1;
+    assert!(!delta.contains("href=\"/themes"));
     assert!(
         delta.contains("Coast &amp; Bay")
             && delta.contains("id=\"theme-picker\"")

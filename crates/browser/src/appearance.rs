@@ -130,9 +130,6 @@ pub(super) fn update() {
             if let Some(e) = get("sunrise") {
                 e.set_text_content(Some(&description))
             }
-            if let Some(e) = get("daylight") {
-                e.set_text_content(Some(&description))
-            }
             dark
         }
         _ => win()
@@ -141,7 +138,7 @@ pub(super) fn update() {
             .flatten()
             .is_some_and(|m| m.matches()),
     };
-    for e in [get("daylight"), get("sunrise")].into_iter().flatten() {
+    if let Some(e) = get("sunrise") {
         if mode == "day" {
             clear(&e, "hidden")
         } else {
@@ -203,7 +200,7 @@ pub(super) fn update() {
                 .unwrap_or_default()
         };
         let mut title = label("theme");
-        if night != "same" {
+        if night != "same" && night != theme {
             title.push_str(&format!(" / {}", label("night")))
         }
         if let Some(el) = get("theme-name") {
