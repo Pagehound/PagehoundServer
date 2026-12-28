@@ -186,8 +186,10 @@ pub(super) fn editions(c: &Connection, u: &User, b: &Book, key: &str) -> Api<Mar
         @for row in st.query_map([&b.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?{
             @let (id,kbps)=row?;
             details{summary{"M4B · "(kbps)" kbps"}
-                audio controls preload="none" src=(format!("/web/output/{id}?view=play")){}
-                @if u.download{a.line download href=(format!("/web/output/{id}")){"Download M4B"}}
+                @if !tools::embedded(u) {
+                    audio controls preload="none" src=(format!("/web/output/{id}?view=play")){}
+                    @if u.download{a.line download href=(format!("/web/output/{id}")){"Download M4B"}}
+                }
                 @if rights(c,u)?.convert{form method="post" action="/web/work"{
                     (field("csrf",key))(field("key",&id))(field("item",&b.id))
                     button name="op" value="discard"{"Remove this copy"}
@@ -288,6 +290,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                     div.job-links{
                     @if state=="ready" && !expired{
                         @if analysis{a.primary href=(&url){"Choose where to continue"}}
+                        @else if u.download && tools::embedded(u){small{"Open Activity in a web browser to download this file."}}
                         @else if u.download{a.primary download href=(format!("/web/output/{id}")){"Download "(if kind=="m4b"{"M4B"}else{"ZIP"})}}
                         @if let Some(until)=r.get::<_,Option<i64>>(11)?{small{"Expires in "(length((until-now()) as f64/1000.))}}
                     }

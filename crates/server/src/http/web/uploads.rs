@@ -70,6 +70,11 @@ struct Slot {
 #[derive(Default)]
 pub(in crate::http) struct Uploads(Mutex<HashMap<String, Slot>>);
 impl Uploads {
+    pub(super) fn discard(&self, login: &str) {
+        if let Ok(mut drafts) = self.0.lock() {
+            drafts.retain(|_, s| s.login != login);
+        }
+    }
     fn get(&self, key: &str, u: &User, c: &Connection) -> Api<Arc<Mutex<Draft>>> {
         let (library, draft) = {
             let mut map = self.0.lock().map_err(|_| BUSY)?;
@@ -125,7 +130,11 @@ pub(super) async fn begin(State(s): State<App>, h: HeaderMap, Json(m): Json<Mani
         allow(c, u, &m.library)?;
         let size = m.size()?;
         let mut map = a.uploads.0.lock().map_err(|_| BUSY)?;
-        map.retain(|_, slot| slot.touched.elapsed() < IDLE);
+        let mut live =
+            c.prepare("SELECT 1 FROM logins WHERE id=?1 AND expires>?2 AND access_until>?2")?;
+        map.retain(|_, slot| {
+            slot.touched.elapsed() < IDLE && live.exists(params![slot.login, now()]).unwrap_or(true)
+        });
         if map.len() >= 4 || map.values().any(|s| s.user == u.id) {
             return Err(BUSY);
         }
@@ -314,6 +323,7 @@ pub(super) async fn publish(
     let raw = session(&s, &h)?;
     let a = s.clone();
     s.run(move |c| {
+        tools::renew(c, &raw)?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let u = authenticate(&tx, &access(&raw))?;
         let slot = a.uploads.get(&key, &u, &tx)?;

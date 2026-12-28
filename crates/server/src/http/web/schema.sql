@@ -1,5 +1,25 @@
 -- Additive web state. A v4 service can still start without the browser.
 BEGIN IMMEDIATE;
+-- Only new Pagehound sign-ins opt in. A refresh or listener login never does.
+CREATE TABLE IF NOT EXISTS native_devices(
+ login TEXT PRIMARY KEY REFERENCES logins ON DELETE CASCADE
+) STRICT;
+CREATE TABLE IF NOT EXISTS native_tools(
+ parent TEXT PRIMARY KEY REFERENCES native_devices(login) ON DELETE CASCADE,
+ id TEXT NOT NULL UNIQUE, ticket TEXT UNIQUE, deadline INTEGER NOT NULL,
+ child TEXT UNIQUE REFERENCES logins ON DELETE CASCADE,
+ CHECK((child IS NULL) != (ticket IS NULL))
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS drop_tools_login AFTER DELETE ON native_tools
+ WHEN OLD.child IS NOT NULL BEGIN
+ DELETE FROM logins WHERE id=OLD.child;
+END;
+-- Count a device once, even with an advanced tool open.
+CREATE VIEW IF NOT EXISTS account_devices AS
+ SELECT l.*,d.login IS NOT NULL AS native,t.child AS browser
+ FROM logins l LEFT JOIN native_devices d ON l.id=d.login
+ LEFT JOIN native_tools t ON t.parent=l.id
+ WHERE NOT EXISTS (SELECT 1 FROM native_tools t WHERE t.child=l.id);
 CREATE TABLE IF NOT EXISTS reading (
  user TEXT REFERENCES users, item TEXT REFERENCES items, spine INTEGER NOT NULL, paragraph INTEGER NOT NULL,
  revision INTEGER NOT NULL, updated INTEGER NOT NULL, finished INTEGER NOT NULL,

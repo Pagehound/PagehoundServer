@@ -27,6 +27,8 @@ pub(in crate::http) fn routes() -> Router<App> {
         .route("/v1/logout", post(close))
         .route("/v1/me", get(profile))
         .route("/v1/appearance", get(appearance::get).put(appearance::put))
+        .route("/v1/tools", post(tools::begin))
+        .route("/v1/tools/close", post(tools::close))
         .route("/v1/files/{item}/{index}", get(original))
         .route("/v1/playback/{item}/{index}", get(original))
         .route("/v1/covers/{id}", get(art))
@@ -180,6 +182,7 @@ fn account_info(c: &Connection, u: &User) -> Api<Value> {
     v["install"] = json!(p.install);
     v["convert"] = json!(p.convert);
     v["bookmarkNotes"] = json!(true);
+    v["tools"] = json!(tools::eligible(c, u)?);
     v["markRead"] = json!(
         c.prepare("SELECT 1 FROM native_finish WHERE user=? AND mark")?
             .exists([&u.id])?
@@ -256,6 +259,7 @@ async fn activate(State(s): State<App>, h: HeaderMap) -> Reply {
             "UPDATE logins SET expires=? WHERE id=?",
             params![now() + 30 * 24 * HOUR, u.login],
         )?;
+        c.execute("INSERT INTO native_devices VALUES(?)", [&u.login])?;
         tokens(c, &u.login)
     })
     .await
@@ -266,6 +270,7 @@ async fn session(State(s): State<App>, h: HeaderMap, Json(f): Json<SignIn>) -> R
     }
     open_login(s, f.credentials, move |c, login| {
         if !f.preview {
+            c.execute("INSERT INTO native_devices VALUES(?)", [login])?;
             return tokens(c, login);
         }
         let (u, _, _) = issue_tokens(c, login)?;

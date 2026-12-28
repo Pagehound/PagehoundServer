@@ -59,9 +59,21 @@ Each edition includes `seriesList`, an ordered array of objects with string fiel
 Count a reciprocal pair once per group, including when only its audio edition belongs to the group. Keep both edition IDs for edits. Shared collections are read-only.
 
 - `GET /v1/authors/{id}` accepts a contributor ID. It returns `id`, `name`, `libraryId`, `description` and `portrait` as strings. Use the authenticated portrait path when present. Authors outside the current grants return 404.
-- `GET /v1/activity` returns `jobs` in website order, up to 80. Each entry has `id`, audio `item`, optional companion `ebook` (empty for conversions), `kind` (align, m4b, mp3 or opus), `state`, integer percent `progress`, `updated` in Unix milliseconds and boolean `expired`. States include requested, queued, running, paused, stopping, canceled, failed and complete. A mismatch appears as failed. Use the current catalog job ID and revision for analysis changes. Refresh Activity separately from catalog deltas.
+- `GET /v1/activity` returns `jobs` in website order, up to 80. Each entry has `id`, audio `item`, optional companion `ebook` (empty for conversions), `kind` (align, m4b, mp3 or opus), `state`, integer percent `progress`, `updated` in Unix milliseconds and boolean `expired`. States include requested, queued, running, paused, stopping, canceled, failed, expired and complete. A mismatch appears as failed. Use the current catalog job ID and revision for analysis changes. Refresh Activity separately from catalog deltas.
 
 Both endpoints require a normal session. Older servers return 404.
+
+## Advanced tools in the app
+
+The `tools` flag means this sign-in supports an isolated browser. It grants no additional permissions. Newly signed-in Pagehound clients and activated previews are eligible. Existing logins from older servers need a fresh sign-in for this feature. Rotation preserves eligibility. Listener and preview sessions cannot open tools. Keep any pending edits when renewing a sign-in.
+
+1. After the user chooses a tool, finish saving progress and pause playback. Send `POST /v1/tools` with an empty JSON object and normal bearer authentication. Keep the returned `id` and one-use `ticket` only in memory. A new grant replaces the previous one for that device.
+2. Use a fresh private browser limited to the configured HTTPS origin. Provide the ticket as the `__Host-pagehound-open` cookie on the first top-level GET to `/web/tools` within 30 seconds. Use Path=/, Secure, HttpOnly, SameSite=Lax, no Domain or expiry. Never include credentials in a URL or log. Never give the browser a bearer token. This direct navigation must have no Origin, Referer or existing account cookie.
+3. The optional `target` query parameter is a percent-encoded local path. The default is `/settings`. Other choices are `/admin`, `/add-reader`, `/upload`, `/epub`, `/themes`, `/activity`, `/activity?job={id}`, `/book/{id}`, `/covers/{id}`, `/portraits/{id}`, `/edit/{id}` and `/convert/{id}`. Use the advertised permissions. The destination checks access again.
+4. The 303 clears the ticket and sets an independent session cookie. Follow only in the private browser, never forwarding custom headers. Allow user-selected uploads. Block external navigation, login changes, player and download routes. Close the view on sign-in prompts. Use the regular website for saving files.
+5. On exit, discard the browser and its data. Send `POST /v1/tools/close` with the original `id` in a JSON object using the native bearer. Refresh the library and account preferences before resuming. Closing an old grant cannot end a newer one.
+
+The tool closes after about 30 minutes of inactivity or 12 hours total, or sooner if the parent login ends. Authenticated foreground polls and upload chunks count as activity. The app and tool count as one device when signing out other sessions.
 
 ## Sending changes
 

@@ -71,9 +71,11 @@ fn authorize(c: &Connection, u: &User, op: &str) -> Api<()> {
         Err(FORBIDDEN)
     }
 }
-fn revoke(c: &Connection, user: &str, keep: &str) -> Api<()> {
+pub(super) fn revoke(c: &Connection, user: &str, keep: &str) -> Api<()> {
     c.execute(
-        "DELETE FROM logins WHERE user=? AND id!=?",
+        "DELETE FROM logins WHERE user=?1 AND id IN (
+            SELECT id FROM account_devices WHERE user=?1 AND id<>?2 AND browser IS NOT ?2
+        )",
         params![user, keep],
     )?;
     Ok(())
@@ -403,8 +405,11 @@ fn control(key: &str, a: &Account, op: &str, label: &str, session: &str) -> Mark
     }}
 }
 fn actions(c: &Connection, u: &User, key: &str, a: &Account) -> Api<Markup> {
-    let mut st=c.prepare("SELECT id,access LIKE 'web:%',datetime(expires/1000,'unixepoch') FROM logins WHERE user=? AND expires>? ORDER BY expires DESC")?;
-    let mut rows = st.query(params![a.id, now()])?;
+    let mut st = c.prepare(
+        "SELECT id,access LIKE 'web:%',datetime(expires/1000,'unixepoch'),native,browser IS ?3
+        FROM account_devices WHERE user=?1 AND expires>?2 ORDER BY expires DESC",
+    )?;
+    let mut rows = st.query(params![a.id, now(), u.login])?;
     let mut n = 0;
     Ok(html! {section.account-actions{
        h3{"Account access"}
@@ -412,7 +417,7 @@ fn actions(c: &Connection, u: &User, key: &str, a: &Account) -> Api<Markup> {
        @if a.id!=u.id{(control(key,a,if a.active{"disable"}else{"enable"},if a.active{"Disable account"}else{"Reactivate account"},""))}
        @while let Some(r)=rows.next()?{
           @let login:String=r.get(0)?;
-          @let label=if login==u.login{"This browser"}else if r.get::<_,bool>(1)?{"Browser"}else{"Listening app"};
+          @let label=if r.get::<_,bool>(4)?{"This Pagehound app"}else if r.get::<_,bool>(3)?{"Pagehound app"}else if login==u.login{"This browser"}else if r.get::<_,bool>(1)?{"Browser"}else{"Listening app"};
           @let expiry:String=r.get(2)?;
           @let number={n+=1;n};
           @if n==1{h3{"Signed-in devices"}}
@@ -484,6 +489,31 @@ mod tests {
         apply(&tx, u, &f, Some("new".into()))?;
         tx.commit()?;
         Ok(())
+    }
+    #[test]
+    fn own_admin_edit_keeps_the_app_and_its_tools_together() {
+        let (mut c, _) = setup();
+        c.execute_batch(
+            "INSERT INTO logins VALUES('app','o','native','r1',9999999999999,9999999999999),
+            ('tool','o','web:tool','r2',9999999999999,9999999999999),
+            ('other','o','other','r3',9999999999999,9999999999999);
+            INSERT INTO native_devices VALUES('app');
+            INSERT INTO native_tools VALUES('app','grant',NULL,0,'tool');",
+        )
+        .unwrap();
+        let owner = authenticate(&c, "web:tool").unwrap();
+        let revision = account(&c, "o").unwrap().rev;
+        submit(
+            &mut c,
+            &owner,
+            &format!(
+                "op=edit id=o rev={revision} username=Owner role=root download=on lib-a=on lib-b=on"
+            ),
+        )
+        .unwrap();
+        assert!(authenticate(&c, "native").is_ok());
+        assert!(authenticate(&c, "web:tool").is_ok());
+        assert!(authenticate(&c, "other").is_err());
     }
     #[test]
     fn delegated_reader_cannot_inherit_elevated_access() {

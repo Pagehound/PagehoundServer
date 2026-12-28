@@ -529,7 +529,7 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
                         form method="post" action="/web/change"{(controls(b,p,key))
                             button name="op" value=(if p.finished{"unfinished"}else{"finish"}){(if p.finished{"Mark unfinished"}else{"Mark finished"})}
                         }
-                        @if u.download{details{summary{"Download"}
+                        @if u.download && !tools::embedded(u){details{summary{"Download"}
                             @for (index,t) in b.tracks.iter().enumerate(){a.line download href=(format!("/web/download/{}/{}",b.id,index+1)){(t.filename())}}
                         }}
                         @if rights(c,u)?.metadata{a.line href=(format!("/covers/{}",jacket(b,mate.as_ref()).id)){"Change cover"}a.line href=(format!("/edit/{}",b.id)){"Edit metadata"}}
@@ -560,7 +560,7 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
                 details.manage-editions{summary aria-label="Manage editions"{"Manage"}
                     @for ed in ebook.into_iter().chain(audio){
                         p{(ed.tracks[0].filename())}
-                        @if u.download{@for (i,t) in ed.tracks.iter().enumerate(){
+                        @if u.download && !tools::embedded(u){@for (i,t) in ed.tracks.iter().enumerate(){
                             a.line download href=(format!("/web/download/{}/{}",ed.id,i+1)){"Download "(t.filename())}
                         }}
                         @if ed.kind=="audio" && rights(c,u)?.convert{a.line href=(format!("/convert/{}",ed.id)){"Convert audio"}}
@@ -805,7 +805,7 @@ pub(super) fn read(b: &Book, p: &Place, key: &str, q: &Options) -> Api<Markup> {
 
 fn settings(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
     let devices = c.query_row(
-        "SELECT count(*) FROM logins WHERE user=? AND expires>? AND id<>?",
+        "SELECT count(*) FROM account_devices WHERE user=?1 AND expires>?2 AND id<>?3 AND browser IS NOT ?3",
         params![u.id, now(), u.login],
         |r| r.get::<_, i64>(0),
     )?;
@@ -822,7 +822,7 @@ fn settings(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(html! {h1{"Account"}div.settings{
         h2{(u.name)}
-        form method="post" action="/web/sign-out"{(field("csrf",key))button{"Sign out"}}
+        @if !tools::embedded(u){form method="post" action="/web/sign-out"{(field("csrf",key))button{"Sign out"}}}
         @if devices>0{details{summary{"Other sessions ("(devices)")"}p{"Signing out other sessions stops playback on those devices."}
             form method="post" action="/web/change"{(field("csrf",key))button name="op" value="revoke"{"Sign out other sessions"}}
         }}@else if q.notice=="revoked"{p{"Other sessions signed out."}}

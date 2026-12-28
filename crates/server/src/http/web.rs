@@ -26,6 +26,7 @@ mod ratings;
 mod settings;
 mod stacks;
 mod themes;
+mod tools;
 pub(super) mod uploads;
 mod variants;
 mod view;
@@ -40,6 +41,7 @@ const CONFLICT: Error = Error(Code::CONFLICT);
 pub(super) fn routes(server: App) -> Router<App> {
     let router = Router::new()
         .route("/web/work", post(jobs::submit))
+        .route("/web/tools", get(tools::open))
         .route("/web/appearance", post(appearance::refresh))
         .route("/web/output/{id}", get(jobs::artifact))
         .route("/activity", get(page))
@@ -182,6 +184,20 @@ async fn web_headers(
         req.headers_mut().insert(header::HOST, host);
     }
     let raw = cookie(req.headers());
+    if raw.as_deref().is_some_and(|v| v.starts_with("t-"))
+        && [
+            "/read/",
+            "/listen/",
+            "/web/audio/",
+            "/web/position",
+            "/web/download/",
+            "/web/output/",
+        ]
+        .iter()
+        .any(|prefix| req.uri().path().starts_with(prefix))
+    {
+        return FORBIDDEN.into_response();
+    }
     let day = appearance::hint(req.headers());
     let mut response = next.run(req).await;
     let style = appearance::finish(&s, &mut response, raw, day).await;
@@ -203,17 +219,25 @@ async fn web_headers(
 }
 
 fn cookie(h: &HeaderMap) -> Option<String> {
+    named_cookie(h, COOKIE)
+}
+fn named_cookie(h: &HeaderMap, name: &str) -> Option<String> {
     let mut cookies = h
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|s| s.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .filter(|(k, _)| *k == COOKIE);
+        .filter(|(k, _)| *k == name);
     let (_, v) = cookies.next()?;
+    let body = if name == COOKIE {
+        v.strip_prefix("t-").unwrap_or(v)
+    } else {
+        v
+    };
     (cookies.next().is_none()
-        && v.len() == 72
-        && v.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+        && body.len() == 72
+        && body.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
     .then(|| v.to_owned())
 }
 fn token() -> String {
@@ -265,6 +289,7 @@ async fn request<T: Send + 'static>(
     work: impl FnOnce(&Connection, &User, &str) -> Api<T> + Send + 'static,
 ) -> Api<T> {
     s.run(move |c| {
+        tools::renew(c, &raw)?;
         let tx = c.transaction_with_behavior(if write {
             TransactionBehavior::Immediate
         } else {
@@ -286,6 +311,9 @@ struct Login {
 }
 async fn sign_in(State(s): State<App>, h: HeaderMap, Form(f): Form<Login>) -> Api<Response> {
     let prior = validate(&s, &h, &f.csrf)?;
+    if prior.starts_with("t-") {
+        return Err(FORBIDDEN);
+    }
     let result = open_login(
         s.clone(),
         Credentials {
@@ -339,11 +367,19 @@ struct Exit {
 }
 async fn sign_out(State(s): State<App>, h: HeaderMap, Form(f): Form<Exit>) -> Api<Response> {
     let raw = validate(&s, &h, &f.csrf)?;
-    s.run(move |c| {
-        c.execute("DELETE FROM logins WHERE access=?", [access(&raw)])?;
-        Ok(())
-    })
-    .await?;
+    let login = s
+        .run(move |c| {
+            Ok(c.query_row(
+                "DELETE FROM logins WHERE access=? RETURNING id",
+                [access(&raw)],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+        })
+        .await?;
+    if let Some(login) = login {
+        s.uploads.discard(&login);
+    }
     let mut res = with_cookie(Redirect::to("/").into_response(), "", 0);
     appearance::clear_hint(&mut res);
     Ok(res)

@@ -175,10 +175,7 @@ pub(super) async fn change(
                 )?;
             }
             "revoke" => {
-                c.execute(
-                    "DELETE FROM logins WHERE user=? AND id!=?",
-                    params![u.id, u.login],
-                )?;
+                members::revoke(c, &u.id, &u.login)?;
                 dest = "/settings?notice=revoked".into();
             }
             _ => {
