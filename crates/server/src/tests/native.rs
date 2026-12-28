@@ -1953,3 +1953,85 @@ async fn native_catalog_split_pair_keeps_the_opening_delta_on_both_pages() {
         assert_eq!(item["analysis"]["checkpoint"]["cursor"], 16);
     }
 }
+
+#[tokio::test]
+async fn native_catalog_defers_initial_text_indexing_across_full_and_delta_pages() {
+    let p = Pair::new().await;
+    let c = p.store.connect().unwrap();
+    let seed = p.e["id"].as_str().unwrap();
+    // Audio sorts first. The EPUBs use the real test file and its non-linear spine.
+    c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<101)
+        INSERT INTO items SELECT '!'||i,library,'filler-'||i,active,added,title,author,kind,tracks FROM n CROSS JOIN items WHERE kind='audio';
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4)
+        INSERT INTO items SELECT 'z'||i,library,'epub-'||i,active,added,title,author,kind,tracks FROM n CROSS JOIN items WHERE kind='epub';").unwrap();
+    let op = Pair::op(
+        &p.e,
+        "bookmark",
+        0,
+        json!({"label":"First linear chapter","spine":0,"paragraph":1}),
+    );
+    p.send(&op, 200).await;
+    for full in [true, false] {
+        let path = if full {
+            "/v1/catalog".to_owned()
+        } else {
+            let base = get(&p.app, "/v1/catalog", &p.token, 200).await;
+            c.execute_batch("UPDATE items SET title='Updated' WHERE id LIKE '!%'")
+                .unwrap();
+            format!("/v1/changes?since={}", base["snapshot"].as_str().unwrap())
+        };
+        let mut page = get(&p.app, &path, &p.token, 200).await;
+        let snapshot = page["snapshot"].clone();
+        let mut total = 0;
+        let mut seen = false;
+        for n in 0..3 {
+            assert_eq!(page["snapshot"], snapshot);
+            for item in page["items"].as_array().unwrap() {
+                total += 1;
+                if item["kind"] == "epub" {
+                    assert!(full);
+                    assert!(item.get("textProfile").is_none());
+                    if item["id"] == seed {
+                        seen = true;
+                        assert_eq!(item["bookmarks"][0]["spine"], 0);
+                    }
+                }
+            }
+            if n == 2 {
+                assert!(page["cursor"].is_null());
+                break;
+            }
+            assert!(http::web::native::profiles::index_next(&c).unwrap());
+            let sep = if full { '?' } else { '&' };
+            page = get(
+                &p.app,
+                &format!("{path}{sep}cursor={}", page["cursor"].as_str().unwrap()),
+                &p.token,
+                200,
+            )
+            .await;
+        }
+        assert_eq!(seen, full);
+        assert_eq!(total, if full { 107 } else { 101 });
+        let changes = get(
+            &p.app,
+            &format!("/v1/changes?since={}", snapshot.as_str().unwrap()),
+            &p.token,
+            200,
+        )
+        .await;
+        assert_eq!(changes["items"].as_array().unwrap().len(), 2);
+        for item in changes["items"].as_array().unwrap() {
+            assert_eq!(item["textProfile"]["version"], 1);
+        }
+    }
+    let first = get(&p.app, "/v1/catalog", &p.token, 200).await;
+    let next = format!("/v1/catalog?cursor={}", first["cursor"].as_str().unwrap());
+    assert!(http::web::native::profiles::index_next(&c).unwrap());
+    c.execute(
+        "UPDATE native_text SET description='revision' WHERE item=?",
+        [seed],
+    )
+    .unwrap();
+    get(&p.app, &next, &p.token, 410).await;
+}

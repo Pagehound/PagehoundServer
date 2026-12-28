@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(super) fn pair<'a>(b: &'a Book, m: &'a Book) -> (&'a Book, &'a Book) {
     if b.kind == "epub" { (b, m) } else { (m, b) }
@@ -227,7 +227,10 @@ fn describe(c: &Connection, u: &User, b: &Book, opening: Option<&Opening>) -> Ap
             .map(|s| json!({"id":text(&s["id"]), "name":s["name"], "number":text(&s["sequence"])}))
             .collect(),
     );
-    if b.kind == "epub" {
+    // A freshly indexed profile and its extracted description belong to the
+    // next delta. Spine offsets are identical: order() reads the same linear
+    // package spine before indexing and from that generation's cache after.
+    if b.kind == "epub" && !opening.is_some_and(|v| v.unindexed.contains(&b.id)) {
         let row = c
             .query_row(
                 "SELECT profile,description FROM native_text WHERE item=? AND generation=?",
@@ -356,6 +359,7 @@ struct Opening {
     seq: i64,
     clocks: HashMap<String, (i64, i64)>,
     jobs: HashMap<String, String>,
+    unindexed: HashSet<String>,
 }
 impl Catalogs {
     fn remember(&self, c: &Connection, u: &User, prefix: String, seq: i64) -> Api<()> {
@@ -365,6 +369,14 @@ impl Catalogs {
             seq,
             clocks: HashMap::new(),
             jobs: HashMap::new(),
+            // Retain only IDs, never the contents of profiles or books.
+            unindexed: c
+                .prepare(
+                    "SELECT i.id FROM items i WHERE i.active AND i.kind='epub'
+                AND NOT EXISTS(SELECT 1 FROM native_text t WHERE t.item=i.id)",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?,
         };
         let mut clocks = c.prepare(
             "SELECT item,rev,seq FROM native_versions WHERE user='' AND kind='analysis'",
@@ -402,7 +414,8 @@ impl Catalogs {
         let keep = cache
             .iter()
             .take_while(|x| {
-                records += x.opening.clocks.len() + x.opening.jobs.len();
+                records +=
+                    x.opening.clocks.len() + x.opening.jobs.len() + x.opening.unindexed.len();
                 records <= 65536
             })
             .count();
@@ -437,10 +450,14 @@ impl Opening {
         let mut rows = changes.query(params![u.id, self.seq])?;
         let mut late = Vec::new();
         while let Some(r) = rows.next()? {
-            if r.get::<_, String>(0)? != "analysis" {
-                return Err(EXPIRED);
-            }
             let item: String = r.get(1)?;
+            match r.get::<_, String>(0)?.as_str() {
+                // Only the first background INSERT can be deferred. A new
+                // edition, correction or removal still expires the cursor.
+                "profile" if r.get::<_, i64>(2)? == 1 && self.unindexed.contains(&item) => continue,
+                "analysis" => (),
+                _ => return Err(EXPIRED),
+            }
             let &(rev, previous) = self.clocks.get(&item).ok_or(EXPIRED)?;
             if r.get::<_, i64>(2)? != rev {
                 return Err(EXPIRED);
@@ -517,6 +534,7 @@ fn page(c: &Connection, u: &User, q: Page, cache: &Catalogs) -> Reply {
     let mut list = c.prepare(
         "WITH changed(item) AS MATERIALIZED (
         SELECT DISTINCT item FROM native_versions WHERE ?3>=0 AND user IN ('',?1) AND seq>?3
+        AND (kind<>'profile' OR seq<=?5)
         AND (kind<>'analysis' OR item NOT IN (SELECT value FROM json_each(?4)))
     ), affected(item) AS (
         SELECT item FROM changed
@@ -532,9 +550,10 @@ fn page(c: &Connection, u: &User, q: Page, cache: &Catalogs) -> Reply {
     let mut last = String::new();
     let mut size = v.to_string().len() + 256;
     let mut cursor = None;
-    for row in list.query_map(params![u.id, after, since, json!(late).to_string()], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
-    })? {
+    for row in list.query_map(
+        params![u.id, after, since, json!(late).to_string(), pinned],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+    )? {
         let (key, active) = row?;
         let row = if active {
             describe(c, u, &book(c, &u.id, &key)?, opening.as_deref())?
