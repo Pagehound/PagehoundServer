@@ -112,7 +112,7 @@ pub(super) fn bind() {
             && !d.has_attribute("open")
         {
             if d.matches(".look").unwrap_or(false) {
-                appearance::update()
+                appearance::closed()
             } else if d.id() == "finished" {
                 d.remove();
             } else {

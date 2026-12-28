@@ -279,8 +279,92 @@ fn preference(name: &str) -> &'static str {
     }
 }
 
+const REVISION: &str = "data-appearance-revision";
+const CHECKING: &str = "data-checking-appearance";
+fn remember(view: &Element, revision: &str) {
+    set(view, REVISION, revision);
+    value("#account-settings input[name=appearanceRevision]", revision)
+}
+
+fn idle(view: &Element) -> bool {
+    view.is_connected() && !doc().hidden() &&
+        view.query_selector("dialog.look[open],.personal-look[aria-busy],#account-settings[data-controls=native]").ok().flatten().is_none()
+}
+
+fn sync(view: &Element, text: &str) -> Result<(), JsValue> {
+    let page =
+        web_sys::DomParser::new()?.parse_from_string(text, web_sys::SupportedType::TextHtml)?;
+    let look = page
+        .get_element_by_id("appearance-sync")
+        .ok_or(JsValue::NULL)?;
+    let revision = look.get_attribute(REVISION).ok_or(JsValue::NULL)?;
+    // Keep the reader, player, unsaved settings and the admin default intact.
+    for selector in [
+        "#theme-picker",
+        "#mode-picker",
+        "#account-settings #theme",
+        "#account-settings #night",
+        "#account-settings #mode",
+    ] {
+        if let Some(old) = view.query_selector(selector)? {
+            let fresh = page.get_element_by_id(&old.id()).ok_or(JsValue::NULL)?;
+            old.replace_with_with_node_1(&fresh)?;
+        }
+    }
+    for name in ["data-mode", "data-theme-id", "data-night", "data-palettes"] {
+        set(view, name, &attr(&look, name))
+    }
+    remember(view, &revision);
+    update();
+    Ok(())
+}
+
+pub(super) fn refresh() {
+    let Some(view) = get("view") else { return };
+    let revision = attr(&view, REVISION);
+    let now = Date::now();
+    if revision.is_empty() || !idle(&view) || now - num(&view, CHECKING) < 45000. {
+        return;
+    }
+    let stamp = now.to_string();
+    set(&view, CHECKING, &stamp);
+    let body = format!("csrf={}&revision={revision}", attr(&view, "data-csrf"));
+    spawn_local(async move {
+        let result = post_to("/web/appearance", &body).await;
+        if attr(&view, CHECKING) != stamp {
+            return;
+        }
+        clear(&view, CHECKING);
+        if let Ok(text) = result
+            && text != "same"
+            && idle(&view)
+            && attr(&view, REVISION) == revision
+        {
+            let _ = sync(&view, &text);
+        }
+    });
+}
+
+pub(super) fn closed() {
+    update();
+    if let Some(view) = get("view")
+        && view.has_attribute("data-look-conflict")
+    {
+        clear(&view, "data-look-conflict");
+        refresh()
+    }
+}
 pub(super) fn open(d: &Element) {
     let Some(view) = get("view") else { return };
+    if view
+        .query_selector(".personal-look[aria-busy]")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return;
+    }
+    clear(&view, CHECKING);
     if let Ok(Some(error)) = d.query_selector("[role=alert]") {
         set(&error, "hidden", "")
     }
@@ -335,6 +419,9 @@ pub(super) fn save(form: &Element) {
         String::from(js_sys::encode_uri_component(&attr(&view, "data-csrf"))),
         String::from(js_sys::encode_uri_component(&value))
     );
+    if let Some(rev) = view.get_attribute(REVISION) {
+        body.push_str(&format!("&appearanceRevision={rev}"));
+    }
     let night = other_theme();
     if name == "theme" {
         body.push_str(&format!(
@@ -349,7 +436,11 @@ pub(super) fn save(form: &Element) {
         if !view.is_connected() {
             return;
         }
-        if result.as_deref() == Ok("saved") {
+        let reply = result.as_deref().unwrap_or_default();
+        if reply == "saved" || reply.starts_with("saved:") {
+            if let Some(rev) = reply.strip_prefix("saved:") {
+                remember(&view, rev);
+            }
             set(&view, preference(&name), &value);
             if name == "theme" {
                 set(&view, "data-night", &night);
@@ -366,9 +457,16 @@ pub(super) fn save(form: &Element) {
             d.unchecked_ref::<web_sys::HtmlDialogElement>().close();
             update()
         } else if let Ok(Some(e)) = form.query_selector("[role=alert]") {
-            e.set_text_content(Some(
-                "Couldn’t save your choice. Check your connection and try again.",
-            ));
+            let message = if reply == "conflict" {
+                set(&view, "data-look-conflict", "");
+                if !d.has_attribute("open") {
+                    closed()
+                }
+                "Your appearance changed elsewhere. Close this window to load the latest choices."
+            } else {
+                "Couldn’t save your choice. Check your connection and try again."
+            };
+            e.set_text_content(Some(message));
             clear(&e, "hidden")
         }
     });

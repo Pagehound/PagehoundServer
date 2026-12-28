@@ -722,13 +722,14 @@ pub fn start() {
     if let Ok(Some(media)) = win().match_media("(prefers-color-scheme: dark)") {
         on(&media, "change", |_| appearance::update())
     }
-    let mut last = 0.;
+    let mut last = js_sys::Date::now();
     let mut refresh = 0.;
     let timer = Closure::<dyn FnMut()>::new(move || {
         let time = js_sys::Date::now();
         if time - last > 30000. {
             last = time;
-            appearance::update()
+            appearance::update();
+            appearance::refresh()
         }
         if time - refresh > 5000.
             && !doc().hidden()
@@ -767,6 +768,7 @@ pub fn start() {
             mark_read()
         } else {
             appearance::update();
+            appearance::refresh();
         }
     });
     on(&win(), "pagehide", |_| {
