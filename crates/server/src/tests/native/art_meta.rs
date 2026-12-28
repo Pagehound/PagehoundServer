@@ -268,3 +268,29 @@ async fn imported_markup_is_hidden_and_unedited_values_survive_a_title_change() 
         assert_eq!(saved[key], data[key]);
     }
 }
+
+#[tokio::test]
+async fn title_change_keeps_epub_package_description_as_a_fallback() {
+    let p = Pair::new().await;
+    let id = p.e["id"].as_str().unwrap();
+    let page = command(&p, &p.token, json!({"area":"edit","id":id}), 200).await;
+    let mut values = fields(&page);
+    values["title"] = json!("Revised title");
+    command(
+        &p,
+        &p.token,
+        json!({"area":"edit","action":"save","id":id,
+        "revision":page["revision"],"values":values}),
+        200,
+    )
+    .await;
+    let c = p.store.connect().unwrap();
+    let raw: String = c
+        .query_row("SELECT data FROM metadata WHERE item=?", [id], |r| r.get(0))
+        .unwrap();
+    let edited: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(edited["title"], "Revised title");
+    assert!(edited["description"].is_null());
+    let after = command(&p, &p.token, json!({"area":"edit","id":id}), 200).await;
+    assert_eq!(fields(&after)["description"], values["description"]);
+}

@@ -5,6 +5,7 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Comman
     manage::request(&s, &h, !f.action.is_empty(), move |c, u| {
         match (f.area.as_str(), f.action.as_str()) {
             ("convert", "" | "start") => conversion(c, u, &f),
+            ("convert", "discard") => control(c, u, &f),
             ("activity", "") => list(c, u),
             ("activity", "pause" | "resume" | "cancel" | "discard") => control(c, u, &f),
             _ => Err(BAD),
@@ -120,7 +121,7 @@ fn conversion(c: &Connection, u: &User, f: &manage::Command) -> Reply {
     // Activity shows only the latest 80 jobs across all books. Retained
     // editions remain downloadable from this book regardless of their age.
     let mut st = c.prepare(
-        "SELECT id,kind,bitrate,channels FROM work WHERE item=? AND state='ready'
+        "SELECT id,item,ebook,kind,bitrate,channels,state,updated,claim,expires FROM work WHERE item=? AND state='ready'
          AND kind IN ('m4b','mp3','opus') AND ebook IS NULL AND (expires IS NULL OR expires>?)
          ORDER BY updated DESC,rowid DESC",
     )?;
@@ -129,7 +130,7 @@ fn conversion(c: &Connection, u: &User, f: &manage::Command) -> Reply {
         let kind = r.get::<_, String>("kind")?;
         sections.push(json!({
             "title":audio_label(r,&kind)?, "output":r.get::<_,String>("id")?,
-            "format":kind, "actions":[]
+            "format":kind, "actions":[discard_action(r)?]
         }));
     }
     Ok(Json(
@@ -172,6 +173,14 @@ fn job_revision(r: &rusqlite::Row<'_>) -> Api<String> {
         ])
         .to_string(),
     ))
+}
+
+fn discard_action(r: &rusqlite::Row<'_>) -> Api<Value> {
+    Ok(json!({
+        "id":"discard","label":"Remove copy","destructive":true,
+        "confirmation":"Remove this copy for everyone? The original will stay in place.",
+        "values":{"job":r.get::<_,String>("id")?,"revision":job_revision(r)?}
+    }))
 }
 
 fn list(c: &Connection, u: &User) -> Reply {
@@ -240,11 +249,7 @@ fn list(c: &Connection, u: &User) -> Reply {
                 ),
                 "requested" => action("resume", "Approve", "Approve and queue this analysis?"),
                 "failed" => action("resume", "Retry", "Try this job again?"),
-                "ready" if ready => action(
-                    "discard",
-                    "Remove copy",
-                    "Remove this copy for everyone? The original will stay in place.",
-                ),
+
                 _ => {}
             }
             if matches!(state, "queued" | "running" | "paused" | "requested") {
@@ -254,6 +259,9 @@ fn list(c: &Connection, u: &User) -> Reply {
                     "Stop this job for everyone? Original files and saved places will stay in place.",
                 );
             }
+        }
+        if ready {
+            actions.push(discard_action(r)?);
         }
         let mut section =
             json!({"title":r.get::<_,String>("title")?,"detail":detail,"actions":actions});
@@ -279,13 +287,22 @@ fn control(c: &Connection, u: &User, f: &manage::Command) -> Reply {
     }
     let access = rights(c, u)?;
     let mut st = activity::visible_jobs(c)?;
-    let mut rows = st.query(params![u.id, key, access.convert])?;
+    let convert = access.convert && u.download;
+    let mut rows = st.query(params![u.id, key, convert])?;
     let r = rows.next()?.ok_or(MISSING)?;
     let item = r.get::<_, String>("item")?;
+    let analysis = r.get::<_, String>("kind")? == "align";
+    if f.area == "convert" && (analysis || f.id != item) {
+        return Err(CONFLICT);
+    }
+    // M4B jobs can still be listed for listeners without conversion access.
+    if !analysis && !convert {
+        return Err(FORBIDDEN);
+    }
     if f.get("revision") != job_revision(r)? {
         return Err(CONFLICT);
     }
-    if r.get::<_, String>("kind")? == "align" {
+    if analysis {
         // A previous failed run must not supersede a newer analysis of the pair.
         let latest:String=c.query_row(
             "SELECT id FROM work WHERE item=? AND ebook=? AND kind='align' ORDER BY updated DESC,rowid DESC LIMIT 1",

@@ -67,6 +67,12 @@ async fn conversions_use_audio_choices_and_activity_rejects_stale_controls() {
         let op = submit("activity", &page, name);
         assert!(action(&page, name)["confirmation"].is_string());
         command(&p.app, &p.reader, op.clone(), 403).await;
+        let c = p.store.connect().unwrap();
+        c.execute("UPDATE users SET download=0 WHERE username='manager'", [])
+            .unwrap();
+        command(&p.app, &p.token, op.clone(), 403).await;
+        c.execute("UPDATE users SET download=1 WHERE username='manager'", [])
+            .unwrap();
         assert_eq!(
             command(&p.app, &p.token, op.clone(), 200).await["changed"],
             true
@@ -200,7 +206,18 @@ async fn output_is_a_scoped_attachment_with_range_and_live_permission_checks() {
     assert_eq!(audio["sections"][1]["output"], "copy");
     assert_eq!(audio["sections"][1]["format"], "m4b");
     assert_eq!(audio["sections"].as_array().unwrap().len(), 2);
-    command(&p.app, &p.token, discard, 200).await;
+    let mut older = submit("convert", &audio, "discard");
+    assert_eq!(older["values"], discard["values"]);
+    older["id"] = p.e["id"].clone();
+    command(&p.app, &p.token, older.clone(), 409).await;
+    older["id"] = p.a["id"].clone();
+    c.execute("UPDATE users SET download=0 WHERE username='manager'", [])
+        .unwrap();
+    command(&p.app, &p.token, older.clone(), 403).await;
+    c.execute("UPDATE users SET download=1 WHERE username='manager'", [])
+        .unwrap();
+    command(&p.app, &p.token, older, 200).await;
+    command(&p.app, &p.token, discard, 409).await;
     get(&p.app, url, &p.token, 404).await;
 }
 

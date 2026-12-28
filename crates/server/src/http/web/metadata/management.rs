@@ -126,6 +126,12 @@ fn editor(
     }
     save["fields"] = json!(fields);
     let mut detail = format!("Source · {}", native_text(source, 256));
+    if data["description"]
+        .as_str()
+        .is_some_and(|v| editable(data, "description") != v)
+    {
+        detail.push_str("\n\nEditing the description replaces its formatting and links with plain text. Leave it unchanged to keep the original.");
+    }
     if !current.is_empty() {
         detail.push_str("\n\nCurrent values\n");
         detail.push_str(&current.join("\n"));
@@ -173,7 +179,7 @@ fn selected_cover(
     }
 }
 
-async fn commit(s: App, h: HeaderMap, f: manage::Command) -> Reply {
+async fn commit(s: App, h: HeaderMap, f: manage::Command, projection: Option<Value>) -> Reply {
     let state = s.clone();
     manage::request(&s, &h, true, move |c, u| {
         operator(c, u)?;
@@ -186,12 +192,11 @@ async fn commit(s: App, h: HeaderMap, f: manage::Command) -> Reply {
             restore_original(c, &b, rev)?;
         } else {
             let cover = selected_cover(&state, u, &b, rev, &f)?;
-            let data = stored(&b);
-            // A missing EPUB description falls back to the package. An explicit
-            // empty field must override that fallback, just as in the web editor.
-            let fallback = b.kind == "epub" && data["description"].is_null();
+            // Compare against exactly what the editor displayed, including
+            // descriptions read from the package. Leave fallbacks unmaterialized.
+            let data = projection.unwrap_or_else(|| stored(&b));
             save_metadata(c, u, &b, &f.values, rev, cover, |key| {
-                !(fallback && key == "description") && f.get(key) == editable(&data, key)
+                f.get(key) == editable(&data, key)
             })?;
         }
         Ok(manage::changed(if restore {
@@ -205,7 +210,8 @@ async fn commit(s: App, h: HeaderMap, f: manage::Command) -> Reply {
 
 pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Command) -> Reply {
     match f.action.as_str() {
-        "save" | "restore" => return commit(s, h, f).await,
+        "restore" => return commit(s, h, f, None).await,
+        "save" => (),
         "search" => f.only(&["query"])?,
         "match" if !f.get("edition").is_empty() => f.only(&["edition", "authors"])?,
         "" => f.only(&[])?,
@@ -224,7 +230,7 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Comman
     let mut proposal = None;
     let mut jpeg = None;
     let mut matches = None;
-    if !f.action.is_empty() {
+    if matches!(f.action.as_str(), "search" | "match") {
         let edition = f.get("edition");
         let authors = f.get("authors");
         let path = lookup_path(edition, f.get("query"), authors)?;
@@ -260,6 +266,9 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Comman
     } else {
         None
     };
+    if f.action == "save" {
+        return commit(s, h, f, data).await;
+    }
     let state = s.clone();
     manage::request(&s, &h, false, move |c, u| {
         operator(c, u)?;

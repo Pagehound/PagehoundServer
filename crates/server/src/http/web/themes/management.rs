@@ -27,14 +27,11 @@ fn theme_list(c: &Connection, u: &User) -> Reply {
         }
         sections.push(json!({"title":name,"actions":actions}));
     }
-    let revision = if admin(u) {
-        settings::admin_revision(c, u)?
-    } else {
-        String::new()
-    };
-    Ok(Json(
-        json!({"title":"Themes","revision":revision,"changed":false,"sections":sections}),
-    ))
+    let mut response = json!({"title":"Themes","changed":false,"sections":sections});
+    if admin(u) {
+        response["revision"] = json!(settings::admin_revision(c, u)?);
+    }
+    Ok(Json(response))
 }
 fn candidates(entries: Value) -> Reply {
     let extensions = entries["extensions"]

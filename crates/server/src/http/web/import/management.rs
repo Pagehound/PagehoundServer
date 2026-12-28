@@ -8,9 +8,12 @@ const INVALID: Error = Error(Code::UNPROCESSABLE_ENTITY);
 pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Command) -> Reply {
     match f.action.as_str() {
         "" | "search" => search(s, h, f).await,
-        "preview" => create(s, h, f).await,
+        // A dropped HTTP future cannot cancel spawn_blocking. Keep the
+        // registration/cleanup task alive with it so that every created file
+        // is either an expiring, recoverable preview or removed.
+        "preview" => tokio::spawn(create(s, h, f)).await.map_err(|_| BUSY)?,
         "read" => read(s, h, f).await,
-        "add" | "discard" => {
+        "add" | "discard" => tokio::spawn(async move {
             f.only(&["preview"])?;
             let remove = manage::request(&s, &h, true, move |c, u| {
                 let b = current(c, u, f.get("preview"))?;
@@ -23,7 +26,9 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Comman
                 return Ok(manage::changed("Preview discarded."));
             }
             Ok(manage::changed("EPUB added to the library."))
-        }
+        })
+        .await
+        .map_err(|_| BUSY)?,
         _ => Err(BAD),
     }
 }

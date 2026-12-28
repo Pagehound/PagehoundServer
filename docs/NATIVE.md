@@ -83,7 +83,7 @@ Send `POST /v1/manage` with JSON up to 512 KiB. Start with just the area and any
 | themes | | search, preview, install, remove |
 | edit | Edition | search, match, save, restore |
 | covers, portraits | Edition or author | search, save, restore |
-| convert | Audiobook | start |
+| convert | Audiobook | start, discard |
 | epub | | search, preview, read, add, discard |
 | activity | | pause, resume, cancel, discard |
 

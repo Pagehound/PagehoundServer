@@ -383,7 +383,7 @@ pub(super) async fn upload(
 fn install(c: &Connection, u: &User, nonce: &str) -> Api<&'static str> {
     permit_native(c, u)?;
     if c.query_row("SELECT count(*) FROM palettes", [], |r| r.get::<_, i64>(0))? >= 100 {
-        return Err(BUSY);
+        return Err(CONFLICT);
     }
     if !c
         .prepare("SELECT 1 FROM theme_preview WHERE user=? AND nonce=? AND expires>?")?

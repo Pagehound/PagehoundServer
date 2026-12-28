@@ -1,7 +1,7 @@
 //! Manager-initiated conversion of a local, unencrypted reflowable ebook.
 //! Source paths are always relative to a granted library. Nothing is written there.
 use super::*;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     fs,
     io::{Read, Seek, SeekFrom},
@@ -107,6 +107,101 @@ fn sources<'a>(root: &'a str, query: &str) -> impl Iterator<Item = String> + 'a 
         })
 }
 
+// mobitool leaves the Kindle page-break prefix undeclared in some MOBI 6
+// chapters. Repair only those markers in the temporary conversion output.
+// Both the downloaded EPUB and the server reader then see the same XHTML.
+fn normalize_breaks(path: &FsPath) -> Result<()> {
+    use std::io::Write;
+    use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+    let mut archive = ZipArchive::new(fs::File::open(path)?)?;
+    ensure!(archive.len() < 50000, "Large EPUB index");
+    let mut budget = 128 << 20;
+    let mut writer = None;
+    let repaired = path.with_extension("tmp");
+    for i in 0..archive.len() {
+        let chapter = {
+            let mut file = archive.by_index(i)?;
+            let name = file.name()?.into_owned();
+            if name.ends_with(".html") || name.ends_with(".xhtml") {
+                let mut text = String::new();
+                let len = file
+                    .by_ref()
+                    .take((2 << 20) + 1)
+                    .read_to_string(&mut text)?;
+                ensure!(len <= 2 << 20 && len <= budget, "Large EPUB chapter");
+                budget -= len;
+                if text.contains("<mbp:pagebreak") && !text.contains("xmlns:mbp=") {
+                    let fixed = text
+                        .replace("<mbp:pagebreak></mbp:pagebreak>", "<hr/>")
+                        .replace("<mbp:pagebreak/>", "<hr/>")
+                        .replace("<mbp:pagebreak />", "<hr/>");
+                    (fixed != text).then_some((name, fixed))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((name, text)) = chapter {
+            if writer.is_none() {
+                let mut out = ZipWriter::new(fs::File::create_new(&repaired)?);
+                for previous in 0..i {
+                    out.raw_copy_file(archive.by_index(previous)?)?;
+                }
+                writer = Some(out);
+            }
+            let out = writer.as_mut().context("Missing output")?;
+            out.start_file(name, SimpleFileOptions::default())?;
+            out.write_all(text.as_bytes())?;
+        } else if let Some(out) = writer.as_mut() {
+            out.raw_copy_file(archive.by_index(i)?)?;
+        }
+    }
+    if let Some(out) = writer {
+        ensure!(
+            out.finish()?.metadata()?.len() <= 128 << 20,
+            "Oversize output"
+        );
+        fs::rename(repaired, path)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn mobi_page_breaks_are_repaired_before_epub_inspection() -> Result<()> {
+    use std::io::Write;
+    use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("book.epub");
+    let mut zip = ZipWriter::new(fs::File::create_new(&path)?);
+    for (name, text) in [
+        ("mimetype", "application/epub+zip"),
+        (
+            "part.html",
+            "<html><body>First<mbp:pagebreak></mbp:pagebreak>Second<mbp:pagebreak/></body></html>",
+        ),
+        ("other.xhtml", "<html><body>Last</body></html>"),
+    ] {
+        zip.start_file(
+            name,
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+        )?;
+        zip.write_all(text.as_bytes())?;
+    }
+    zip.finish()?;
+    normalize_breaks(&path)?;
+    let mut archive = ZipArchive::new(fs::File::open(path)?)?;
+    assert_eq!(archive.by_index(0)?.name()?, "mimetype");
+    let mut text = String::new();
+    archive.by_name("part.html")?.read_to_string(&mut text)?;
+    assert_eq!(text, "<html><body>First<hr/>Second<hr/></body></html>");
+    roxmltree::Document::parse(&text)?;
+    assert_eq!(archive.by_index(2)?.name()?, "other.xhtml");
+    Ok(())
+}
+
 fn generate(dir: &FsPath, mut input: fs::File, rel: &str) -> Result<crate::catalog::Track> {
     ensure!(input.metadata()?.len() <= 100_000_000, "Oversize file");
     let mut header = [0u8; 82];
@@ -151,6 +246,7 @@ fn generate(dir: &FsPath, mut input: fs::File, rel: &str) -> Result<crate::catal
         .status()?;
     ensure!(status.success(), "Conversion failed");
     let path = tmp.path().join("book.epub");
+    normalize_breaks(&path)?;
     let _validated =
         crate::catalog::inspect(tmp.path(), "book.epub".into(), "epub", &Default::default())?;
     let name = format!("{}.epub", id());

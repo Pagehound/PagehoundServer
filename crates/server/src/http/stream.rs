@@ -91,7 +91,7 @@ async fn recheck(s: &App, access: Access, item: String) -> Api<()> {
                     JOIN grants g ON g.user=l.user JOIN items i ON i.library=g.library
                     JOIN work w ON w.item=i.id AND w.id=?3 AND w.state='ready'
                     WHERE d.login=?1 AND i.id=?2 AND i.active=1 AND w.kind IN ('m4b','mp3','opus')
-                    AND (w.expires IS NULL OR w.expires>?4) AND l.access_until>?4 AND l.expires>?4")?
+                    AND (w.expires IS NULL OR w.expires>?4) AND l.expires>?4")?
                     .exists(params![login,item,job,now()])?;
                 if !ok{return Err(MISSING)}
             }
