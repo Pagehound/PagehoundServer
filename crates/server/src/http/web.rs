@@ -60,10 +60,39 @@ pub(super) fn routes(server: App) -> Router<App> {
             image("font/woff2", include_bytes!("../brand/source-serif.woff2")),
         )
         .route(
+            "/literata.woff2",
+            image("font/woff2", include_bytes!("../brand/literata.woff2")),
+        )
+        .route(
+            "/literata-italic.woff2",
+            image(
+                "font/woff2",
+                include_bytes!("../brand/literata-italic.woff2"),
+            ),
+        )
+        .route(
+            "/atkinson.woff2",
+            image("font/woff2", include_bytes!("../brand/atkinson.woff2")),
+        )
+        .route(
+            "/atkinson-italic.woff2",
+            image(
+                "font/woff2",
+                include_bytes!("../brand/atkinson-italic.woff2"),
+            ),
+        )
+        .route(
             "/font-license",
             image(
                 "text/plain; charset=utf-8",
-                include_bytes!("../brand/OFL.txt"),
+                concat!(
+                    include_str!("../brand/OFL.txt"),
+                    "\n",
+                    include_str!("../brand/literata-OFL.txt"),
+                    "\n",
+                    include_str!("../brand/atkinson-OFL.txt"),
+                )
+                .as_bytes(),
             ),
         )
         .route("/", get(page))

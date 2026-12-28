@@ -8,6 +8,8 @@ use std::{
 };
 use zip::ZipArchive;
 
+mod typeface;
+
 const MAX_ART: usize = 16 * 1024 * 1024;
 fn entry(zip: &mut ZipArchive<File>, name: &str, cap: usize) -> Result<Vec<u8>> {
     ensure!(
@@ -215,6 +217,13 @@ impl Package {
         })
     }
     pub(super) fn paragraphs(&mut self, chapter: usize) -> Result<Vec<String>> {
+        self.chapter(chapter, None)
+    }
+    fn chapter(
+        &mut self,
+        chapter: usize,
+        face: Option<&mut Option<String>>,
+    ) -> Result<Vec<String>> {
         let file = self.spine.get(chapter).context("no section")?;
         let mut source = String::from_utf8(entry(&mut self.zip, file, 2 * 1024 * 1024)?)?;
         // EPUB 2 often includes an external XHTML doctype. Never load an
@@ -257,6 +266,9 @@ impl Package {
             .descendants()
             .find(|n| n.has_tag_name("body"))
             .context("no body")?;
+        if let Some(face) = face {
+            *face = typeface::family(&doc, body, file, &mut self.zip);
+        }
         let mut rows = vec![String::new()];
         fn gather(n: roxmltree::Node<'_, '_>, rows: &mut Vec<String>, depth: u8) -> Result<()> {
             ensure!(depth < 80, "deep markup");
@@ -322,6 +334,7 @@ impl Package {
 pub(super) struct Section {
     pub toc: Vec<String>,
     pub text: Vec<String>,
+    pub publisher: Option<String>,
 }
 pub(super) fn first_text(b: &Book) -> usize {
     let Ok(mut package) = Package::open(b) else {
@@ -347,10 +360,18 @@ pub(super) fn first_text(b: &Book) -> usize {
     0
 }
 pub(super) fn section(b: &Book, index: usize) -> Result<Section> {
+    load_section(b, index, false)
+}
+pub(super) fn reader_section(b: &Book, index: usize) -> Result<Section> {
+    load_section(b, index, true)
+}
+fn load_section(b: &Book, index: usize, for_reader: bool) -> Result<Section> {
     let mut p = Package::open(b)?;
+    let mut publisher = None;
     Ok(Section {
-        text: p.paragraphs(index)?,
+        text: p.chapter(index, for_reader.then_some(&mut publisher))?,
         toc: p.toc,
+        publisher,
     })
 }
 pub(super) fn description(b: &Book) -> String {

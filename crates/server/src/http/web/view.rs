@@ -682,6 +682,44 @@ pub(super) fn listen(b: &Book, p: &Place, key: &str, q: &Options, links: Markup)
     })
 }
 
+fn text_settings(sample: &str, publisher: Option<&str>) -> Markup {
+    let options = |name: &str, title: &str, choices: &[(&str, &str)]| {
+        html! {
+            fieldset {
+                legend{(title)}
+                div.choices {
+                    @for (i,(value,label)) in choices.iter().enumerate() {
+                        label {
+                            input type="radio" name=(name) value=(value) checked[i==0];
+                            span{(label)}
+                        }
+                    }
+                }
+            }
+        }
+    };
+    html! {
+        details.typography {
+            summary{"Text settings"}
+            div.sample aria-hidden="true"{span{(sample.chars().take(160).collect::<String>())}}
+            div.pointsize {
+                label for="size"{"Text size"}
+                output for="size" #size-value{"22 px"}
+                button type="button" data-step="-1" aria-label="Smaller text"{"−"}
+                input #size type="range" min="10" max="32" step="1" value="22";
+                button type="button" data-step="1" aria-label="Larger text"{"+"}
+            }
+            (options("face","Typeface",&[("serif","Source Serif"),("literata","Literata"),("atkinson","Atkinson"),("sans","System sans"),("book","Book’s own")]))
+            small.book-face-note{
+                @if publisher.is_some() { "Uses the book’s typeface when available on this device." }
+                @else { "No typeface specified for this section. Using the browser’s serif font." }
+            }
+            (options("spacing","Line spacing",&[("normal","Normal"),("wide","Wide")]))
+            (options("measure","Page width",&[("standard","Standard"),("narrow","Narrow"),("wide","Wide")]))
+        }
+    }
+}
+
 pub(super) fn read(b: &Book, p: &Place, key: &str, q: &Options) -> Api<Markup> {
     if b.kind != "epub" {
         return Err(MISSING);
@@ -695,7 +733,7 @@ pub(super) fn read(b: &Book, p: &Place, key: &str, q: &Options) -> Api<Markup> {
     } else {
         p.paragraph
     });
-    let Ok(section) = media::section(b, part) else {
+    let Ok(section) = media::reader_section(b, part) else {
         return Ok(html! {
             h1{(b.title)}p{"This section could not be read. Check the original EPUB or try another section."}
             a.back href=(format!("/book/{}",b.id)){"Book details"}
@@ -730,18 +768,13 @@ pub(super) fn read(b: &Book, p: &Place, key: &str, q: &Options) -> Api<Markup> {
         }
     };
     Ok(html! {
-        div.reader #reader data-book=(b.id) data-base=(p.revision) data-spine=(part) data-first=(first) data-navigate=[(q.spine.is_some() && q.via!="along" && q.paragraph.is_none()).then_some("yes")]{
+        div.reader #reader data-publisher=[section.publisher.as_deref()] data-book=(b.id) data-base=(p.revision) data-spine=(part) data-first=(first) data-navigate=[(q.spine.is_some() && q.via!="along" && q.paragraph.is_none()).then_some("yes")]{
             a.back href=(format!("/book/{}",b.id)){(b.title)}
             div.tools{
                 details{summary{"Contents"}ol{
                     @for (i,name) in section.toc.iter().enumerate(){li{a href=(chapter(i)) aria-current=[(i==part).then_some("page")]{(name)}}}
                 }}
-                details{summary{"Text settings"}
-                    label{"Text size" select #size{option value="regular"{"Regular"}option value="large"{"Large"}option value="larger"{"Larger"}}}
-                    label{"Typeface" select #face{option value="serif"{"Source Serif"}option value="sans"{"System sans"}}}
-                    label{"Line spacing" select #spacing{option value="normal"{"Normal"}option value="wide"{"Wide"}}}
-                    label{"Page width" select #measure{option value="standard"{"Standard"}option value="narrow"{"Narrow"}option value="wide"{"Wide"}}}
-                }
+                (text_settings(section.text.first().map(String::as_str).unwrap_or(&b.title), section.publisher.as_deref()))
                 details open[!needle.is_empty()]{summary{"Find in section"}
                     form.row{(field("spine",&part.to_string()))label{"Search this section" input name="find" value=(q.find) required maxlength="120";}button{"Find"}}
                     @if !needle.is_empty(){

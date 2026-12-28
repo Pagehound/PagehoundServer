@@ -1503,6 +1503,10 @@ async fn web_read_along_observes_pair_overrides_holds_exact_tie_and_boundary() {
     assert!(playing.contains("data-at=\"1\""));
     assert!(!playing.contains("data-seek"));
     assert!(playing.contains("data-spine=\"1\""));
+    assert!(playing.contains("Text settings"));
+    assert!(playing.contains("Atkinson"));
+    assert!(playing.contains("Literata"));
+    assert!(playing.contains("Smaller text"));
     let explicit = p.browser(&format!("{url}?at=2"), &cookie, "", 200).await.1;
     assert!(explicit.contains("data-seek"));
     let length = p.a["tracks"][0]["seconds"].as_f64().unwrap();

@@ -1,4 +1,8 @@
 @font-face{font-family:SourceSerif;src:url(/serif.woff2) format("woff2");font-weight:200 900;font-display:swap}
+@font-face{font-family:Literata;src:url(/literata.woff2) format("woff2");font-weight:200 900;font-display:swap}
+@font-face{font-family:Literata;src:url(/literata-italic.woff2) format("woff2");font-style:italic;font-weight:200 900;font-display:swap}
+@font-face{font-family:"Atkinson Hyperlegible Next";src:url(/atkinson.woff2) format("woff2");font-weight:200 800;font-display:swap}
+@font-face{font-family:"Atkinson Hyperlegible Next";src:url(/atkinson-italic.woff2) format("woff2");font-style:italic;font-weight:200 800;font-display:swap}
 :root{--bg:#fafaf7;--paper:white;--text:#142336;--hint:#536172;--link:#164f89;--tint:#dfeaf4;--line:#ced6dc;--action:#154c80;--error:#a52621;--heading:SourceSerif,Georgia,serif;color-scheme:light;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--text)}
 @media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark}}
 :root[data-theme=dark]{color-scheme:dark}
@@ -103,14 +107,18 @@ form.row,.filters{align-items:end;margin:1.5rem 0 2rem}
 .photos a{color:inherit;font:600 1.15rem/1.3 var(--heading);text-decoration:none}
 .face{display:grid;place-items:center;width:100%;aspect-ratio:1;object-fit:cover;border-radius:50%;background:var(--tint);font:500 3rem var(--heading);margin-bottom:.7rem}
 .reader{max-width:66rem;margin:auto}
-.prose{font:1.25rem/1.66 var(--heading);max-width:35em;margin:2.6rem auto}
-.prose p{margin:1rem 0;scroll-margin-top:5rem;max-width:none}
-[data-size=large] .prose{font-size:1.55rem}
-[data-size=larger] .prose{font-size:1.95rem}
-[data-face=sans] .prose{font-family:system-ui,sans-serif}
-[data-spacing=wide] .prose{line-height:1.95}
-[data-measure=narrow] .prose{max-width:26em}
-[data-measure=wide] .prose{max-width:45em}
+.reader{--face:var(--heading);--leading:1.74}
+.reader[data-face=literata],.typography label:has([value=literata]){--face:Literata,Georgia,serif}
+.reader[data-face=atkinson],.typography label:has([value=atkinson]){--face:"Atkinson Hyperlegible Next",system-ui,sans-serif}
+.reader[data-face=sans],.typography label:has([value=sans]){--face:system-ui,sans-serif}
+.reader[data-face=book],.typography label:has([value=book]){--face:var(--book-face,serif)}
+.typography label:has([value=serif]){--face:var(--heading)}
+.reader[data-spacing=wide]{--leading:1.95}
+.prose,.typography .sample{font:var(--text-size,1.36rem)/var(--leading) var(--face)}
+.prose{max-width:max(30rem,34em);margin:3.6rem auto 2.6rem}
+.prose p{margin:.8em 0;max-width:none}
+[data-measure=narrow] .prose{max-width:max(23rem,26em)}
+[data-measure=wide] .prose{max-width:max(40rem,45em)}
 .tools{align-items:baseline;gap:1.4rem}
 .tools details{border:0;padding:0}
 .tools details[open]{flex-basis:100%;max-height:55vh;overflow:auto}
@@ -257,8 +265,7 @@ label.line{padding:1.3rem 0}
 .reader .tools{float:right}
 .reader .tools:has(details[open]){float:none}
 .sticky{background:var(--bg);border:0}
-.prose{max-width:34em;font-size:1.36rem;line-height:1.74;margin-top:3.6rem}
-.prose h1{font-size:2.15rem}
+.prose h1{font-size:clamp(1.15rem,1.58em,3.1rem);font-family:inherit}
 .prose p{position:relative;scroll-margin-top:9rem}
 [data-highlight] [data-voice]:before{content:"";position:absolute;top:.22em;bottom:.22em;left:-1.3rem;border-left:3px solid var(--link)}
 #follow .player{display:none}
@@ -322,7 +329,7 @@ input.seek{min-height:1.25rem;accent-color:var(--link);padding:0;margin:0;cursor
 #follow .prose{margin-top:1rem}
 #follow .tools{margin-left:1rem}
 [data-reading] .prose h1{text-align:center}
-[data-reading] .prose p:first-of-type:first-letter{font:600 3.6em/.84 var(--heading);float:left;padding-right:.12em}
+[data-reading] .prose p:first-of-type:first-letter{font:600 3.6em/.84 var(--face);float:left;padding-right:.12em}
 @media(max-width:900px){.listening{display:block}.chapters{margin-top:2rem}.transport{gap:.2rem}#dock .audio{gap:.25rem;flex-wrap:wrap}#dock .audio button{font-size:.88rem;padding:.4rem}.audio .seek{max-width:14rem}.audio time{font-size:.8rem}#follow #audio-mark{position:static}}
 /* Desktop navigation and account controls */
 header{gap:1.15rem}
@@ -374,6 +381,22 @@ dialog.sheet>h2{font:600 1.95rem/1.18 var(--heading);margin:0 2rem 1.5rem 0;lett
 .choices label:has(input:checked){background:var(--tint);border-color:var(--link);box-shadow:0 0 0 1px var(--link)}
 .choices label:has(:focus-visible){outline:3px solid var(--link);outline-offset:3px}
 .choices input{position:absolute;width:1px;height:1px;min-height:0;opacity:0}
+/* Reader controls stay at interface size, including when the page is set to 10 px. */
+.sheet:has(.typography){width:min(36rem,94vw)}
+.book-face-note{display:none}
+[data-face=book] .book-face-note{display:block;margin:-.85rem 0 1.25rem}
+.typography .sample{height:6rem;overflow:hidden;display:grid;align-items:center}
+.typography .sample span{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;max-height:2lh}
+.typography .sample[aria-hidden]{line-height:min(var(--leading) * 1em,3rem)}
+.typography .pointsize{display:grid;grid-template-columns:2.75rem 1fr 2.75rem;gap:.4rem 1rem;align-items:center;margin:1.2rem 0}
+.pointsize label{grid-column:1/3;color:var(--text);font-size:1rem;margin:0}
+.pointsize output{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--link)}
+.pointsize button{font-size:1.3rem;padding:0}
+.pointsize input[type=range]{accent-color:var(--link);padding:0;border:none;margin:0;cursor:pointer}
+.typography .choices{display:flex;flex-wrap:wrap;gap:.55rem}
+.typography .choices label{flex:1 0 auto;justify-content:center;padding:.55rem .8rem;margin:0;min-height:2.8rem;font-size:1rem;font-weight:500}
+.typography .choices label:has([name=face]){font:500 1.05rem/1.35 var(--face)}
+.sheet .typography fieldset:last-child{margin-bottom:0}
 .swatch{display:grid;place-items:center;flex:none;width:2.15rem;height:2.65rem;font:600 1.05rem var(--heading);color:var(--custom-text,var(--text));background:var(--custom-bg,var(--bg));border:1px solid var(--line);border-radius:.3rem;box-shadow:0 3px 5px #20181218}
 .swatch+.swatch{margin-left:-1.7rem;transform:translateY(.28rem)}
 .mode{width:2.2rem;height:2.2rem;border-radius:50%;border:1px solid #8885;background:linear-gradient(105deg,#fcfbf8 49%,#272722 50%)}

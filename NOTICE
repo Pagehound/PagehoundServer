@@ -5,7 +5,9 @@ Pagehound's original source code is licensed under the GNU Affero General
 Public License, version 3 only (AGPL-3.0-only). See LICENSE.
 The dog and book artwork is shared with Sniff Reader and is excluded from
 the source code license. The Google Play logo is a trademark of Google LLC.
-Source Serif 4 is distributed under the SIL Open Font License in OFL.txt.
+Source Serif 4, Literata and Atkinson Hyperlegible Next are distributed
+under the SIL Open Font License. See the OFL files in crates/server/src/brand
+or /font-license on a running server.
 
 The Linux images include sherpa-onnx (k2-fsa, Apache-2.0), ONNX Runtime,
 whisper.cpp and Rust dependencies. See the notices in licenses/.

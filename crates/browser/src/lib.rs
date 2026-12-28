@@ -4,6 +4,7 @@ mod appearance;
 mod dialogs;
 mod follow;
 mod ratings;
+mod typography;
 mod upload;
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -351,18 +352,7 @@ fn configure() {
     }
     appearance::update();
     follow::configure();
-    let storage = win().local_storage().ok().flatten();
-    for key in ["size", "spacing", "measure", "face"] {
-        if let Some(v) = storage
-            .as_ref()
-            .and_then(|s| s.get_item(&format!("ph-{key}")).ok().flatten())
-        {
-            set(&root(), &format!("data-{key}"), &v);
-            if let Some(field) = get(key) {
-                field.unchecked_into::<HtmlSelectElement>().set_value(&v)
-            }
-        }
-    }
+    typography::restore();
     if let (Some(dock), Some(e)) = (get("dock"), get("transport")) {
         if !dock.contains(Some(&e)) {
             let _ = dock.append_child(&e);
@@ -478,7 +468,7 @@ fn click(ev: Event) {
     if m.button() != 0 || m.alt_key() || m.meta_key() || m.shift_key() || m.ctrl_key() {
         return;
     }
-    if dialogs::click(&t, &m) || ratings::click(&t, &m) {
+    if dialogs::click(&t, &m) || ratings::click(&t, &m) || typography::step(&t) {
         return;
     }
     if t.id() == "open-marks"
@@ -653,10 +643,12 @@ pub fn start() {
         }
     });
     on(&doc(), "input", |ev| {
-        if let Some(t) = target(&ev)
-            && t.class_name() == "seek"
-        {
-            paint_seek(&t);
+        if let Some(t) = target(&ev) {
+            if t.class_name() == "seek" {
+                paint_seek(&t);
+            } else if t.closest(".typography").ok().flatten().is_some() {
+                typography::change(&t);
+            }
         }
     });
     on(&doc(), "change", |ev| {
@@ -693,12 +685,6 @@ pub fn start() {
         {
             audio.set_playback_rate(v.parse().unwrap_or(1.));
             transport();
-        }
-        if matches!(id.as_str(), "size" | "spacing" | "measure" | "face") {
-            set(&root(), &format!("data-{id}"), &v);
-            if let Ok(Some(s)) = win().local_storage() {
-                let _ = s.set_item(&format!("ph-{id}"), &v);
-            }
         }
     });
     let no_dialog = || {

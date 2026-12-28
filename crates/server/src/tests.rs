@@ -1546,7 +1546,36 @@ async fn browser_sign_in_cookie_scope_and_optimistic_progress() {
         visit(&format!("/edit/{audio}"), cookie, "", "").await.0,
         403
     );
-    assert_eq!(visit(&format!("/read/{epub}"), cookie, "", "").await.0, 200);
+    let (status, _, reader) = visit(&format!("/read/{epub}"), cookie, "", "").await;
+    assert_eq!(status, 200);
+    assert!(reader.contains(r#"type="range" min="10" max="32" step="1""#));
+    assert!(reader.contains(r#"aria-label="Smaller text""#));
+    for face in ["serif", "sans", "literata", "atkinson", "book"] {
+        assert!(reader.contains(&format!(r#"name="face" value="{face}""#)));
+    }
+    let css = visit("/library.css", "", "", "").await.2;
+    let license = visit("/font-license", "", "", "").await.2;
+    for name in ["Literata", "Atkinson Hyperlegible Next"] {
+        assert!(license.contains(name));
+        assert!(css.contains(name));
+    }
+    for name in ["literata", "atkinson", "literata-italic", "atkinson-italic"] {
+        let path = format!("/{name}.woff2");
+        assert!(css.contains(&format!("url({path})")));
+        let font = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(font.status(), 200);
+        assert_eq!(font.headers()["content-type"], "font/woff2");
+        assert!(
+            to_bytes(font.into_body(), 1_000_000)
+                .await
+                .unwrap()
+                .starts_with(b"wOF2")
+        );
+    }
     for (id, place) in [(&audio, "seconds=2"), (&epub, "spine=0&paragraph=1")] {
         let save = format!("item={id}&base=0&{place}");
         assert_ne!(visit("/web/position", cookie, &save, origin).await.0, 200);

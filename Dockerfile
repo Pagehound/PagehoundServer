@@ -59,7 +59,7 @@ ENTRYPOINT ["/usr/local/bin/pagehound", "--state", "/state"]
 CMD ["--help"]
 
 FROM runtime AS shared
-COPY LICENSE NOTICE crates/server/src/brand/OFL.txt /usr/share/doc/pagehound/
+COPY LICENSE NOTICE crates/server/src/brand/*OFL.txt /usr/share/doc/pagehound/
 COPY licenses/ /usr/share/doc/pagehound/licenses/
 COPY --from=native /opt/sherpa-onnx-v2.0.4-linux-x64-shared-lib/lib/ /opt/pagehound/lib/
 
