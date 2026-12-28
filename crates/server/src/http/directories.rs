@@ -152,18 +152,116 @@ pub(super) fn lists(c: &Connection, u: &User, lib: &str, series: bool) -> Api<Ve
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+// Directory expansions and /items?filter= must agree, even for multi-series books.
+// ?1 is the signed-in user, ?2 the authorized library and ?3 the group key.
+pub(super) enum Group {
+    All,
+    Series(String),
+    Unassigned,
+    Author(Option<String>),
+    Collection(String),
+}
+impl Group {
+    pub(super) fn parse(c: &Connection, lib: &str, filter: &str) -> Api<Self> {
+        use base64::{Engine, engine::general_purpose as b64};
+        let (kind, encoded) = filter.split_once('.').unwrap_or((filter, ""));
+        if !matches!(kind, "series" | "authors" | "collections") {
+            return Ok(Self::All);
+        }
+        if encoded.is_empty() || encoded.len() > 1024 {
+            return Err(BAD);
+        }
+        // ABS uses percent-escaped Base64. Some clients also escape the whole query value.
+        let raw = percent_encoding::percent_decode_str(encoded)
+            .decode_utf8()
+            .map_err(|_| BAD)?
+            .replace(' ', "+");
+        let key = if uuid::Uuid::try_parse(&raw).is_ok()
+            || (kind == "authors" && raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            raw
+        } else {
+            let bytes = [
+                b64::STANDARD,
+                b64::STANDARD_NO_PAD,
+                b64::URL_SAFE,
+                b64::URL_SAFE_NO_PAD,
+            ]
+            .iter()
+            .find_map(|engine| engine.decode(&raw).ok())
+            .ok_or(BAD)?;
+            String::from_utf8(bytes).map_err(|_| BAD)?
+        };
+        match kind {
+            "series" if key == "no-series" => Ok(Self::Unassigned),
+            "series" => Ok(Self::Series(key)),
+            "collections" => Ok(Self::Collection(key)),
+            "authors" => {
+                let mut stmt = c.prepare("SELECT DISTINCT name FROM bylines WHERE library=?1")?;
+                for row in stmt.query_map([lib], |r| r.get::<_, String>(0))? {
+                    let name = row?;
+                    if author_id(lib, &name) == key {
+                        return Ok(Self::Author(Some(name)));
+                    }
+                }
+                Ok(Self::Author(None))
+            }
+            _ => Err(BAD),
+        }
+    }
+
+    pub(super) fn membership(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Self::All => ("1", None),
+            Self::Unassigned => (
+                "NOT EXISTS(SELECT 1 FROM json_each(i.data,'$.series'))",
+                None,
+            ),
+            Self::Series(id) => (
+                "EXISTS(SELECT 1 FROM json_each(i.data,'$.series') x WHERE x.value->>'id'=?3)",
+                Some(id),
+            ),
+            Self::Author(name) => (
+                "i.id IN(SELECT id FROM bylines WHERE library=?2 AND name=?3)",
+                name.as_deref(),
+            ),
+            Self::Collection(id) => (
+                "(i.id IN(SELECT item FROM shelf_books JOIN shelves ON shelf=id WHERE shelf=?3 AND library=?2) OR i.id IN(SELECT item FROM membership m JOIN collections x ON x.id=m.collection WHERE x.user=?1 AND x.id=?3))",
+                Some(id),
+            ),
+        }
+    }
+
+    pub(super) fn order(&self, descending: bool) -> String {
+        let dir = if descending { "DESC" } else { "ASC" };
+        let title = "i.title COLLATE NOCASE,i.id";
+        match self {
+            Self::Series(_) => format!(
+                "(SELECT cast(nullif(x.value->>'sequence','') as real) FROM json_each(i.data,'$.series') x WHERE x.value->>'id'=?3) {dir} NULLS LAST,{title}"
+            ),
+            Self::Collection(_) => format!(
+                "coalesce((SELECT rank FROM shelf_books WHERE item=i.id AND shelf=?3),(SELECT m.added FROM membership m JOIN collections x ON x.id=m.collection WHERE m.item=i.id AND x.id=?3 AND x.user=?1)) {dir},{title}"
+            ),
+            _ => title.to_owned(),
+        }
+    }
+}
+
 fn expand(c: &Connection, u: &User, mut row: Value, series: bool) -> Api<Value> {
-    let filter = if series {
-        " AND EXISTS(SELECT 1 FROM json_each(i.data,'$.series') x WHERE x.value->>'id'=?3)
-         ORDER BY (SELECT cast(x.value->>'sequence' as real) FROM json_each(i.data,'$.series') x WHERE x.value->>'id'=?3),i.title"
+    let id = row["id"].as_str().ok_or(BAD)?.to_owned();
+    let group = if series {
+        Group::Series(id)
     } else {
-        " AND (i.id IN(SELECT item FROM shelf_books WHERE shelf=?3) OR i.id IN(SELECT item FROM membership m JOIN collections x ON x.id=m.collection WHERE x.user=?1 AND x.id=?3))
-        ORDER BY coalesce((SELECT rank FROM shelf_books WHERE item=i.id AND shelf=?3),(SELECT added FROM membership WHERE item=i.id AND collection=?3)),i.title"
+        Group::Collection(id)
     };
-    let mut stmt = c.prepare(&format!("{SELECT} AND i.library=?2{filter}"))?;
+    let (filter, key) = group.membership();
+    let order = group.order(false);
+    let mut stmt = c.prepare(&format!(
+        "{SELECT} AND i.library=?2 AND {filter} ORDER BY {order}"
+    ))?;
     let books = stmt
         .query_map(
-            params![u.id, row["libraryId"].as_str(), row["id"].as_str()],
+            params![u.id, row["libraryId"].as_str(), key],
             Book::from_row,
         )?
         .map(|b| b.map(|v| item(&v)))

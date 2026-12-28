@@ -146,12 +146,20 @@ pub(super) struct Page {
     page: u32,
     limit: u32,
     q: String,
+    filter: String,
+    sort: String,
+    desc: String,
+}
+impl Page {
+    fn descending_sequence(&self) -> bool {
+        self.filter.starts_with("series.") && self.sort == "sequence" && self.desc == "1"
+    }
 }
 fn listing(
     c: &Connection,
     u: &User,
     lib: &str,
-    q: Page,
+    q: &Page,
     recent: bool,
 ) -> Api<(Vec<Value>, i64, u32, i64)> {
     shelf(c, u, lib)?;
@@ -161,19 +169,31 @@ fn listing(
     if q.q.len() > 512 {
         return Err(BAD);
     }
-    let filter = " AND i.library=?2 AND (instr(lower(i.title),lower(?3))>0 OR instr(lower(i.author),lower(?3))>0)";
-    let total=c.query_row(&format!("SELECT COUNT(*) FROM editions i JOIN grants g ON g.library=i.library WHERE i.active=1 AND g.user=?1{filter}"),params![u.id,lib,q.q],|r|r.get(0))?;
+    let group = directories::Group::parse(c, &lib, &q.filter)?;
+    let (membership, key) = group.membership();
+    let filter = format!(
+        " AND i.library=?2 AND {membership} AND (instr(lower(i.title),lower(?4))>0 OR instr(lower(i.author),lower(?4))>0)"
+    );
+    let total=c.query_row(&format!("SELECT COUNT(*) FROM editions i JOIN grants g ON g.library=i.library WHERE i.active=1 AND g.user=?1{filter}"),params![u.id,lib,key,q.q],|r|r.get(0))?;
     let order = if recent {
-        "i.added DESC,i.id"
+        "i.added DESC,i.id".to_owned()
     } else {
-        "i.title COLLATE NOCASE,i.id"
+        group.order(q.descending_sequence())
     };
     let mut stmt = c.prepare(&format!(
-        "{SELECT}{filter} ORDER BY {order} LIMIT ?4 OFFSET ?5"
+        "{SELECT}{filter} ORDER BY {order} LIMIT ?5 OFFSET ?6"
     ))?;
     let mut results = Vec::new();
-    for b in stmt.query_map(params![u.id, lib, q.q, limit, start], Book::from_row)? {
-        results.push(item(&b?))
+    for b in stmt.query_map(params![u.id, lib, key, q.q, limit, start], Book::from_row)? {
+        let mut row = item(&b?);
+        if let directories::Group::Series(id) = &group
+            && let Some(series) = row["media"]["metadata"]["series"]
+                .as_array()
+                .and_then(|all| all.iter().find(|s| s["id"] == *id))
+        {
+            row["series"] = series.clone();
+        }
+        results.push(row);
     }
     Ok((results, total, limit, start))
 }
@@ -190,12 +210,19 @@ pub(super) async fn items(
     {
         q.limit = 100
     }
-    s.request(&h,false,move|c,u|{
-        let page=q.page;
-        let (results,total,limit,offset)=listing(c,u,&lib,q,false)?;
-        Ok(Json(json!({"results":results,"total":total,"limit":limit,"page":page,"offset":offset,
-            "mediaType":"book","sortDesc":false,"minified":false,"collapseseries":false,"include":""})))
-    }).await
+    s.request(&h, false, move |c, u| {
+        let (results, total, limit, offset) = listing(c, u, &lib, &q, false)?;
+        let mut response = json!({
+            "results":results,"total":total,"limit":limit,"page":q.page,"offset":offset,
+            "mediaType":"book","sortDesc":q.descending_sequence(),"minified":false,
+            "collapseseries":false,"include":""
+        });
+        if !q.filter.is_empty() {
+            response["filterBy"] = json!(q.filter);
+        }
+        Ok(Json(response))
+    })
+    .await
 }
 pub(super) async fn search(
     State(s): State<App>,
@@ -204,7 +231,7 @@ pub(super) async fn search(
     Query(q): Query<Page>,
 ) -> Reply {
     s.request(&h, false, move |c, u| {
-        let (hits, _, _, _) = listing(c, u, &lib, q, false)?;
+        let (hits, _, _, _) = listing(c, u, &lib, &q, false)?;
         let books: Vec<_> = hits
             .into_iter()
             .map(|b| json!({"libraryItem":b,"matchKey":null,"matchText":null}))
@@ -218,7 +245,7 @@ pub(super) async fn search(
 pub(super) async fn shelves(State(s): State<App>, h: HeaderMap, Path(lib): Path<String>) -> Reply {
     s.request(&h,false,move|c,u|{
         let lib=canonical(&lib);
-        let (new,total,_,_)=listing(c,u,&lib,Page{limit:12,..Page::default()},true)?;
+        let (new,total,_,_)=listing(c,u,&lib,&Page{limit:12,..Page::default()},true)?;
         let mut shelves=vec![];
         let mut stmt=c.prepare(&format!("{SELECT} AND i.library=?2 AND i.id IN (SELECT item FROM places WHERE user=?1 AND seconds>0 AND finished=0 AND hidden=0) ORDER BY (SELECT updated FROM places WHERE user=?1 AND item=i.id) DESC LIMIT 12"))?;
         let mut active=Vec::new();

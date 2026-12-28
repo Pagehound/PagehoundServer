@@ -1229,6 +1229,114 @@ async fn fresh_abs_import_is_atomic_and_preserves_accounts_and_listening_places(
 }
 
 #[tokio::test]
+async fn listener_series_filters_apply_before_counts_and_paging() {
+    let (_dir, s, root) = setup();
+    for (name, tag) in [("Amber", 1), ("Blue", 2), ("Copper", 3), ("Delta", 4)] {
+        mp3(&root.join(format!("{name}.mp3")), tag);
+    }
+    s.scan(false).unwrap();
+    s.user("dev", PASSWORD, &["Shelf".into()], true).unwrap();
+    let app = http::router(s.clone()).unwrap();
+    let token = login(&app, "dev").await;
+    let c = s.connect().unwrap();
+    let lib: String = c
+        .query_row("SELECT id FROM libraries", [], |r| r.get(0))
+        .unwrap();
+    let ids = catalog(&s);
+    for (i, id) in ids.iter().enumerate() {
+        let mut groups = vec![];
+        if i == 0 || i == 2 {
+            groups.push(json!({"id":"blue","name":"Blue","sequence":"1"}));
+        }
+        if i < 2 {
+            groups.push(json!({"id":"red","name":"Red","sequence":if i==0 {"10"} else {"2"}}));
+        }
+        let data = json!({"series":groups,"author":if i==0 {"Robin"} else {"Sky"}});
+        c.execute(
+            "INSERT INTO metadata VALUES(?,?,'{}',1,1,'test',NULL,NULL)",
+            rusqlite::params![id, data.to_string()],
+        )
+        .unwrap();
+    }
+    let get = async |query: &str, status| {
+        call(
+            &app,
+            "GET",
+            &format!("/api/libraries/{lib}/items?{query}"),
+            &token,
+            Value::Null,
+            status,
+        )
+        .await
+    };
+    let page = get("filter=series.cmVk&sort=sequence&limit=1&page=0", 200).await;
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["results"][0]["id"], ids[1]);
+    let page = get("filter=series.cmVk&sort=sequence&limit=1&page=1", 200).await;
+    assert_eq!(page["results"][0]["id"], ids[0]);
+    assert_eq!(page["results"][0]["series"]["id"], "red");
+    assert_eq!(
+        page["results"][0]["media"]["metadata"]["series"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let reverse = get("filter=series.cmVk&sort=sequence&desc=1", 200).await;
+    assert_eq!(reverse["results"][0]["id"], ids[0]);
+    assert_eq!(reverse["sortDesc"], true);
+    let blue = get("filter=series.Ymx1ZQ%253D%253D", 200).await;
+    assert_eq!(blue["total"], 2);
+    assert!(
+        blue["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["id"] == ids[0] || v["id"] == ids[2])
+    );
+    assert_eq!(get("filter=series.Ymx1ZQ&q=Sky", 200).await["total"], 1);
+    assert_eq!(
+        get("filter=series.bm8tc2VyaWVz", 200).await["results"][0]["id"],
+        ids[3]
+    );
+    assert_eq!(get("filter=series.bWlzc2luZw==", 200).await["total"], 0);
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let author = page["results"][0]["media"]["metadata"]["authors"][0]["id"]
+        .as_str()
+        .unwrap();
+    let robin = get(&format!("filter=authors.{}", STANDARD.encode(author)), 200).await;
+    assert_eq!(robin["total"], 1);
+    assert_eq!(robin["results"][0]["id"], ids[0]);
+    c.execute(
+        "INSERT INTO collections SELECT 'mine',id,'Favorites' FROM users WHERE username='dev'",
+        [],
+    )
+    .unwrap();
+    c.execute("INSERT INTO membership VALUES('mine',?,1)", [&ids[2]])
+        .unwrap();
+    let collection = "filter=collections.bWluZQ==";
+    let mine = get(collection, 200).await;
+    assert_eq!(mine["total"], 1);
+    assert_eq!(mine["results"][0]["id"], ids[2]);
+    s.user("other", PASSWORD, &["Shelf".into()], true).unwrap();
+    let other = login(&app, "other").await;
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            &format!("/api/libraries/{lib}/items?{collection}"),
+            &other,
+            Value::Null,
+            200
+        )
+        .await["total"],
+        0
+    );
+    get("filter=series.!!!", 400).await;
+    assert_eq!(get("limit=1", 200).await["total"], 4);
+}
+
+#[tokio::test]
 async fn distinct_recordings_and_shared_directories_respect_grants() {
     let (dir, s, root) = setup();
     let elsewhere = dir.path().join("elsewhere");
