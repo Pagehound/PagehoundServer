@@ -64,6 +64,51 @@ fn xml(src: &str) -> Result<Document<'_>> {
         },
     )?)
 }
+// Some EPUB generators emit an HTML charset declaration in an otherwise
+// XHTML chapter. Retry only the head, with the same XML limits and no DTD.
+fn chapter_xml<'a>(src: &'a str, repaired: &'a mut String) -> Result<Document<'a>> {
+    let error = match xml(src) {
+        Ok(doc) => return Ok(doc),
+        Err(e) => e,
+    };
+    let Some((head, rest)) = src.split_once("</head>") else {
+        return Err(error);
+    };
+    if head.contains("<body") || !head.contains("<meta charset=") {
+        return Err(error);
+    }
+    *repaired = head
+        .replace(r#"<meta charset="utf-8">"#, r#"<meta charset="utf-8"/>"#)
+        .replace("<meta charset='utf-8'>", "<meta charset='utf-8'/>");
+    repaired.push_str("</head>");
+    repaired.push_str(rest);
+    xml(repaired)
+}
+
+#[test]
+fn tolerate_html_charset_without_changing_valid_xml_or_accepting_broken_body() {
+    let mut buf = String::new();
+    for tag in [r#"<meta charset="utf-8">"#, "<meta charset='utf-8'>"] {
+        let src = format!("<html><head>{tag}</head><body><p>Text</p></body></html>");
+        let doc = chapter_xml(&src, &mut buf).unwrap();
+        assert_eq!(
+            doc.descendants()
+                .find(|n| n.has_tag_name("p"))
+                .unwrap()
+                .text(),
+            Some("Text")
+        );
+        assert!(chapter_xml(&src.replace("</p>", ""), &mut buf).is_err());
+    }
+    buf.clear();
+    chapter_xml(
+        "<html><head><meta charset='utf-8'></meta></head><body/></html>",
+        &mut buf,
+    )
+    .unwrap();
+    assert!(buf.is_empty());
+}
+
 // Web places persist raw OPF offsets. Derive Readium's linear offsets
 // from the same sequence, including a slot for each non-linear entry.
 fn reading_order(
@@ -261,7 +306,8 @@ impl Package {
         let source = normalized;
         // Text is the only content crossing the trust boundary. Never insert
         // publisher HTML, event handlers, styles or external links.
-        let doc = xml(&source)?;
+        let mut repaired = String::new();
+        let doc = chapter_xml(&source, &mut repaired)?;
         let body = doc
             .descendants()
             .find(|n| n.has_tag_name("body"))
