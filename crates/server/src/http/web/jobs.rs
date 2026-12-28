@@ -175,6 +175,10 @@ fn maintain(c: &Connection, store: &Store) -> Result<()> {
         [],
     )?;
     c.execute(
+        "DELETE FROM native_maps WHERE job IN (SELECT id FROM work WHERE state='canceled')",
+        [],
+    )?;
+    c.execute(
         "DELETE FROM windows WHERE job IN (SELECT id FROM work WHERE state='canceled')",
         [],
     )?;

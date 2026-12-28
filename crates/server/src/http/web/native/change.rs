@@ -1,37 +1,59 @@
 use super::*;
 
 pub(super) async fn apply(State(s): State<App>, h: HeaderMap, Json(f): Json<Value>) -> Reply {
-    s.request(&h,true,move|c,u|{
-        let op=f["id"].as_str().ok_or(BAD)?;
-        uuid::Uuid::parse_str(op).map_err(|_|BAD)?;
-        let key=f["item"].as_str().filter(|k|!k.is_empty()&&k.len()<=128).ok_or(BAD)?;
-        let kind=f["kind"].as_str().ok_or(BAD)?;
-        let base=f["base"].as_i64().filter(|n|*n>=0).ok_or(BAD)?;
-        let account=matches!(kind,"collection"|"finishPreference");
-        let b=if account {None}else{
-            let b=book(c,&u.id,key)?;
-            if f["generation"]!=recording(&b.tracks){return Err(CONFLICT)}
-            Some(b)
-        };
-        let fingerprint=digest(&f.to_string());
-        if let Some((hash,data))=c.query_row("SELECT digest,response FROM native_receipts WHERE user=? AND operation=?",params![u.id,op],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?{
-            if hash!=fingerprint{return Err(CONFLICT)}
-            return Ok(Json(serde_json::from_str(&data).map_err(|_|CONFLICT)?))
+    s.request(&h, true, move |c, u| record(c, u, f)).await
+}
+fn record(c: &Connection, u: &User, f: Value) -> Reply {
+    let op = f["id"].as_str().ok_or(BAD)?;
+    uuid::Uuid::parse_str(op).map_err(|_| BAD)?;
+    let key = f["item"]
+        .as_str()
+        .filter(|k| !k.is_empty() && k.len() <= 128)
+        .ok_or(BAD)?;
+    let kind = f["kind"].as_str().ok_or(BAD)?;
+    let base = f["base"].as_i64().filter(|n| *n >= 0).ok_or(BAD)?;
+    let account = matches!(kind, "collection" | "finishPreference");
+    let b = if account {
+        None
+    } else {
+        let b = book(c, &u.id, key)?;
+        if f["generation"] != recording(&b.tracks) {
+            return Err(CONFLICT);
         }
-        let reply=match (kind,b) {
-            ("finishPreference",_)=>{
-                if key!=u.id{return Err(FORBIDDEN)}
-                check(base,rev(c,"finish",&u.id,"")?)?;
-                c.execute("INSERT INTO native_finish VALUES(?,?) ON CONFLICT(user) DO UPDATE SET mark=excluded.mark",params![u.id,f["markRead"].as_bool().ok_or(BAD)?])?;
-                json!({"revision":rev(c,"finish",&u.id,"")?})
+        Some(b)
+    };
+    let fingerprint = digest(&f.to_string());
+    if let Some((hash, data)) = c
+        .query_row(
+            "SELECT digest,response FROM native_receipts WHERE user=? AND operation=?",
+            params![u.id, op],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        if hash != fingerprint {
+            return Err(CONFLICT);
+        }
+        return Ok(Json(serde_json::from_str(&data).map_err(|_| CONFLICT)?));
+    }
+    let reply = match (kind, b) {
+        ("finishPreference", _) => {
+            if key != u.id {
+                return Err(FORBIDDEN);
             }
-            ("collection",_)=>collection(c,u,key,&f,base)?,
-            (_,Some(b))=>edit(c,u,&b,&f,kind,base)?,
-            _=>return Err(BAD),
-        };
-        c.execute("INSERT INTO native_receipts VALUES(?,?,?,?)",params![u.id,op,fingerprint,reply.to_string()])?;
-        Ok(Json(reply))
-    }).await
+            check(base, rev(c, "finish", &u.id, "")?)?;
+            c.execute("INSERT INTO native_finish VALUES(?,?) ON CONFLICT(user) DO UPDATE SET mark=excluded.mark",params![u.id,f["markRead"].as_bool().ok_or(BAD)?])?;
+            json!({"revision":rev(c,"finish",&u.id,"")?})
+        }
+        ("collection", _) => collection(c, u, key, &f, base)?,
+        (_, Some(b)) => edit(c, u, &b, &f, kind, base)?,
+        _ => return Err(BAD),
+    };
+    c.execute(
+        "INSERT INTO native_receipts VALUES(?,?,?,?)",
+        params![u.id, op, fingerprint, reply.to_string()],
+    )?;
+    Ok(Json(reply))
 }
 
 pub(super) fn check(base: i64, current: i64) -> Api<()> {

@@ -142,7 +142,9 @@ impl Pair {
     async fn new() -> Self {
         let (dir, store, root) = setup();
         fixture::meadow(File::create(root.join("meadow.epub")).unwrap()).unwrap();
-        mp3(&root.join("story.mp3"), 12);
+        let target = root.join("story.mp3");
+        mp3(&target, 12);
+        fs::write(&target, fs::read(&target).unwrap().repeat(15)).unwrap();
         store.scan(false).unwrap();
         for name in ["manager", "reader"] {
             store.user(name, PASSWORD, &["Shelf".into()], true).unwrap();
@@ -354,4 +356,56 @@ async fn native_jobs_reject_stale_controls_and_duplicate_starts() {
     stale["otherGeneration"] = p.a["generation"].clone();
     p.send(&stale, 200).await;
     assert_eq!(p.item(&p.a).await["pair"], Value::Null);
+}
+impl Pair {
+    async fn mapped(&mut self) {
+        self.join().await;
+        let c = self.store.connect().unwrap();
+        let e = self.e["id"].as_str().unwrap();
+        let a = self.a["id"].as_str().unwrap();
+        c.execute("INSERT INTO work(id,owner,item,ebook,kind,state,bitrate,channels,updated) SELECT 'map-one',id,?,?,'align','ready',0,0,42 FROM users WHERE username='manager'",[a,e]).unwrap();
+        // A job from before mobile offsets existed must not be advertised.
+        assert!(self.item(&self.e).await["mapId"].is_null());
+        let spine = json!([{"words":100,"sha256":"example"}]);
+        c.execute(
+            "INSERT INTO native_maps VALUES('map-one',?,?,?,1)",
+            rusqlite::params![
+                self.e["generation"].as_str(),
+                self.a["generation"].as_str(),
+                spine.to_string()
+            ],
+        )
+        .unwrap();
+        c.execute_batch("INSERT INTO native_cues VALUES('map-one',1000,1,0,1),('map-one',2000,2,0,2),('map-one',3000,3,0,3),('map-one',55000,66,0,5),('map-one',65000,80,0,7);").unwrap();
+        self.e = self.item(&self.e).await;
+        self.a = self.item(&self.a).await;
+    }
+}
+#[tokio::test]
+async fn native_map_tracks_access_gaps_and_pair_versions() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    assert_eq!(p.a["mapId"], "map-one");
+    let url = "/v1/maps/map-one";
+    let doc = get(&p.app, url, &p.token, 200).await;
+    assert_eq!(doc["version"], 1);
+    assert_eq!(doc["ebookGeneration"], p.e["generation"]);
+    assert_eq!(doc["tracks"][0]["sha256"], p.a["tracks"][0]["sha256"]);
+    assert_eq!(doc["anchors"][2], json!([3000, 3, 0, 3]));
+    assert_eq!(doc["gaps"][1], json!([3001, 55000]));
+    let c = p.store.connect().unwrap();
+    c.execute("UPDATE users SET download=0 WHERE username='reader'", [])
+        .unwrap();
+    get(&p.app, url, &p.reader, 403).await;
+    c.execute("UPDATE native_cues SET word=70 WHERE ms=2000", [])
+        .unwrap();
+    get(&p.app, url, &p.token, 409).await;
+    c.execute("DELETE FROM pairs", []).unwrap();
+    get(&p.app, url, &p.token, 404).await;
+    c.execute(
+        "INSERT INTO pairs VALUES(?,?,1)",
+        [p.e["id"].as_str(), p.a["id"].as_str()],
+    )
+    .unwrap();
+    get(&p.app, url, &p.token, 409).await;
 }

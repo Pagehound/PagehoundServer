@@ -122,6 +122,60 @@ fn nearby(mut marks: Vec<(usize, u32)>, expected: f64, tolerance: f64) -> Vec<(u
     }
     marks
 }
+
+// The recognition index can include scripts that Words.VERSION=1 ignores.
+// Bind a mobile offset only where the normalized tokens actually agree.
+#[cfg(any(feature = "speech", test))]
+#[derive(Default)]
+struct MobileIndex {
+    words: usize,
+    spine: Vec<Value>,
+    offsets: Vec<Option<usize>>,
+}
+#[cfg(any(feature = "speech", test))]
+impl MobileIndex {
+    fn section(&mut self, lines: &[String], legacy: bool) -> Result<()> {
+        use pagehound_trial::text::words_for_index;
+        let mut plain = vec![];
+        for line in lines {
+            let spoken = words_for_index(line, legacy);
+            let local = words_for_index(line, true);
+            let same = spoken == local;
+            let start = self.words + plain.len();
+            ensure!(
+                start + local.len() < 800000 && self.offsets.len() + spoken.len() < 800000,
+                "Book too large"
+            );
+            self.offsets
+                .extend((0..spoken.len()).map(|i| same.then_some(start + i)));
+            plain.extend(local);
+        }
+        self.words += plain.len();
+        self.spine
+            .push(json!({"words":plain.len(),"sha256":digest(&plain.join(" "))}));
+        Ok(())
+    }
+}
+#[test]
+fn mobile_word_offsets_are_bound_to_normalized_text() {
+    let mut mobile = MobileIndex::default();
+    mobile
+        .section(
+            &["Café’s ONE 42".into(), "二".into(), "after".into()],
+            false,
+        )
+        .unwrap();
+    mobile.section(&["It’s 2".into()], false).unwrap();
+    assert_eq!(
+        mobile.spine[0],
+        json!({"words":4,"sha256":digest("cafe's one 42 after")})
+    );
+    assert_eq!(
+        mobile.offsets,
+        vec![Some(0), Some(1), Some(2), None, Some(3), Some(4), Some(5)]
+    );
+}
+
 #[cfg(feature = "speech")]
 pub(super) fn run(j: &Job) -> Result<&'static str> {
     use super::models::{self, Model};
@@ -166,14 +220,38 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
     let mut backup = None;
     let mut words = vec![];
     let mut loc = vec![];
+    let mut mobile = MobileIndex::default();
     for part in 0..epub.spine.len() {
-        for (para, line) in epub.paragraphs(part)?.into_iter().enumerate() {
+        let lines = epub.paragraphs(part)?;
+        mobile.section(&lines, legacy)?;
+        for (para, line) in lines.into_iter().enumerate() {
             let tokens = words_for_index(&line, legacy);
             ensure!(words.len() + tokens.len() < 800000, "Book too large");
             loc.extend(std::iter::repeat_n((part, para), tokens.len()));
             words.extend(tokens);
         }
     }
+    let ebook_generation = crate::catalog::recording(&ebook.tracks);
+    let audio_generation = crate::catalog::recording(&j.book.tracks);
+    let spine = serde_json::to_string(&mobile.spine)?;
+    let pair:i64=j.c.query_row("SELECT coalesce((SELECT rev FROM native_versions WHERE kind='pair' AND user='' AND item=?),0)",[&ebook.id],|r|r.get(0))?;
+    if j.cursor == 0 {
+        j.c.execute(
+            "INSERT OR IGNORE INTO native_maps VALUES(?,?,?,?,?)",
+            params![j.key, ebook_generation, audio_generation, spine, pair],
+        )?;
+    }
+    // Jobs checkpointed by an older worker can finish on the web, but they
+    // cannot publish an incomplete, differently indexed map to a device.
+    let compatible=j.c.prepare("SELECT 1 FROM native_maps WHERE job=? AND ebook_generation=? AND audio_generation=? AND spine=? AND pair=?")?.exists(params![j.key,ebook_generation,audio_generation,spine,pair])?;
+    if !compatible {
+        j.c.execute("DELETE FROM native_maps WHERE job=?", [&j.key])?;
+    }
+    let mut latest: i64 = j.c.query_row(
+        "SELECT coalesce(max(ms),-1) FROM native_cues WHERE job=?",
+        [&j.key],
+        |r| r.get(0),
+    )?;
     let index = matching::Index::new(&words);
     let mut last = j.c.query_row(
         "SELECT coalesce(max(last_word)+1,0) FROM windows WHERE job=?",
@@ -313,6 +391,18 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
                         "INSERT OR IGNORE INTO cues VALUES(?,?,?,?)",
                         params![j.key, ms + i64::from(at), part as i64, para as i64],
                     )?;
+                    let stamp = ms + i64::from(at);
+                    if compatible
+                        && stamp > latest
+                        && stamp < (j.book.duration() * 1000.) as i64
+                        && let Some(word) = mobile.offsets[n]
+                    {
+                        tx.execute(
+                            "INSERT INTO native_cues VALUES(?,?,?,?,?)",
+                            params![j.key, stamp, word as i64, part as i64, para as i64],
+                        )?;
+                        latest = stamp;
+                    }
                     last = n + 1;
                 }
                 tx.commit()?;
@@ -321,7 +411,16 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
         }
         offset += t.secs;
     }
-    quality(j.c, &j.key, offset, words.len())
+    let status = quality(j.c, &j.key, offset, words.len())?;
+    let count: i64 = j.c.query_row(
+        "SELECT count(*) FROM native_cues WHERE job=?",
+        [&j.key],
+        |r| r.get(0),
+    )?;
+    if status != "ready" || count * 10 < (words.len() as i64) * 4 {
+        j.c.execute("DELETE FROM native_maps WHERE job=?", [&j.key])?;
+    }
+    Ok(status)
 }
 #[cfg(any(feature = "speech", test))]
 fn quality(c: &Connection, key: &str, offset: f64, word_count: usize) -> Result<&'static str> {
