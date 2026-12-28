@@ -139,6 +139,7 @@ fn apply(c: &Connection, u: &User, v: &Local) -> Api<bool> {
         if !conflict && v.updated_at <= now() + CLOCK_SKEW_MS && v.updated_at > prev {
             match save(c, u, &b, seconds, revision) {
                 Ok(next) => {
+                    web::native::external(c, u, &b, revision, next)?;
                     c.execute("UPDATE downloads SET base=?,last_client_update=?,last_session=? WHERE login=? AND item=?",params![next,v.updated_at,session,u.login,b.id])?;
                     applied = true;
                 }
@@ -148,6 +149,9 @@ fn apply(c: &Connection, u: &User, v: &Local) -> Api<bool> {
         }
     }
     if conflict {
+        if v.updated_at<=now()+CLOCK_SKEW_MS && !c.prepare("SELECT 1 FROM offline_updates WHERE session=? AND user=? AND item=? AND updated>=?")?.exists(params![session,u.id,b.id,v.updated_at])?{
+            web::native::hold(c,u,&b,seconds,&format!("offline:{session}"))?;
+        }
         c.execute(
             "UPDATE offline_sessions SET held=1 WHERE user=? AND item=? AND session=?",
             params![u.id, b.id, session],

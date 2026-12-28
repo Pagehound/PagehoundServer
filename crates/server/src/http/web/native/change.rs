@@ -128,6 +128,7 @@ fn edit(c: &Connection, u: &User, b: &Book, f: &Value, kind: &str, base: i64) ->
             };
             Ok(json!({"revision":rev(c,"marks",&u.id,&b.id)?,"bookmark":key}))
         }
+        "place" | "import" | "resolve" => positions::apply(c, u, b, f, kind, base),
         "analysis" => analysis(c, u, b, f, base),
         "follow" => {
             let m = other(c, u, b)?;
@@ -144,6 +145,10 @@ fn edit(c: &Connection, u: &User, b: &Book, f: &Value, kind: &str, base: i64) ->
                 )?;
             }
             c.execute("INSERT INTO native_follow VALUES(?,?,?,?) ON CONFLICT(user,ebook,audio) DO UPDATE SET mode=excluded.mode",params![u.id,e.id,a.id,mode])?;
+            c.execute(
+                "DELETE FROM native_tie WHERE user=? AND ebook=? AND audio=?",
+                params![u.id, e.id, a.id],
+            )?;
             let revision = catalog::follow(c, u, e, a)?.1;
             Ok(json!({"revision":revision,"otherRevision":revision}))
         }
@@ -166,6 +171,24 @@ pub(super) fn coordinates(b: &Book, f: &Value) -> Api<(f64, i64, i64, String)> {
         || b.kind == "epub" && (!f["spine"].is_i64() || !f["paragraph"].is_i64())
     {
         return Err(BAD);
+    }
+    if f["anchor"].get("generation").is_some() && f["anchor"]["generation"] != f["generation"] {
+        return Err(CONFLICT);
+    }
+    if b.kind == "audio"
+        && let Some(index) = f["anchor"].get("track")
+    {
+        let i = index.as_u64().ok_or(BAD)? as usize;
+        let track = b.tracks.get(i).ok_or(CONFLICT)?;
+        let offset = f["anchor"]["offset"].as_f64().ok_or(BAD)?;
+        let start: f64 = b.tracks[..i].iter().map(|t| t.secs).sum();
+        if track.digest != f["anchor"]["sha256"]
+            || offset < 0.
+            || offset > track.secs + 0.001
+            || (sec - start - offset).abs() > 0.001
+        {
+            return Err(CONFLICT);
+        }
     }
     Ok((sec.min(b.duration()), spine, para, anchor))
 }

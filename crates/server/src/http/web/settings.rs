@@ -106,7 +106,9 @@ pub(super) fn appearance(c: &Connection, u: &User, key: &str) -> Api<Markup> {
             @if install(c,u)?{a.line href="/themes"{"Install a theme"}}
             h2{"Reading and listening"}
             label{"When switching formats"(select("follow",&follow))}
-            p.muted{"Keep together opens the latest matched passage. Each edition keeps its own saved place until you read or play."}
+            p.muted{"Keep together follows verified passages. Independent places stay separate."}
+            (field("finishRevision",&native::finish_revision(c,u)?.to_string()))
+            label.line{input type="checkbox" name="markRead" checked[c.prepare("SELECT 1 FROM native_finish WHERE user=? AND mark")?.exists([&u.id])?];"Mark the ebook as read when I finish listening"}
             label.line{input type="checkbox" name="highlight" checked[highlight];"Mark the narrated paragraph"}
             button.primary{"Save preferences"}
         }},
@@ -294,6 +296,10 @@ pub(super) async fn update(
             return Ok("saved".to_owned())
         }
         if page=="personal"{
+            if let Some(base)=f.get("finishRevision"){
+                if base.parse::<i64>().map_err(|_|BAD)?!=native::finish_revision(c,u)?{return Err(CONFLICT)}
+                c.execute("INSERT INTO native_finish VALUES(?,?) ON CONFLICT(user) DO UPDATE SET mark=excluded.mark WHERE mark<>excluded.mark",params![u.id,get("markRead")=="on"])?;
+            }
             c.execute("INSERT OR REPLACE INTO preferences VALUES(?,?,?,?,?)",params![u.id,pick("mode")?,theme,pick("follow")?,get("highlight")=="on"])?;
             return Ok("/settings?notice=saved".to_owned())
         }

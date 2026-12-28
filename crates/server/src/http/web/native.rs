@@ -5,6 +5,10 @@ use crate::catalog::recording;
 mod catalog;
 mod change;
 mod maps;
+mod positions;
+pub(super) use catalog::follow;
+pub(super) use positions::{blocked, resolve};
+pub(in crate::http) use positions::{external, hold};
 pub(in crate::http) fn routes() -> Router<App> {
     Router::new()
         .route("/v1/info", get(info))
@@ -46,6 +50,7 @@ pub(in crate::http) fn init(c: &mut Connection) -> rusqlite::Result<()> {
             "(SELECT user FROM marks WHERE id=$.id)",
             "(SELECT item FROM marks WHERE id=$.id)",
         ),
+        ("native_migration", "migration", "$.user", "$.ebook|$.audio"),
         ("native_held", "held", "$.user", "$.item"),
         ("pairs", "pair", "''", "$.ebook|$.audio"),
         ("work", "analysis", "''", "$.item|$.ebook"),
@@ -118,6 +123,9 @@ fn rev(c: &Connection, kind: &str, user: &str, item: &str) -> Api<i64> {
 
 fn identity(c: &Connection) -> Api<Value> {
     Ok(c.query_row("SELECT instance,generation FROM native_identity",[],|r|Ok(json!({"product":"Pagehound","version":1,"instance":r.get::<_,String>(0)?,"generation":r.get::<_,i64>(1)?})))?)
+}
+pub(super) fn finish_revision(c: &Connection, u: &User) -> Api<i64> {
+    rev(c, "finish", &u.id, "")
 }
 fn account_info(c: &Connection, u: &User) -> Api<Value> {
     let p = rights(c, u)?;

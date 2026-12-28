@@ -1,0 +1,428 @@
+//! All callers already own the SQLite writer. Never turn a derived position
+//! into a direct observation, or a comparison/import into playback history.
+use super::*;
+use catalog::{current, pair};
+use change::{check, coordinates};
+
+fn set(c: &Connection, u: &User, b: &Book, target: &Value, history: bool) -> Api<i64> {
+    let before = current(c, u, b)?;
+    let base = before["revision"].as_i64().ok_or(CONFLICT)?;
+    if ["seconds", "spine", "paragraph", "finished", "anchor"]
+        .iter()
+        .all(|field| before[*field] == target[*field])
+    {
+        return Ok(base);
+    }
+    let next = base + 1;
+    let at = now();
+    let finished = target["finished"].as_bool().ok_or(BAD)?;
+    if b.kind == "audio" {
+        let sec = normalized(target["seconds"].as_f64().ok_or(BAD)?, b.duration())?;
+        c.execute("INSERT INTO places(user,item,seconds,revision,started,updated,finished,finished_at) VALUES(?1,?2,?3,?4,?5,?5,?6,?7)
+            ON CONFLICT(user,item) DO UPDATE SET seconds=excluded.seconds,revision=excluded.revision,updated=excluded.updated,
+            finished=excluded.finished,finished_at=excluded.finished_at,hidden=0",
+            params![u.id,b.id,sec,next,at,finished,finished.then_some(at)])?;
+        if history {
+            c.execute(
+                "INSERT INTO events(user,item,revision,seconds,updated) VALUES(?,?,?,?,?)",
+                params![u.id, b.id, next, sec, at],
+            )?;
+        }
+    } else {
+        let spine = target["spine"].as_i64().ok_or(BAD)?;
+        let para = target["paragraph"].as_i64().ok_or(BAD)?;
+        c.execute("INSERT INTO reading VALUES(?,?,?,?,?,?,?) ON CONFLICT(user,item) DO UPDATE SET spine=excluded.spine,paragraph=excluded.paragraph,
+            revision=excluded.revision,updated=excluded.updated,finished=excluded.finished",params![u.id,b.id,spine,para,next,at,finished])?;
+    }
+    c.execute("INSERT INTO native_anchor VALUES(?,?,?,?) ON CONFLICT(user,item) DO UPDATE SET revision=excluded.revision,anchor=excluded.anchor",params![u.id,b.id,next,target["anchor"].to_string()])?;
+    Ok(next)
+}
+
+fn migration(c: &Connection, u: &User, b: &Book, m: &Book, f: &Value, revision: i64) -> Api<()> {
+    let (e, a) = pair(b, m);
+    check(
+        f["pairRevision"].as_i64().ok_or(CONFLICT)?,
+        rev(c, "pair", "", &b.id)?,
+    )?;
+    let pair = rev(c, "pair", "", &e.id)?;
+    if f["hold"] == true {
+        if c.execute(
+            "INSERT OR IGNORE INTO native_migration VALUES(?,?,?,?,?,?)",
+            params![u.id, e.id, a.id, b.id, revision, pair],
+        )? != 1
+        {
+            return Err(CONFLICT);
+        }
+    } else if let Some((first, version, joined)) = c
+        .query_row(
+            "SELECT first,revision,pair FROM native_migration WHERE user=? AND ebook=? AND audio=?",
+            params![u.id, e.id, a.id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    {
+        if first != m.id
+            || (f["action"] != "replace" && version != place(c, u, m)?.revision)
+            || joined != pair
+        {
+            return Err(CONFLICT);
+        }
+        c.execute(
+            "DELETE FROM native_migration WHERE user=? AND ebook=? AND audio=?",
+            params![u.id, e.id, a.id],
+        )?;
+    }
+    c.execute(
+        "DELETE FROM native_tie WHERE user=? AND ebook=? AND audio=?",
+        params![u.id, e.id, a.id],
+    )?;
+    Ok(())
+}
+
+pub(super) fn apply(
+    c: &Connection,
+    u: &User,
+    b: &Book,
+    f: &Value,
+    kind: &str,
+    base: i64,
+) -> Api<Value> {
+    let old = current(c, u, b)?;
+    check(base, old["revision"].as_i64().ok_or(CONFLICT)?)?;
+    if kind == "resolve" {
+        resolve(
+            c,
+            u,
+            b,
+            base,
+            f["held"].as_str().ok_or(BAD)?,
+            f["choice"].as_str().ok_or(BAD)?,
+        )?;
+        return Ok(json!({"revision":place(c,u,b)?.revision,"place":current(c,u,b)?}));
+    }
+    let action = f["action"].as_str().unwrap_or_default();
+    let import = kind == "import";
+    if import && action == "release" {
+        let m = other(c, u, b)?.ok_or(CONFLICT)?;
+        let (e, a) = pair(b, &m);
+        check(
+            f["pairRevision"].as_i64().ok_or(CONFLICT)?,
+            rev(c, "pair", "", &b.id)?,
+        )?;
+        check(
+            f["otherBase"].as_i64().ok_or(CONFLICT)?,
+            place(c, u, &m)?.revision,
+        )?;
+        if f["otherGeneration"] != recording(&m.tracks) {
+            return Err(CONFLICT);
+        }
+        c.execute(
+            "DELETE FROM native_migration WHERE user=? AND ebook=? AND audio=? AND first=?",
+            params![u.id, e.id, a.id, m.id],
+        )?;
+        return Ok(json!({"revision":base,"place":old}));
+    }
+    if (import || kind == "place") && f.get("pairRevision").is_some() {
+        check(
+            f["pairRevision"].as_i64().ok_or(CONFLICT)?,
+            rev(c, "pair", "", &b.id)?,
+        )?;
+    }
+    if import && action == "replace" {
+        if f["confirmed"] != true {
+            return Err(CONFLICT);
+        }
+        if let Some(m) = other(c, u, b)? {
+            check(
+                f["otherBase"].as_i64().ok_or(CONFLICT)?,
+                place(c, u, &m)?.revision,
+            )?;
+            if f["otherGeneration"] != recording(&m.tracks) {
+                return Err(CONFLICT);
+            }
+        }
+    } else if import && base != 0 {
+        return Err(CONFLICT);
+    }
+    let (sec, spine, para, anchor) = coordinates(b, f)?;
+    let finished = f["finished"].as_bool().unwrap_or(false);
+    let mut target = json!({"seconds":sec,"spine":spine,"paragraph":para,"finished":finished,"anchor":serde_json::from_str::<Value>(&anchor).map_err(|_|BAD)?});
+    let explicit = matches!(action, "finish" | "reset") && !import;
+    if explicit {
+        mark(&mut target, b, action == "finish");
+    }
+    let revision = set(c, u, b, &target, !import)?;
+    let mut result = json!({"revision":revision,"place":current(c,u,b)?});
+    if let Some(m) = other(c, u, b)? {
+        let before = current(c, u, &m)?;
+        let prior = before["revision"].as_i64().ok_or(CONFLICT)?;
+        let (e, a) = pair(b, &m);
+        if import {
+            migration(c, u, b, &m, f, revision)?;
+        } else {
+            check(
+                f["pairRevision"].as_i64().ok_or(CONFLICT)?,
+                rev(c, "pair", "", &b.id)?,
+            )?;
+            check(f["otherBase"].as_i64().ok_or(CONFLICT)?, prior)?;
+            if explicit {
+                if blocked(c, u, e, a)? {
+                    return Err(CONFLICT);
+                }
+                let mut next = before.clone();
+                mark(&mut next, &m, action == "finish");
+                set(c, u, &m, &next, false)?;
+                c.execute(
+                    "DELETE FROM native_tie WHERE user=? AND ebook=? AND audio=?",
+                    params![u.id, e.id, a.id],
+                )?;
+            } else if action == "undo" {
+                if blocked(c, u, e, a)? {
+                    return Err(CONFLICT);
+                }
+                if let Some(data)=c.query_row("SELECT before FROM native_previous WHERE user=? AND item=? AND revision=? AND other=? AND other_revision=?",
+                    params![u.id,b.id,base,m.id,prior],|r|r.get::<_,String>(0)).optional()?{
+                    set(c,u,&m,&serde_json::from_str(&data).map_err(|_|CONFLICT)?,false)?;
+                }
+                c.execute(
+                    "DELETE FROM native_previous WHERE user=? AND item=?",
+                    params![u.id, b.id],
+                )?;
+            } else if revision != base {
+                propagate(c, u, b, &m, base, Some(f))?;
+            }
+            let after = place(c, u, &m)?.revision;
+            if after != prior {
+                result["otherRevision"] = json!(after);
+                result["otherPlace"] = current(c, u, &m)?;
+                if action != "undo" {
+                    c.execute(
+                        "INSERT OR REPLACE INTO native_previous VALUES(?,?,?,?,?,?)",
+                        params![u.id, b.id, revision, m.id, after, before.to_string()],
+                    )?;
+                }
+            }
+        }
+    } else if f["hold"] == true || f["consent"] == true {
+        return Err(CONFLICT);
+    }
+    Ok(result)
+}
+
+fn mark(target: &mut Value, b: &Book, finished: bool) {
+    target["finished"] = json!(finished);
+    if !finished {
+        target["spine"] = json!(0);
+        target["paragraph"] = json!(0);
+        target["seconds"] = json!(0.);
+        target["anchor"] = json!({"reset":true,"generation":recording(&b.tracks)});
+    } else if b.kind == "audio" {
+        target["seconds"] = json!(b.duration());
+        target["anchor"] = Value::Null;
+    }
+}
+
+pub(in crate::http::web) fn blocked(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<bool> {
+    Ok(c.prepare("SELECT 1 FROM native_migration WHERE user=?1 AND ebook=?2 AND audio=?3 UNION ALL SELECT 1 FROM native_held WHERE user=?1 AND item=?3")?.exists(params![u.id,e.id,a.id])?)
+}
+
+fn propagate(
+    c: &Connection,
+    u: &User,
+    b: &Book,
+    m: &Book,
+    base: i64,
+    request: Option<&Value>,
+) -> Api<()> {
+    let (e, a) = pair(b, m);
+    let (mode, follow_revision) = catalog::follow(c, u, e, a)?;
+    let consent = request.is_some_and(|f| f["consent"] == true);
+    if blocked(c, u, e, a)? || !u.download {
+        return if consent { Err(CONFLICT) } else { Ok(()) };
+    }
+    let source = current(c, u, b)?;
+    let mut target = current(c, u, m)?;
+    let other_rev = target["revision"].as_i64().ok_or(CONFLICT)?;
+    let id = catalog::map_id(c, e, a)?;
+    if let Some(f) = request {
+        let expected = f["mapId"].as_str().filter(|s| !s.is_empty());
+        if expected != id.as_deref() || Some(follow_revision) != f["followRevision"].as_i64() {
+            return Err(CONFLICT);
+        }
+    }
+    let (reading, listening) = if b.kind == "audio" {
+        (other_rev, base)
+    } else {
+        (base, other_rev)
+    };
+    let pair_rev = rev(c, "pair", "", &e.id)?;
+    // Repeated moves of the same source through an unmatched passage are
+    // safe only while the destination is still exactly where the tie left it.
+    let tied=c.prepare("SELECT 1 FROM native_tie WHERE user=?1 AND ebook=?2 AND audio=?3 AND map=?4 AND pair=?5
+         AND ((?6 AND reading=?7 AND listening<=?8) OR (NOT ?6 AND listening=?8 AND reading<=?7))")?
+         .exists(params![u.id,e.id,a.id,id,pair_rev,b.kind=="audio",reading,listening])?;
+    if target["finished"] == true || (!tied && other_rev != 0 && !consent) {
+        return Ok(());
+    }
+    if source["finished"] == true {
+        let mark_read = c
+            .prepare("SELECT 1 FROM native_finish WHERE user=? AND mark")?
+            .exists([&u.id])?;
+        if (b.kind == "audio" && mark_read && (tied || other_rev == 0))
+            || (b.kind == "epub" && mode == "together" && id.is_some())
+        {
+            mark(&mut target, m, true);
+            set(c, u, m, &target, false)?;
+        }
+        return Ok(());
+    }
+    if mode == "apart" || mode == "ask" && !consent {
+        return Ok(());
+    }
+    let Some(id) = id else { return Ok(()) };
+    if a.duration() <= 15. {
+        return Ok(());
+    }
+    if b.kind == "audio" {
+        let ms = (source["seconds"].as_f64().ok_or(BAD)? * 1000.).round() as i64;
+        // Never interpolate across a gap, a silent preface or closing credits.
+        let Some((at,word,part,para))=c.query_row("SELECT ms,word,spine,para FROM native_cues WHERE job=? AND ms<=? ORDER BY ms DESC LIMIT 1",params![id,ms],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).optional()? else{return Ok(())};
+        if at != ms
+            && !c
+                .prepare("SELECT 1 FROM native_cues WHERE job=? AND ms>? AND ms<=? AND word<=?")?
+                .exists(params![id, at, at + 5000, word + 12])?
+        {
+            return Ok(());
+        }
+        target["spine"] = json!(part);
+        target["paragraph"] = json!(para);
+        target["anchor"] = json!({"word":word,"version":1,"generation":recording(&e.tracks)});
+    } else {
+        let part = source["spine"].as_i64().ok_or(BAD)?;
+        let at = if let Some(word) = source["anchor"]["word"].as_i64() {
+            if source["anchor"].get("version").is_some() && source["anchor"]["version"] != 1 {
+                return Ok(());
+            }
+            c.query_row(
+                "SELECT ms FROM native_cues WHERE job=? AND spine=? AND word=?",
+                params![id, part, word],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        } else if request.is_none() {
+            c.query_row("SELECT ms FROM native_cues WHERE job=? AND spine=? AND para=? ORDER BY word LIMIT 1",params![id,part,source["paragraph"].as_i64()],|r|r.get::<_,i64>(0)).optional()?
+        } else {
+            None
+        };
+        let Some(at) = at else { return Ok(()) };
+        let sec = at as f64 / 1000.;
+        if a.duration() - sec < 15. {
+            return Ok(());
+        }
+        target["seconds"] = json!(sec);
+        target["anchor"] = Value::Null;
+    }
+    set(c, u, m, &target, false)?;
+    c.execute(
+        "INSERT OR REPLACE INTO native_tie VALUES(?,?,?,?,?,?,?)",
+        params![
+            u.id,
+            e.id,
+            a.id,
+            place(c, u, e)?.revision,
+            place(c, u, a)?.revision,
+            id,
+            pair_rev
+        ],
+    )?;
+    Ok(())
+}
+
+// Called only after acceptance under the original web/player base revision.
+pub(in crate::http) fn external(
+    c: &Connection,
+    u: &User,
+    b: &Book,
+    base: i64,
+    next: i64,
+) -> Api<()> {
+    if next == base {
+        return Ok(());
+    }
+    if b.kind == "audio" {
+        let p = place(c, u, b)?;
+        if p.seconds >= b.duration() || (b.duration() > 15. && b.duration() - p.seconds <= 10.) {
+            c.execute("UPDATE places SET finished=1,finished_at=coalesce(finished_at,?) WHERE user=? AND item=?",params![now(),u.id,b.id])?;
+        }
+    }
+    if let Some(m) = other(c, u, b)? {
+        propagate(c, u, b, &m, base, None)?;
+    }
+    Ok(())
+}
+pub(in crate::http) fn hold(
+    c: &Connection,
+    u: &User,
+    b: &Book,
+    seconds: f64,
+    source: &str,
+) -> Api<()> {
+    let p = place(c, u, b)?;
+    if (p.seconds - seconds).abs() < 0.001 {
+        return Ok(());
+    }
+    c.execute("INSERT OR IGNORE INTO native_held SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE NOT EXISTS(SELECT 1 FROM native_resolved WHERE user=?2 AND item=?3 AND source=?7)",
+        params![id(),u.id,b.id,seconds,now(),p.revision,source])?;
+    Ok(())
+}
+pub(in crate::http::web) fn resolve(
+    c: &Connection,
+    u: &User,
+    b: &Book,
+    base: i64,
+    key: &str,
+    choice: &str,
+) -> Api<()> {
+    check(base, place(c, u, b)?.revision)?;
+    let (seconds, source) = c
+        .query_row(
+            "SELECT seconds,source FROM native_held WHERE id=? AND user=? AND item=?",
+            params![key, u.id, b.id],
+            |r| Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .ok_or(CONFLICT)?;
+    match choice {
+        "keep" => (),
+        "accept" => {
+            // Resolving a split chooses only this recording. Do not let a
+            // subsequent packet reactivate the previous cross-format tie.
+            c.execute(
+                "DELETE FROM native_tie WHERE user=? AND audio=?",
+                params![u.id, b.id],
+            )?;
+            let end =
+                seconds >= b.duration() || b.duration() > 15. && b.duration() - seconds <= 10.;
+            set(
+                c,
+                u,
+                b,
+                &json!({"seconds":seconds,"spine":0,"paragraph":0,"finished":end,"anchor":null}),
+                true,
+            )?;
+        }
+        _ => return Err(BAD),
+    }
+    c.execute(
+        "INSERT INTO native_resolved VALUES(?,?,?)",
+        params![u.id, b.id, source],
+    )?;
+    c.execute("DELETE FROM native_held WHERE id=?", [key])?;
+    Ok(())
+}

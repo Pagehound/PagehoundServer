@@ -416,8 +416,12 @@ pub(super) async fn sync(
                     ],
                 )?;
                 let Some(next) = next else {
+                    if !ambiguous && !same {
+                        web::native::hold(c,u,&b,seconds,&format!("live:{ticket}"))?;
+                    }
                     return Ok(false);
                 };
+                web::native::external(c,u,&b,base,next)?;
                 offline::observe(c, u, &item, next)?;
                 if next != base {
                     // Only this device's own move can advance an existing

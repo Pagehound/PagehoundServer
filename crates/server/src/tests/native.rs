@@ -409,3 +409,238 @@ async fn native_map_tracks_access_gaps_and_pair_versions() {
     .unwrap();
     get(&p.app, url, &p.token, 409).await;
 }
+impl Pair {
+    async fn mode(&mut self, mode: &str) {
+        let req = Self::op(
+            &self.e,
+            "follow",
+            self.e["followRevision"].as_i64().unwrap(),
+            json!({"mode":mode}),
+        );
+        self.send(&req, 200).await;
+        self.refresh().await;
+    }
+    async fn refresh(&mut self) {
+        self.e = self.item(&self.e).await;
+        self.a = self.item(&self.a).await;
+    }
+    fn movement(&self, audio: bool, mut data: Value) -> Value {
+        let (item, m) = if audio {
+            (&self.a, &self.e)
+        } else {
+            (&self.e, &self.a)
+        };
+        data["otherBase"] = m["place"]["revision"].clone();
+        data["mapId"] = item["mapId"].clone();
+        data["followRevision"] = item["followRevision"].clone();
+        Self::op(
+            item,
+            "place",
+            item["place"]["revision"].as_i64().unwrap(),
+            data,
+        )
+    }
+    async fn player(&self) -> String {
+        let id = play(&self.app, self.a["id"].as_str().unwrap(), &self.token).await;
+        format!("/api/session/{}/sync", id["id"].as_str().unwrap())
+    }
+    async fn sync(&self, path: &str, sec: f64, status: u16) {
+        call(
+            &self.app,
+            "POST",
+            path,
+            &self.token,
+            json!({"currentTime":sec}),
+            status,
+        )
+        .await;
+    }
+}
+#[tokio::test]
+async fn native_prologue_follows_one_verified_move_and_preserves_independent_places() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    p.mode("together").await;
+    let page = p.movement(
+        false,
+        json!({"spine":0,"paragraph":1,"anchor":{"word":1,"version":1}}),
+    );
+    let ack = p.send(&page, 200).await;
+    assert_eq!(ack["otherPlace"]["seconds"], 1.);
+    assert_eq!(p.send(&page, 200).await, ack);
+    let live = p.player().await;
+    p.sync(&live, 2., 200).await;
+    p.refresh().await;
+    assert_eq!(p.e["place"]["anchor"]["word"], 2);
+    let page = p.movement(false, json!({"spine":0,"paragraph":3,"anchor":{"word":3}}));
+    p.send(&page, 200).await;
+    p.sync(&live, 1.5, 409).await;
+    p.refresh().await;
+    assert_eq!(p.a["place"]["seconds"], 3.);
+    assert_eq!(p.a["held"].as_array().unwrap().len(), 1);
+    let candidate = p.a["held"][0].clone();
+    let stale = Pair::op(
+        &p.a,
+        "resolve",
+        1,
+        json!({"held":candidate["id"],"choice":"accept"}),
+    );
+    p.send(&stale, 409).await;
+    let resolve = Pair::op(
+        &p.a,
+        "resolve",
+        3,
+        json!({"held":candidate["id"],"choice":"accept"}),
+    );
+    let receipt = p.send(&resolve, 200).await;
+    assert_eq!(receipt, p.send(&resolve, 200).await);
+    p.sync(&live, 1.5, 409).await;
+    p.refresh().await;
+    assert_eq!(p.a["held"], json!([]));
+    assert_eq!(p.a["place"]["seconds"], 1.5);
+    assert_eq!(p.e["place"]["anchor"]["word"], 3);
+    let newer = p.player().await;
+    p.sync(&newer, 2., 200).await;
+    assert_eq!(p.item(&p.e).await["place"]["anchor"]["word"], 3);
+}
+#[tokio::test]
+async fn native_gaps_consent_boundary_marks_and_undo() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    let direct = p.movement(true, json!({"seconds":1.}));
+    p.send(&direct, 200).await;
+    p.refresh().await;
+    assert_eq!(p.e["place"]["revision"], 0);
+    let gap = p.movement(true, json!({"seconds":21.0,"consent":true}));
+    p.send(&gap, 200).await;
+    p.refresh().await;
+    assert_eq!(p.e["place"]["revision"], 0);
+    let spoken = p.movement(true, json!({"seconds":2.,"consent":true}));
+    let receipt = p.send(&spoken, 200).await;
+    assert_eq!(receipt["otherPlace"]["anchor"]["word"], 2);
+    p.refresh().await;
+    let stale = p.movement(true, json!({"seconds":3.,"consent":true}));
+    p.mode("together").await;
+    p.send(&stale, 409).await;
+    let near_end = p.movement(false, json!({"spine":0,"paragraph":7,"anchor":{"word":80}}));
+    p.send(&near_end, 200).await;
+    p.refresh().await;
+    assert_eq!(p.a["place"]["seconds"], 2.);
+    let mark = p.movement(
+        false,
+        json!({"spine":0,"paragraph":7,"finished":true,"action":"finish"}),
+    );
+    p.send(&mark, 200).await;
+    p.refresh().await;
+    assert_eq!(p.a["place"]["finished"], true);
+    let undo = p.movement(
+        false,
+        json!({"spine":0,"paragraph":7,"anchor":{"word":80},"finished":false,"action":"undo"}),
+    );
+    p.send(&undo, 200).await;
+    p.refresh().await;
+    assert_eq!(p.a["place"]["finished"], false);
+    assert_eq!(p.a["place"]["seconds"], 2.);
+    let reset = p.movement(true, json!({"seconds":0.0,"action":"reset"}));
+    p.send(&reset, 200).await;
+    assert_eq!(p.item(&p.e).await["place"]["anchor"]["reset"], true);
+}
+#[tokio::test]
+async fn native_import_hold_is_restartable_and_never_logs_playback() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    p.mode("together").await;
+    let first = Pair::op(&p.a, "import", 0, json!({"seconds":2.0,"hold":true}));
+    let saved = p.send(&first, 200).await;
+    p.app = http::router(p.store.clone()).unwrap();
+    assert_eq!(p.send(&first, 200).await, saved);
+    p.refresh().await;
+    assert_eq!(p.e["migrationHeld"], true);
+    assert_eq!(p.e["place"]["revision"], 0);
+    let mut second = Pair::op(
+        &p.e,
+        "import",
+        0,
+        json!({"spine":0,"paragraph":3,"anchor":{"word":3},"hold":false}),
+    );
+    second["pairRevision"] = json!(7);
+    p.send(&second, 409).await;
+    assert_eq!(p.item(&p.a).await["migrationHeld"], true);
+    second["pairRevision"] = p.e["pairRevision"].clone();
+    p.send(&second, 200).await;
+    p.refresh().await;
+    assert_eq!(p.e["migrationHeld"], false);
+    assert_eq!(p.a["place"]["seconds"], 2.);
+    assert_eq!(p.e["place"]["anchor"]["word"], 3);
+    assert_eq!(
+        p.store
+            .connect()
+            .unwrap()
+            .query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+#[tokio::test]
+async fn native_listener_finish_respects_account_and_independent_page() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    let live = p.player().await;
+    let end = p.a["tracks"][0]["seconds"].as_f64().unwrap();
+    p.sync(&live, end, 200).await;
+    p.refresh().await;
+    assert_eq!(p.a["place"]["finished"], true);
+    assert_eq!(p.e["place"]["finished"], false);
+    let profile = get(&p.app, "/v1/me", &p.token, 200).await;
+    let setting = json!({"kind":"finishPreference","id":storage::id(),"item":profile["userId"],"base":0,"markRead":true});
+    p.send(&setting, 200).await;
+    p.sync(&live, 1., 200).await;
+    p.sync(&p.player().await, end, 200).await;
+    p.refresh().await;
+    assert_eq!(p.e["place"]["finished"], true);
+    let independent = p.movement(false, json!({"spine":0,"paragraph":3,"anchor":{"word":3}}));
+    p.send(&independent, 200).await;
+    p.sync(&p.player().await, 2., 200).await;
+    p.sync(&p.player().await, end, 200).await;
+    assert_eq!(p.item(&p.e).await["place"]["finished"], false);
+}
+
+#[tokio::test]
+async fn interrupted_import_needs_current_revisions_to_replace_or_release() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    p.mode("together").await;
+    let first = Pair::op(
+        &p.e,
+        "import",
+        0,
+        json!({"spine":0,"paragraph":1,"anchor":{"word":1},"hold":true}),
+    );
+    p.send(&first, 200).await;
+    p.sync(&p.player().await, 2., 200).await;
+    p.refresh().await;
+    assert_eq!(p.e["place"]["anchor"]["word"], 1);
+    let second = Pair::op(&p.a, "import", 0, json!({"seconds":3.,"hold":false}));
+    p.send(&second, 409).await;
+    assert_eq!(p.item(&p.e).await["migrationHeld"], true);
+    let mut release = Pair::op(
+        &p.a,
+        "import",
+        1,
+        json!({"action":"release","otherBase":0,"otherGeneration":p.e["generation"]}),
+    );
+    p.send(&release, 409).await;
+    release["otherBase"] = json!(1);
+    assert_eq!(p.send(&release, 200).await["place"]["seconds"], 2.);
+    assert_eq!(p.item(&p.e).await["migrationHeld"], false);
+    let mut replace = Pair::op(
+        &p.a,
+        "import",
+        1,
+        json!({"action":"replace","seconds":3.0,"otherBase":1,"otherGeneration":p.e["generation"]}),
+    );
+    p.send(&replace, 409).await;
+    replace["confirmed"] = json!(true);
+    assert_eq!(p.send(&replace, 200).await["place"]["seconds"], 3.);
+    assert_eq!(p.item(&p.e).await["place"]["anchor"]["word"], 1);
+}

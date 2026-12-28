@@ -453,6 +453,20 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
     }
     Ok(html! {
         div.row{a.back.grow href="/library"{"Library"}a.bookmark-link href="#marks" data-show-marks{svg width="18" height="20" viewBox="0 0 20 22" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"{path d="M4 2h12v18l-6-4-6 4Z"{}}"Bookmarks"}}
+        @if let Some(audio)=audio && let Some((held,seconds))=c.query_row(
+            "SELECT id,seconds FROM native_held WHERE user=? AND item=? ORDER BY updated,id LIMIT 1",
+            params![u.id,audio.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,f64>(1)?))).optional()?{
+            @let saved=place(c,u,audio)?;
+            section aria-label="Listening progress" {
+                h2{"Where should listening resume?"}
+                p.muted{"Your listening app sent a different place. Read-along syncing is paused until you choose."}
+                form.row.actions method="post" action="/web/change"{
+                    (controls(audio,&saved,key))(field("key",&held))
+                    button name="op" value="keep"{"Keep "(clock(saved.seconds))" in Pagehound"}
+                    button name="op" value="accept"{"Use "(clock(seconds))" from the app"}
+                }
+            }
+        }
         @let stars=ratings::get(c,u,b)?;
         @if finished&&stars.is_none(){(ratings::prompt(b,key))}
         section.detailbody{

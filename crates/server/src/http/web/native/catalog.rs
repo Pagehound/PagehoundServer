@@ -3,7 +3,12 @@ use super::*;
 pub(super) fn pair<'a>(b: &'a Book, m: &'a Book) -> (&'a Book, &'a Book) {
     if b.kind == "epub" { (b, m) } else { (m, b) }
 }
-pub(super) fn follow(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<(String, i64)> {
+pub(in crate::http::web) fn follow(
+    c: &Connection,
+    u: &User,
+    e: &Book,
+    a: &Book,
+) -> Api<(String, i64)> {
     let mode=c.query_row("SELECT coalesce((SELECT mode FROM native_follow WHERE user=?1 AND ebook=audio AND ebook IN (?2,?3) AND mode='apart'),(SELECT mode FROM native_follow WHERE user=?1 AND ebook=?2 AND audio=?3),(SELECT follow FROM preferences WHERE user=?1 AND ?2<>?3),'ask')",params![u.id,e.id,a.id],|r|r.get(0))?;
     let revision = rev(c, "preference", &u.id, "")?
         + rev(c, "follow", &u.id, &e.id)?
@@ -108,6 +113,16 @@ fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
         result["follow"] = json!(mode);
         result["followRevision"] = json!(revision);
         result["analysis"] = json!(job(c, e, a)?);
+        result["migrationHeld"] = json!(
+            c.prepare("SELECT 1 FROM native_migration WHERE user=? AND ebook=? AND audio=?")?
+                .exists(params![u.id, e.id, a.id])?
+        );
+        if b.kind == "epub" {
+            result["listeningHeld"] = json!(
+                c.prepare("SELECT 1 FROM native_held WHERE user=? AND item=?")?
+                    .exists(params![u.id, a.id])?
+            );
+        }
         if u.download {
             result["mapId"] = json!(map_id(c, e, a)?);
         }
@@ -158,50 +173,86 @@ pub(super) struct Page {
 const EXPIRED: Error = Error(Code::GONE);
 
 pub(super) async fn list(State(s): State<App>, h: HeaderMap, Query(q): Query<Page>) -> Reply {
-    preview_request(&s,&h,false,move|c,u|{
-        let mut v=account_info(c,u)?;
-        let seq:i64=c.query_row("SELECT coalesce(max(seq),0) FROM native_versions WHERE user IN ('',?)",[&u.id],|r|r.get(0))?;
-        let snapshot=|n:i64|format!("{n}-{}",digest(&format!("{}/{}/{}/{n}",v["instance"],v["generation"],u.id)));
-        let since=if let Some(token)=q.since {
-            let n=token.split_once('-').and_then(|(n,_)|n.parse::<i64>().ok()).ok_or(EXPIRED)?;
-            if n>seq||snapshot(n)!=token||c.prepare("SELECT 1 FROM native_versions WHERE user IN ('',?) AND kind IN ('reset','preference') AND seq>?")?.exists(params![u.id,n])?{
+    preview_request(&s, &h, false, move |c, u| page(c, u, q)).await
+}
+fn page(c: &Connection, u: &User, q: Page) -> Reply {
+    let mut v = account_info(c, u)?;
+    let seq: i64 = c.query_row(
+        "SELECT coalesce(max(seq),0) FROM native_versions WHERE user IN ('',?)",
+        [&u.id],
+        |r| r.get(0),
+    )?;
+    let snapshot = |n: i64| {
+        format!(
+            "{n}-{}",
+            digest(&format!(
+                "{}/{}/{}/{n}",
+                v["instance"], v["generation"], u.id
+            ))
+        )
+    };
+    let since = if let Some(token) = q.since {
+        let n = token
+            .split_once('-')
+            .and_then(|(n, _)| n.parse::<i64>().ok())
+            .ok_or(EXPIRED)?;
+        if n>seq||snapshot(n)!=token||c.prepare("SELECT 1 FROM native_versions WHERE user IN ('',?) AND kind IN ('reset','preference') AND seq>?")?.exists(params![u.id,n])?{
                 return Err(EXPIRED)
             }
-            n
-        }else{-1};
-        let token=snapshot(seq);
-        let prefix=format!("{}.",digest(&format!("{token}:{since}")));
-        let after=q.cursor.as_ref().map(|cur|cur.strip_prefix(&prefix).ok_or(EXPIRED)).transpose()?.unwrap_or_default();
-        if after.is_empty() {
-            v["collections"]=json!(collections(c,u)?);
-        }
-        // Delta rows replace complete editions, including the bookmark list.
-        // Grant changes invalidate the whole snapshot, even midway through a page.
-        let mut list=c.prepare("SELECT i.id,i.active FROM items i JOIN grants g ON g.library=i.library WHERE g.user=?1 AND i.id>?2 AND i.kind IN ('epub','audio') AND
-            ((?3<0 AND i.active) OR (?3>=0 AND EXISTS(SELECT 1 FROM native_versions WHERE user IN ('',?1) AND item=i.id AND seq>?3))) ORDER BY i.id LIMIT 51")?;
-        let mut items=vec![];
-        let mut removed=vec![];
-        let mut last=String::new();
-        let mut size=v.to_string().len()+256;
-        let mut cursor=None;
-        for row in list.query_map(params![u.id,after,since],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?)))?{
-            let (key,active)=row?;
-            let row=if active{describe(c,u,&book(c,&u.id,&key)?)?}else{json!(key)};
-            size+=row.to_string().len()+1;
-            if size>8*1024*1024||items.len()+removed.len()>=50{
-                if last.is_empty(){return Err(Error(Code::PAYLOAD_TOO_LARGE))}
-                cursor=Some(format!("{prefix}{last}"));
-                break;
+        n
+    } else {
+        -1
+    };
+    let token = snapshot(seq);
+    let prefix = format!("{}.", digest(&format!("{token}:{since}")));
+    let after = q
+        .cursor
+        .as_ref()
+        .map(|cur| cur.strip_prefix(&prefix).ok_or(EXPIRED))
+        .transpose()?
+        .unwrap_or_default();
+    if after.is_empty() {
+        v["collections"] = json!(collections(c, u)?);
+    }
+    // Delta rows replace complete editions, including the bookmark list.
+    // Grant changes invalidate the whole snapshot, even midway through a page.
+    let mut list=c.prepare("SELECT i.id,i.active FROM items i JOIN grants g ON g.library=i.library WHERE g.user=?1 AND i.id>?2 AND i.kind IN ('epub','audio') AND
+            ((?3<0 AND i.active) OR (?3>=0 AND EXISTS(SELECT 1 FROM native_versions WHERE user IN ('',?1) AND seq>?3
+            AND (item=i.id OR item IN (SELECT CASE WHEN ebook=i.id THEN audio ELSE ebook END FROM joined_books WHERE user=?1 AND i.id IN (ebook,audio)))))) ORDER BY i.id LIMIT 51")?;
+    let mut items = vec![];
+    let mut removed = vec![];
+    let mut last = String::new();
+    let mut size = v.to_string().len() + 256;
+    let mut cursor = None;
+    for row in list.query_map(params![u.id, after, since], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+    })? {
+        let (key, active) = row?;
+        let row = if active {
+            describe(c, u, &book(c, &u.id, &key)?)?
+        } else {
+            json!(key)
+        };
+        size += row.to_string().len() + 1;
+        if size > 8 * 1024 * 1024 || items.len() + removed.len() >= 50 {
+            if last.is_empty() {
+                return Err(Error(Code::PAYLOAD_TOO_LARGE));
             }
-            if active {items.push(row)}else{removed.push(row)}
-            last=key;
+            cursor = Some(format!("{prefix}{last}"));
+            break;
         }
-        v["cursor"]=json!(cursor);
-        v["snapshot"]=json!(token);
-        v["items"]=Value::Array(items);
-        v["removed"]=Value::Array(removed);
-        Ok(Json(v))
-    }).await
+        if active {
+            items.push(row)
+        } else {
+            removed.push(row)
+        }
+        last = key;
+    }
+    v["cursor"] = json!(cursor);
+    v["snapshot"] = json!(token);
+    v["items"] = Value::Array(items);
+    v["removed"] = Value::Array(removed);
+    Ok(Json(v))
 }
 
 pub(super) async fn detail(State(s): State<App>, h: HeaderMap, Path(key): Path<String>) -> Reply {

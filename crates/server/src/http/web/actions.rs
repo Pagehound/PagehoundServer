@@ -120,7 +120,9 @@ pub(super) async fn position(
     }
     request(&s, raw, true, move |c, u, _| {
         let b = book(c, &u.id, &a.item)?;
-        Ok(update(c, u, &b, &a)?.to_string())
+        let next = update(c, u, &b, &a)?;
+        native::external(c, u, &b, a.base, next)?;
+        Ok(next.to_string())
     })
     .await
 }
@@ -182,6 +184,7 @@ pub(super) async fn change(
                 let b = book(c, &u.id, &a.item)?;
                 dest = format!("/book/{}", b.id);
                 match a.op.as_str() {
+                    "keep"|"accept"=>native::resolve(c,u,&b,a.base,&a.key,&a.op)?,
                     "rate" | "unrate" => {
                         let stars = if a.op=="unrate" {None} else {Some(a.stars)};
                         ratings::save(c,u,&b,stars)?;

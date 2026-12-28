@@ -45,3 +45,23 @@ CREATE TABLE IF NOT EXISTS native_held(
 CREATE TABLE IF NOT EXISTS native_preview(
  login TEXT PRIMARY KEY REFERENCES logins ON DELETE CASCADE, token TEXT UNIQUE NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS native_migration(
+ user TEXT REFERENCES users, ebook TEXT REFERENCES items, audio TEXT REFERENCES items,
+ first TEXT NOT NULL, revision INTEGER NOT NULL, pair INTEGER NOT NULL, PRIMARY KEY(user,ebook,audio)
+) STRICT;
+CREATE TABLE IF NOT EXISTS native_resolved(
+ user TEXT REFERENCES users, item TEXT REFERENCES items, source TEXT,
+ PRIMARY KEY(user,item,source)
+) STRICT;
+CREATE TABLE IF NOT EXISTS native_previous(
+ user TEXT REFERENCES users, item TEXT REFERENCES items, revision INTEGER NOT NULL,
+ other TEXT NOT NULL, other_revision INTEGER NOT NULL, before TEXT NOT NULL,
+ PRIMARY KEY(user,item)
+) STRICT;
+CREATE INDEX IF NOT EXISTS native_paragraph ON native_cues(job,spine,para,word);
+CREATE TRIGGER IF NOT EXISTS native_pair_cleanup AFTER DELETE ON pairs BEGIN
+ DELETE FROM native_tie WHERE ebook=old.ebook AND audio=old.audio;
+ DELETE FROM native_migration WHERE ebook=old.ebook AND audio=old.audio;
+ DELETE FROM native_follow WHERE ebook=old.ebook AND audio=old.audio;
+ DELETE FROM native_previous WHERE item IN (old.ebook,old.audio) OR other IN (old.ebook,old.audio);
+END;

@@ -44,7 +44,7 @@ pub(super) fn switch(
 ) -> Api<Markup> {
     let mate = other(c, u, b)?;
     let reading = b.kind == "epub";
-    let mut target = Options::default();
+    let target = Options::default();
     if let Some(m) = &mate {
         let (e, a) = if reading { (b, m) } else { (m, b) };
         let mut mp = place(c, u, m)?;
@@ -58,24 +58,18 @@ pub(super) fn switch(
             mp.updated = now();
             mp.finished = false;
         }
-        let mode = c
-            .query_row(
-                "SELECT follow FROM preferences WHERE user=?",
-                [&u.id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .unwrap_or("ask".into());
+        let (mode, _) = native::follow(c, u, e, a)?;
+        // Automatic movement has already been committed against both
+        // revisions. A browser opening a book must never advance it again.
         if let Some(id) = job(c, e, a)?
-            && mode != "apart"
+            && mode == "ask"
+            && !native::blocked(c, u, e, a)?
             && mp.updated > p.updated
             && !mp.finished
             && !p.finished
         {
             let choice = if reading {
                 if let Some((part, para)) = cue(c, &id, mp.seconds)? {
-                    target.spine = Some(part);
-                    target.paragraph = Some(para);
                     Some((
                         format!("/read/{}?spine={part}&paragraph={para}", e.id),
                         format!("Read where you listened · {}", view::clock(mp.seconds)),
@@ -84,8 +78,10 @@ pub(super) fn switch(
                 } else {
                     None
                 }
-            } else if let Some(sec) = time(c, &id, mp.spine, mp.paragraph)? {
-                target.at = Some(sec);
+            } else if let Some(sec) = time(c, &id, mp.spine, mp.paragraph)?
+                && a.duration() > 15.
+                && a.duration() - sec >= 15.
+            {
                 Some((
                     format!("/listen/{}?at={sec}", a.id),
                     format!(
@@ -100,8 +96,6 @@ pub(super) fn switch(
             };
             if let Some((url, label, different)) = choice
                 && different
-                && mode == "ask"
-                && p.revision > 0
             {
                 return Ok(html! {section.panel{
                     a.back href=(format!("/book/{}",b.id)){(b.title)}
