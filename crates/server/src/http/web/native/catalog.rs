@@ -19,12 +19,54 @@ pub(in crate::http::web) fn follow(
         };
     Ok((mode, revision))
 }
+fn job_state(state: &str) -> &str {
+    match state {
+        "ready" => "complete",
+        "mismatch" => "failed",
+        other => other,
+    }
+}
+
+pub(super) async fn activity(State(s): State<App>, h: HeaderMap) -> Reply {
+    s.request(&h, false, |c, u| {
+        let mut stmt = activity::visible_jobs(c)?;
+        let mut rows = stmt.query(params![u.id, "", rights(c, u)?.convert])?;
+        let mut jobs = vec![];
+        let at = now();
+        while let Some(row) = rows.next()? {
+            let text = |name: &str| row.get::<_, String>(name);
+            jobs.push(json!({
+                "id":text("id")?, "item":text("item")?,
+                "ebook":row.get::<_,Option<String>>("ebook")?.unwrap_or_default(),
+                "kind":text("kind")?, "state":job_state(&text("state")?),
+                "progress":row.get::<_,i64>("progress")?, "updated":row.get::<_,i64>("updated")?,
+                "expired":row.get::<_,Option<i64>>("expires")?.is_some_and(|t|t<=at)
+            }));
+        }
+        Ok(Json(json!({"jobs":jobs})))
+    })
+    .await
+}
+
+pub(super) async fn author(State(s): State<App>, h: HeaderMap, Path(id): Path<String>) -> Reply {
+    s.request(&h, false, move |c, u| {
+        let profile = directories::lookup(c, u, &id)?;
+        let portrait = if profile["imagePath"].is_string() {
+            format!("/v1/portraits/{id}")
+        } else {
+            String::new()
+        };
+        Ok(Json(json!({"id":id, "libraryId":profile["libraryId"], "name":profile["name"],
+            "description":profile["description"].as_str().unwrap_or_default(), "portrait":portrait})))
+    }).await
+}
+
 pub(super) fn job(c: &Connection, e: &Book, a: &Book) -> Api<Option<Value>> {
     let rev = rev(c, "analysis", "", &a.id)?;
     Ok(c.query_row("SELECT id,state,progress,note,cursor FROM work WHERE kind='align' AND item=? AND ebook=? ORDER BY updated DESC,rowid DESC LIMIT 1",
         params![a.id,e.id],|r|{
             let state=r.get::<_,String>(1)?;
-            let name=match state.as_str() {"ready"=>"complete","mismatch"=>"failed",other=>other};
+            let name=job_state(&state);
             let progress = r.get::<_, i64>(2)?;
             let (cause, note) = jobs::analysis_issue(&state, &r.get::<_,String>(3)?);
             Ok(json!({"id":r.get::<_,String>(0)?,"state":name,"progress":progress,
@@ -90,6 +132,28 @@ pub(super) fn current(c: &Connection, u: &User, b: &Book) -> Api<Value> {
         json!({"revision":p.revision,"seconds":p.seconds,"spine":spine,"paragraph":p.paragraph,"updated":p.updated,"finished":p.finished,"anchor":anchor}),
     )
 }
+fn text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+// Some imported catalogs store a single genre as a string.
+fn names(value: &Value) -> Vec<&str> {
+    let values = value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(value));
+    values
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .collect()
+}
+
 fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
     let mut offset = 0.;
     let path = if u.download { "files" } else { "playback" };
@@ -131,13 +195,33 @@ fn describe(c: &Connection, u: &User, b: &Book) -> Api<Value> {
         "id":b.id,"library":b.library,"kind":b.kind,"generation":recording(&b.tracks),"title":b.title,
         "author":b.author,"contributors":contributors,"aliases":aliases,"added":b.added,"cover":format!("/v1/covers/{}",b.id),
         "series":series["name"].as_str().unwrap_or_default(),"number":series["sequence"].as_str().unwrap_or_default(),
-        "description":b.info["description"].as_str().unwrap_or_default(),"genres":b.info["genres"].as_array().cloned().unwrap_or_default(),
+        "description":b.info["description"].as_str().unwrap_or_default(),"genres":names(&b.info["genres"]),
         "narrators":b.info["narrators"].as_array().cloned().unwrap_or_default(),"metadataRevision":metadata,
         "tracks":tracks,"chapters":chapters,"place":current(c,u,b)?,"held":held,
         "pair":null,"previous":null,"tied":false,"pairRevision":rev(c,"pair","",&b.id)?,"mapId":null,"analysis":null,
         "rating":ratings::get(c,u,b)?.unwrap_or_default(),"ratingRevision":rev(c,"rating",&u.id,&b.id)?,
         "bookmarks":marks(c,u,b,mr)?,"bookmarksRevision":mr,"follow":"ask","followRevision":0
     });
+    for field in [
+        "subtitle",
+        "isbn",
+        "asin",
+        "publisher",
+        "publishedYear",
+        "language",
+    ] {
+        result[field] = json!(text(&b.info[field]));
+    }
+    result["tags"] = json!(names(&b.info["tags"]));
+    result["seriesList"] = Value::Array(
+        b.info["series"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["name"].as_str().is_some_and(|v| !v.trim().is_empty()))
+            .map(|s| json!({"id":text(&s["id"]), "name":s["name"], "number":text(&s["sequence"])}))
+            .collect(),
+    );
     if b.kind == "epub" {
         let row = c
             .query_row(
@@ -250,7 +334,7 @@ fn page(c: &Connection, u: &User, q: Page) -> Reply {
         format!(
             "{n}-{}",
             digest(&format!(
-                "{}/{}/{}/{n}",
+                "catalog-2/{}/{}/{}/{n}",
                 v["instance"], v["generation"], u.id
             ))
         )

@@ -196,14 +196,18 @@ pub(super) fn editions(c: &Connection, u: &User, b: &Book, key: &str) -> Api<Mar
         }
     })
 }
-pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
-    let access = rights(c, u)?;
-    let mut st=c.prepare("SELECT w.id,w.item,w.kind,w.state,w.progress,w.note,w.processor,w.seconds,w.bitrate,w.ebook,w.cursor,w.expires
+// Browser and app must agree on visible jobs, including which pair is current.
+pub(super) fn visible_jobs(c: &Connection) -> Api<rusqlite::Statement<'_>> {
+    Ok(c.prepare("SELECT w.id,w.item,w.kind,w.state,w.progress,w.note,w.processor,w.seconds,w.bitrate,w.ebook,w.cursor,w.expires,w.updated
       FROM work w JOIN items i ON i.id=w.item JOIN grants g ON g.library=i.library AND g.user=?1 WHERE i.active=1
       AND (w.ebook IS NULL OR EXISTS(SELECT 1 FROM joined_books j WHERE j.user=?1 AND j.audio=w.item AND j.ebook=w.ebook))
       AND (?2='' OR w.id=?2)
       AND (?2!='' OR w.kind!='align' OR w.id=(SELECT x.id FROM work x WHERE x.item=w.item AND x.ebook=w.ebook AND x.kind='align' ORDER BY x.updated DESC,x.rowid DESC LIMIT 1))
-      AND (w.kind IN ('align','m4b') OR ?3) ORDER BY w.state IN ('running','requested','queued','paused') DESC,w.updated DESC LIMIT 80")?;
+      AND (w.kind IN ('align','m4b') OR ?3) ORDER BY w.state IN ('running','requested','queued','paused') DESC,w.updated DESC LIMIT 80")?)
+}
+pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
+    let access = rights(c, u)?;
+    let mut st = visible_jobs(c)?;
     let mut rows = st.query(params![u.id, q.job, access.convert])?;
     let mut jobs = vec![];
     while let Some(r) = rows.next()? {

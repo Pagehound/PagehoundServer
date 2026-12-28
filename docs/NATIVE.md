@@ -10,6 +10,8 @@ Use HTTPS and JSON. Send the access token as `Authorization: Bearer …` on each
 4. `POST /v1/refresh` accepts `refreshToken` and rotates both tokens. Serialize refreshes per login. Access tokens last an hour and the login lasts 30 days. On expiry preserve local changes and require sign-in to the same account.
 5. `GET /v1/me` returns discovery fields, `userId`, `username`, `libraries` (ID and name), `download`, `analyze`, `manage`, `metadata`, `markRead` and `finishRevision`. These fields also accompany session and catalog responses. Scope local state by server origin, instance, generation, user ID and the installation's own binding.
 
+The same responses include effective `admin`, `invite`, `upload`, `convert` and `install` flags. Only show Add reader to a non-admin with `invite`. Admins use Administration. Check the rights of the current user whenever the catalog changes. Missing optional flags on older servers mean the feature is unavailable.
+
 ## Account appearance
 
 `GET /v1/appearance` needs a normal session. It returns the account’s current choices and every installed theme. Here is a response from a server with only Paper & Ink.
@@ -50,6 +52,17 @@ The `cover`, contributor portraits and ordered `tracks[].path` are authenticated
 
 The track field `sha256` is the scanner's block digest. Hash the ASCII decimal byte count, a colon and the consecutive lowercase hexadecimal SHA-256 digests of 524288-byte blocks. The final block can be shorter. Hash the ordered track digests joined by a vertical bar to obtain the edition generation. Both outer hashes are SHA-256 encoded as lowercase hex.
 
+## Browsing the library
+
+Each edition includes `seriesList`, an ordered array of objects with string fields `id`, `name` and `number`. Group by ID and sort numeric sequences as numbers. Two series can have the same name. The original `series` and `number` describe the first entry. Use these for older servers. Editions also supply `tags` and `genres` as arrays of strings and `subtitle`, `isbn`, `asin`, `publisher`, `publishedYear` and `language` as strings. Missing text is empty. On upgrade an old snapshot or cursor returns 410 once. Fetch the full catalog and keep pending edits.
+
+Count a reciprocal pair once per group, including when only its audio edition belongs to the group. Keep both edition IDs for edits. Shared collections are read-only.
+
+- `GET /v1/authors/{id}` accepts a contributor ID. It returns `id`, `name`, `libraryId`, `description` and `portrait` as strings. Use the authenticated portrait path when present. Authors outside the current grants return 404.
+- `GET /v1/activity` returns `jobs` in website order, up to 80. Each entry has `id`, audio `item`, optional companion `ebook` (empty for conversions), `kind` (align, m4b, mp3 or opus), `state`, integer percent `progress`, `updated` in Unix milliseconds and boolean `expired`. States include requested, queued, running, paused, stopping, canceled, failed and complete. A mismatch appears as failed. Use the current catalog job ID and revision for analysis changes. Refresh Activity separately from catalog deltas.
+
+Both endpoints require a normal session. Older servers return 404.
+
 ## Sending changes
 
 Send one operation at a time to `POST /v1/change`. The operation ID is a new UUID. Persist the full payload before sending it. If the response is lost, replay the same operation with the same ID. Pagehound commits a successful write and its receipt together. Reusing a successful ID with a different payload returns HTTP 409.
@@ -68,6 +81,8 @@ Send one operation at a time to `POST /v1/change`. The operation ID is a new UUI
 }
 ```
 
+When the account response has `bookmarkNotes: true`, use `bookmarkNote`, `removeBookmark` and `restoreBookmark` to preserve each bookmark’s ID, position and anchor. Replaying a removal returns the original deadline. After expiry, cleanup may advance the revision again. Fetch the current bookmarks on conflict. The legacy `unbookmark` permanently deletes a bookmark.
+
 Use the current edition generation for all edition writes. Include the companion generation on paired edits. Use the resource's own revision as `base`, including zero when it is absent. A successful receipt includes `revision` and, when applicable, `otherRevision`. Apply a receipt only to a later change based on the version it consumed. HTTP 401 requires renewed credentials. HTTP 403 indicates a permission denial, 404 an inaccessible target and 409 a stale or conflicting edit. Refresh and let the reader choose before issuing a replacement operation.
 
 | Kind | Base | Fields |
@@ -75,6 +90,9 @@ Use the current edition generation for all edition writes. Include the companion
 | rating | ratingRevision | stars from 1 to 5, or 0 to clear. Include pairRevision and the companion rating revision as otherBase. |
 | bookmark | bookmarksRevision | seconds for audio or spine and paragraph for EPUB, optional anchor and label. The operation UUID is the bookmark ID. |
 | unbookmark | bookmarksRevision | bookmark ID in bookmark |
+| bookmarkNote | bookmarksRevision | bookmark ID in bookmark and label (up to 300 UTF-8 bytes, empty clears it) |
+| removeBookmark | bookmarksRevision | bookmark ID in bookmark. Returns undoUntil in Unix milliseconds. |
+| restoreBookmark | bookmarksRevision | bookmark ID in bookmark, using the removal receipt's revision within 60 seconds |
 | metadata | metadataRevision | title, author, description, genres, series and number. Requires edit permission. |
 | collection | collection revision | item is the collection ID, a fresh UUID on create. Send action create, rename, add, remove or delete. Include name or member as appropriate. Use the instance generation as a decimal string. Shared collections are read-only. |
 | join, separate | pairRevision | other is the companion ID, otherBase its pair revision. Requires management permission. |

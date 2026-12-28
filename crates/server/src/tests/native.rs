@@ -1,5 +1,7 @@
 use super::*;
 
+mod library;
+
 async fn sign_in(app: &Router, name: &str) -> Value {
     call(
         app,

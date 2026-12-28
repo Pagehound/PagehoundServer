@@ -18,6 +18,8 @@ pub(in crate::http) fn routes() -> Router<App> {
         .route("/v1/catalog", get(catalog::list))
         .route("/v1/changes", get(catalog::list))
         .route("/v1/items/{id}", get(catalog::detail))
+        .route("/v1/authors/{id}", get(catalog::author))
+        .route("/v1/activity", get(catalog::activity))
         .route("/v1/bookmarks", get(catalog::bookmarks))
         .route("/v1/session", post(session))
         .route("/v1/activate", post(activate))
@@ -172,6 +174,12 @@ fn account_info(c: &Connection, u: &User) -> Api<Value> {
     v["manage"] = json!(manager(c, u)?);
     v["analyze"] = json!(p.analyze);
     v["metadata"] = json!(p.metadata);
+    v["admin"] = json!(admin(u));
+    v["invite"] = json!(p.invite);
+    v["upload"] = json!(p.upload);
+    v["install"] = json!(p.install);
+    v["convert"] = json!(p.convert);
+    v["bookmarkNotes"] = json!(true);
     v["markRead"] = json!(
         c.prepare("SELECT 1 FROM native_finish WHERE user=? AND mark")?
             .exists([&u.id])?

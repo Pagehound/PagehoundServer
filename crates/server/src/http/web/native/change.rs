@@ -103,8 +103,9 @@ fn edit(c: &Connection, u: &User, b: &Book, f: &Value, kind: &str, base: i64) ->
             let other = mate.map(|key| rev(c, "rating", &u.id, &key)).transpose()?;
             Ok(json!({"revision":rev(c,"rating",&u.id,&b.id)?,"otherRevision":other}))
         }
-        "bookmark" | "unbookmark" => {
+        "bookmark" | "unbookmark" | "bookmarkNote" | "removeBookmark" | "restoreBookmark" => {
             check(base, rev(c, "marks", &u.id, &b.id)?)?;
+            let mut undo_until = None;
             let key = if kind == "bookmark" {
                 let key = f["id"].as_str().ok_or(BAD)?;
                 let label = f["label"].as_str().unwrap_or_default().trim();
@@ -124,10 +125,46 @@ fn edit(c: &Connection, u: &User, b: &Book, f: &Value, kind: &str, base: i64) ->
                 key
             } else {
                 let key = f["bookmark"].as_str().ok_or(BAD)?;
-                if c.execute("DELETE FROM marks WHERE id=? AND user=? AND item=? AND id NOT IN (SELECT id FROM removed_marks)",params![key,u.id,b.id])?!=1{return Err(CONFLICT)}
+                let at = now();
+                let changed = match kind {
+                    "bookmarkNote" => {
+                        let label = f["label"].as_str().filter(|s| s.len() <= 300).ok_or(BAD)?;
+                        c.execute(
+                            "UPDATE marks SET label=? WHERE id=? AND user=? AND item=?
+                            AND id NOT IN (SELECT id FROM removed_marks)",
+                            params![label.trim(), key, u.id, b.id],
+                        )?
+                    }
+                    "removeBookmark" => {
+                        undo_until = Some(at + 60_000);
+                        c.execute(
+                            "INSERT OR IGNORE INTO removed_marks SELECT id,? FROM marks
+                            WHERE id=? AND user=? AND item=?",
+                            params![undo_until, key, u.id, b.id],
+                        )?
+                    }
+                    "restoreBookmark" => c.execute(
+                        "DELETE FROM removed_marks WHERE id=? AND until>=?
+                        AND id IN (SELECT id FROM marks WHERE user=? AND item=?)",
+                        params![key, at, u.id, b.id],
+                    )?,
+                    "unbookmark" => c.execute(
+                        "DELETE FROM marks WHERE id=? AND user=? AND item=?
+                        AND id NOT IN (SELECT id FROM removed_marks)",
+                        params![key, u.id, b.id],
+                    )?,
+                    _ => return Err(BAD),
+                };
+                if changed != 1 {
+                    return Err(CONFLICT);
+                }
                 key
             };
-            Ok(json!({"revision":rev(c,"marks",&u.id,&b.id)?,"bookmark":key}))
+            let mut result = json!({"revision":rev(c,"marks",&u.id,&b.id)?,"bookmark":key});
+            if let Some(deadline) = undo_until {
+                result["undoUntil"] = json!(deadline);
+            }
+            Ok(result)
         }
         "place" | "import" | "resolve" => positions::apply(c, u, b, f, kind, base),
         "analysis" => analysis(c, u, b, f, base),
