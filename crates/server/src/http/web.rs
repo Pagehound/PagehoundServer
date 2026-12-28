@@ -40,6 +40,7 @@ const CONFLICT: Error = Error(Code::CONFLICT);
 pub(super) fn routes(server: App) -> Router<App> {
     let router = Router::new()
         .route("/web/work", post(jobs::submit))
+        .route("/web/appearance", post(appearance::refresh))
         .route("/web/output/{id}", get(jobs::artifact))
         .route("/activity", get(page))
         .route("/convert/{item}", get(page))

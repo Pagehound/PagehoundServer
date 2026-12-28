@@ -175,26 +175,35 @@ fn remote(ns: &str, name: &str, version: &str) -> Result<Palette> {
         format!("Open VSX · {ns}/{name} {version} · {license}"),
     )
 }
-pub(super) fn colors(c: &Connection) -> Api<Value> {
-    let mut st = c.prepare("SELECT id,light,dark FROM palettes")?;
-    let mut data = serde_json::Map::new();
-    for row in st.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })? {
-        let (id, l, d) = row?;
-        data.insert(id, json!(variants::pair(&l, &d)));
+pub(super) type Choice = (String, String, String, String);
+pub(super) fn available(c: &Connection) -> Api<(String, Vec<Choice>)> {
+    let mut st =
+        c.prepare("SELECT id,name,light,dark FROM palettes ORDER BY name COLLATE NOCASE,id")?;
+    let mut themes = vec![
+        (
+            "".to_string(),
+            "Server default".to_string(),
+            String::new(),
+            String::new(),
+        ),
+        (
+            "paper".into(),
+            "Paper & Ink".into(),
+            "#fcfbf8 #272722 #23594a".into(),
+            "#211f1c #f6f2e9 #a8d9c4".into(),
+        ),
+    ];
+    for row in st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? {
+        themes.push(row?)
     }
-    data.insert(
-        String::new(),
-        data.get(&setting(c, "theme", "paper")?)
-            .cloned()
-            .unwrap_or(Value::Null),
-    );
-    Ok(Value::Object(data))
+    let default = setting(c, "theme", "paper")?;
+    let index = themes
+        .iter()
+        .position(|(id, _, _, _)| !id.is_empty() && id == &default)
+        .unwrap_or(1);
+    let (_, name, l, d) = themes[index].clone();
+    themes[0] = ("".into(), format!("Server default · {name}"), l, d);
+    Ok((themes[index].0.clone(), themes))
 }
 pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
     if !settings::install(c, u)? {

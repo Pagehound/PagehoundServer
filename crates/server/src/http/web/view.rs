@@ -985,9 +985,11 @@ pub(super) fn shell(
         theme,
         night,
         palettes,
+        revision,
+        ..
     } = &look;
     let app = html! {
-        div #view data-mode=(mode) data-theme-id=(theme) data-night=(night) data-palettes=(palettes) data-csrf=(key) data-reading[reading] data-player[path.starts_with("/listen/")||q.via=="listen"] {
+        div #view data-mode=(mode) data-theme-id=(theme) data-night=(night) data-palettes=(palettes) data-appearance-revision=(revision) data-csrf=(key) data-reading[reading] data-player[path.starts_with("/listen/")||q.via=="listen"] {
             header{
                 a.brand href="/"{
                     @if !reading{img src="/pagehound.png" alt="" width="44" height="44";}
@@ -1016,7 +1018,7 @@ pub(super) fn shell(
                     }
                 }
                 a.account href="/settings" aria-label=(format!("Account · {}",u.name)) title=(u.name){span.avatar{(u.name.chars().next().unwrap_or('?').to_uppercase().to_string())}span.username{(u.name)}}
-                @if !reading{(settings::picker(c,mode,theme,night,settings::install(c,u)?)?)}
+                @if !reading{(settings::picker(&look,settings::install(c,u)?))}
             }
             div.frame{
                 nav.rail aria-label="Main"{

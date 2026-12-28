@@ -79,6 +79,7 @@ async fn preview_is_read_only_and_single_use() {
     let t = session["accessToken"].as_str().unwrap();
     assert!(session["refreshToken"].is_null());
     get(&app, "/v1/me", t, 200).await;
+    get(&app, "/v1/appearance", t, 401).await;
     get(&app, "/api/me", t, 401).await;
     get(&app, "/v1/files/x/1", t, 401).await;
     let bound = call(&app, "POST", "/v1/activate", t, Value::Null, 200).await;
@@ -1569,4 +1570,187 @@ async fn web_read_along_observes_pair_overrides_holds_exact_tie_and_boundary() {
     )
     .await;
     assert_eq!(p.item(&p.a).await["place"]["seconds"], 12.);
+}
+
+#[tokio::test]
+async fn appearance_saves_keep_catalog_and_pending_paired_positions_valid() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    let mut c = p.store.connect().unwrap();
+    // Upgrades must replace the old trigger, even if it already exists.
+    c.execute_batch(
+        "DROP TRIGGER native_preferences_INSERT;
+        CREATE TRIGGER native_preferences_INSERT AFTER INSERT ON preferences
+        BEGIN SELECT RAISE(ABORT,'obsolete insert trigger'); END;",
+    )
+    .unwrap();
+    http::web::native::init(&mut c).unwrap();
+    let before = get(&p.app, "/v1/catalog", &p.token, 200).await;
+    let pending = p.movement(true, json!({"seconds":2.}));
+    let path = "/v1/appearance";
+    let mut a = get(&p.app, path, &p.token, 200).await;
+    for mode in ["day", "contrast"] {
+        a = call(
+            &p.app,
+            "PUT",
+            path,
+            &p.token,
+            json!({"revision":a["revision"],"mode":mode,"theme":"paper","night":"same"}),
+            200,
+        )
+        .await;
+        assert_eq!(a["mode"], mode);
+        assert_eq!(
+            get(&p.app, "/v1/catalog", &p.token, 200).await["snapshot"],
+            before["snapshot"]
+        );
+        assert_eq!(p.item(&p.a).await["followRevision"], p.a["followRevision"]);
+    }
+    p.send(&pending, 200).await;
+    let cookie = p.open_browser().await;
+    let html = p.browser("/settings", &cookie, "", 200).await.1;
+    let csrf = html
+        .split("data-csrf=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let mut revision = p.a["followRevision"].as_i64().unwrap();
+    for (follow, increment) in [("apart", 1), ("apart", 0), ("ask", 1)] {
+        p.browser(
+            "/web/settings",
+            &cookie,
+            &format!("csrf={csrf}&page=personal&mode=day&theme=paper&follow={follow}"),
+            303,
+        )
+        .await;
+        revision += increment;
+        assert_eq!(p.item(&p.a).await["followRevision"], revision);
+    }
+}
+
+#[tokio::test]
+async fn appearance_round_trip_and_conflicts() {
+    let p = Pair::new().await;
+    let path = "/v1/appearance";
+    get(&p.app, path, "", 401).await;
+    let cookie = p.open_browser().await;
+    p.browser(path, &cookie, "", 401).await;
+    p.browser("/web/appearance", &cookie, "csrf=bad&revision=x", 403)
+        .await;
+    let c = p.store.connect().unwrap();
+    c.execute_batch("INSERT INTO palettes VALUES('reef','Coast & Bay','#fffaff #172336 #036863','','internal source');
+      INSERT INTO preferences(user,follow,highlight) SELECT id,'apart',1 FROM users WHERE username='manager';
+      INSERT INTO native_finish SELECT id,1 FROM users WHERE username='manager';").unwrap();
+
+    let a = get(&p.app, path, &p.token, 200).await;
+    assert_eq!(a["defaultTheme"], "paper");
+    assert_eq!(a["themes"][0]["id"], "paper");
+    assert_eq!(a["themes"][1]["dark"]["generated"], true);
+    assert_eq!(a["themes"][1]["light"]["generated"], false);
+    assert_eq!(a["themes"][1]["dark"]["text"].as_str().unwrap().len(), 7);
+    assert!(!a.to_string().contains("internal source"));
+    let other = get(&p.app, path, &p.reader, 200).await;
+    assert_ne!(other["revision"], a["revision"]);
+    let html = p.browser("/settings", &cookie, "", 200).await.1;
+    let attr = |s: &str| html.split(s).nth(1).unwrap().split('"').next().unwrap();
+    let csrf = attr("data-csrf=\"");
+    let rev = attr("data-appearance-revision=\"");
+    assert_eq!(a["revision"], rev);
+    let form = format!("csrf={csrf}&revision={rev}");
+    assert_eq!(
+        p.browser("/web/appearance", &cookie, &form, 200).await.1,
+        "same"
+    );
+    let mut request = json!({"revision":rev,"mode":"dark","theme":"reef","night":"paper"});
+    let saved = call(&p.app, "PUT", path, &p.token, request.clone(), 200).await;
+    assert_ne!(saved["revision"], rev);
+    call(&p.app, "PUT", path, &p.token, request.clone(), 409).await;
+    p.browser(
+        "/web/settings",
+        &cookie,
+        &format!("csrf={csrf}&page=appearance&mode=light&appearanceRevision={rev}"),
+        409,
+    )
+    .await;
+    let delta = p.browser("/web/appearance", &cookie, &form, 200).await.1;
+    assert!(
+        delta.contains("Coast &amp; Bay")
+            && delta.contains("id=\"theme-picker\"")
+            && delta.contains("data-night=\"paper\"")
+    );
+    assert!(
+        p.browser("/settings", &cookie, "", 200)
+            .await
+            .1
+            .contains("data-theme=\"dark\"")
+    );
+    let response = p
+        .browser(
+            "/web/settings",
+            &cookie,
+            &format!(
+                "csrf={csrf}&page=appearance&mode=day&appearanceRevision={}",
+                saved["revision"].as_str().unwrap()
+            ),
+            200,
+        )
+        .await
+        .1;
+    let changed = get(&p.app, path, &p.token, 200).await;
+    assert_eq!(
+        response,
+        format!("saved:{}", changed["revision"].as_str().unwrap())
+    );
+    assert_eq!(changed["mode"], "day");
+    assert_eq!(changed["theme"], "reef");
+    assert_eq!(changed["night"], "paper");
+    assert!(c.prepare("SELECT 1 FROM preferences p JOIN native_finish f USING(user) WHERE p.follow='apart' AND p.highlight AND f.mark").unwrap().exists([]).unwrap());
+    assert_eq!(other, get(&p.app, path, &p.reader, 200).await);
+    request["revision"] = other["revision"].clone();
+    for (field, value, code) in [
+        ("mode", "invalid", 400),
+        ("theme", "missing", 400),
+        ("night", "missing", 400),
+        ("install", "yes", 422),
+    ] {
+        let mut invalid = request.clone();
+        invalid[field] = json!(value);
+        call(&p.app, "PUT", path, &p.reader, invalid, code).await;
+    }
+    assert_eq!(other, get(&p.app, path, &p.reader, 200).await);
+    request["theme"] = json!("");
+    request["night"] = json!("reef");
+    call(&p.app, "PUT", path, &p.reader, request.clone(), 200).await;
+    p.browser(
+        "/web/settings",
+        &cookie,
+        &format!("csrf={csrf}&page=themes&theme=reef"),
+        303,
+    )
+    .await;
+    let custom = get(&p.app, path, &p.reader, 200).await;
+    assert_eq!(custom["defaultTheme"], "reef");
+    assert_eq!(custom["theme"], "");
+    p.browser(
+        "/web/settings",
+        &cookie,
+        &format!("csrf={csrf}&page=themes&theme=paper"),
+        303,
+    )
+    .await;
+    p.browser(
+        "/web/settings",
+        &cookie,
+        &format!("csrf={csrf}&page=remove&id=reef"),
+        303,
+    )
+    .await;
+    assert_eq!(get(&p.app, path, &p.token, 200).await["theme"], "");
+    let removed = get(&p.app, path, &p.reader, 200).await;
+    assert_eq!(removed["night"], "");
+    assert_eq!(removed["themes"].as_array().unwrap().len(), 1);
+    request["revision"] = custom["revision"].clone();
+    call(&p.app, "PUT", path, &p.reader, request, 409).await;
 }

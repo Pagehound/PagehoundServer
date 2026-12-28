@@ -10,6 +10,34 @@ Use HTTPS and JSON. Send the access token as `Authorization: Bearer …` on each
 4. `POST /v1/refresh` accepts `refreshToken` and rotates both tokens. Serialize refreshes per login. Access tokens last an hour and the login lasts 30 days. On expiry preserve local changes and require sign-in to the same account.
 5. `GET /v1/me` returns discovery fields, `userId`, `username`, `libraries` (ID and name), `download`, `analyze`, `manage`, `metadata`, `markRead` and `finishRevision`. These fields also accompany session and catalog responses. Scope local state by server origin, instance, generation, user ID and the installation's own binding.
 
+## Account appearance
+
+`GET /v1/appearance` needs a normal session. It returns the account’s current choices and every installed theme. Here is a response from a server with only Paper & Ink.
+
+```json
+{
+  "revision": "opaque",
+  "mode": "system",
+  "theme": "",
+  "night": "same",
+  "defaultTheme": "paper",
+  "themes": [{
+    "id": "paper",
+    "name": "Paper & Ink",
+    "light": {"background":"#fcfbf8","text":"#272722","accent":"#23594a","generated":false},
+    "dark": {"background":"#211f1c","text":"#f6f2e9","accent":"#a8d9c4","generated":false}
+  }]
+}
+```
+
+- `theme` is a theme ID or an empty string to follow the server default. `night` can also be `same` to follow the main choice. Keep these values as selected so future changes to the default take effect.
+- `mode` is `light`, `dark`, `system`, `day` or `contrast`. Each device resolves System and estimates sunrise and sunset locally for Day & Night. High contrast overrides both palettes.
+- Each color is a six-digit RGB literal. The server supplies any missing variant and sets its `generated` flag. Treat names as text. Apps never need an extension package.
+
+To save, send only `revision`, `mode`, `theme` and `night` in a JSON object to `PUT /v1/appearance`. A successful response includes the full updated appearance and the revision for the next save. HTTP 409 means the account choices or available themes changed. Fetch the latest settings and let the user review their draft before trying again. HTTP 400 indicates an invalid choice. Installing a theme still requires separate permission.
+
+Refresh when returning to the foreground and periodically while visible. Appearance changes are independent of library snapshots, position updates and playback. Older servers return HTTP 404. Keep using the built-in appearance in that case.
+
 ## Synchronizing a library
 
 Fetch `GET /v1/catalog`. Keep requesting the returned `cursor` until it is null. Each response contains up to 50 editions. Stage the whole snapshot before publishing it locally. Keep the first page's `collections` list, including private and shared collections. Each has `id`, `name`, `shared`, `revision` and an ordered `items` array of edition IDs.

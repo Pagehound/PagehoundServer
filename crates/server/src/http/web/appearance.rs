@@ -27,23 +27,68 @@ pub(super) fn hint(h: &HeaderMap) -> Option<&'static str> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Appearance {
     pub mode: String,
     pub theme: String,
     pub night: String,
     pub palettes: Value,
+    pub revision: String,
+    pub choices: Vec<themes::Choice>,
+    default_theme: String,
 }
 impl Appearance {
     pub fn load(c: &Connection, u: &User) -> Api<Self> {
         let (mode, theme, _, _) = settings::prefs(c, u)?;
+        let night = settings::night(c, u)?;
+        let (default_theme, choices) = themes::available(c)?;
+        let generation: i64 =
+            c.query_row("SELECT generation FROM native_identity", [], |r| r.get(0))?;
+        // An edit is valid only for this account and the same set of offered colors.
+        let revision = digest(
+            &json!([generation, u.id, mode, theme, night, default_theme, choices]).to_string(),
+        );
+        let mut palettes = Value::Object(Default::default());
+        for (id, _, light, dark) in &choices {
+            // Paper & Ink lives in the stylesheet, including the system fallback.
+            if id != "paper" && !(id.is_empty() && default_theme == "paper") {
+                palettes[id] = json!(variants::pair(light, dark));
+            }
+        }
         Ok(Self {
             mode,
             theme,
-            night: settings::night(c, u)?,
-            palettes: themes::colors(c)?,
+            night,
+            palettes,
+            revision,
+            choices,
+            default_theme,
         })
     }
+    fn response(&self) -> Reply {
+        fn sample(s: &str, generated: bool) -> Api<Value> {
+            let mut colors = s.split_ascii_whitespace();
+            let mut next = || {
+                colors
+                    .next()
+                    .and_then(themes::rgb)
+                    .map(|v| v.0)
+                    .ok_or(Error(Code::INTERNAL_SERVER_ERROR))
+            };
+            let (bg, text, accent) = (next()?, next()?, next()?);
+            Ok(json!({"background":bg,"text":text,"accent":accent,"generated":generated}))
+        }
+        let mut themes = Vec::new();
+        for (id, name, l, d) in self.choices.iter().skip(1) {
+            let [light, dark] = variants::pair(l, d);
+            themes.push(json!({"id":id,"name":name,"light":sample(&light,l.is_empty())?,"dark":sample(&dark,d.is_empty())?}));
+        }
+        Ok(Json(
+            json!({"revision":self.revision,"mode":self.mode,"theme":self.theme,
+            "night":self.night,"defaultTheme":self.default_theme,"themes":themes}),
+        ))
+    }
+
     fn initial(&self, day: Option<&'static str>) -> (&'static str, String) {
         let mode = match self.mode.as_str() {
             "contrast" => return ("contrast", String::new()),
@@ -88,6 +133,55 @@ impl Appearance {
         }
         (mode, css)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Change {
+    revision: String,
+    mode: String,
+    theme: String,
+    night: String,
+}
+
+pub(super) async fn get(State(s): State<App>, h: HeaderMap) -> Reply {
+    s.request(&h, false, |c, u| Appearance::load(c, u)?.response())
+        .await
+}
+pub(super) async fn put(State(s): State<App>, h: HeaderMap, Json(f): Json<Change>) -> Reply {
+    s.request(&h, true, move |c, u| {
+        if Appearance::load(c, u)?.revision != f.revision {
+            return Err(CONFLICT);
+        }
+        settings::save_appearance(c, u, &f.mode, &f.theme, &f.night)?;
+        Appearance::load(c, u)?.response()
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub(super) struct Refresh {
+    csrf: String,
+    revision: String,
+}
+pub(super) async fn refresh(
+    State(s): State<App>,
+    h: HeaderMap,
+    Form(f): Form<Refresh>,
+) -> Api<Response> {
+    let raw = validate(&s, &h, &f.csrf)?;
+    request(&s,raw,false,move|c,u,_|{
+        let look=Appearance::load(c,u)?;
+        if f.revision==look.revision {return Ok("same".into_response())}
+        Ok(Html(html! {
+            div #appearance-sync data-appearance-revision=(look.revision) data-theme-id=(look.theme) data-night=(look.night) data-mode=(look.mode) data-palettes=(look.palettes) {
+                (settings::picker(&look,settings::install(c,u)?))
+                (settings::select("mode",&look.mode))
+                (settings::themes(c,&look.theme,true,"theme")?)
+                (settings::themes(c,&look.night,true,"night")?)
+            }
+        }.into_string()).into_response())
+    }).await
 }
 
 // Defer the head until the web middleware can pair it with the response CSP.
@@ -183,6 +277,7 @@ fn first_paint_uses_only_selected_color_literals() {
         theme: "paper".into(),
         night: "ink".into(),
         palettes: serde_json::json!({"ink":["#fefefe #111111 #131313","#131315 #ffffff #aaccff"],"bad":["</style> #123456 #ffffff",""]}),
+        ..Default::default()
     };
     let (mode, css) = p.initial(Some("light"));
     assert_eq!(mode, "system");

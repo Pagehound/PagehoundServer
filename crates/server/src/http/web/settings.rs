@@ -53,7 +53,7 @@ fn choices(name: &str) -> &'static [(&'static str, &'static str)] {
         _ => &[("no", "Off"), ("yes", "On")],
     }
 }
-fn select(name: &str, cur: &str) -> Markup {
+pub(super) fn select(name: &str, cur: &str) -> Markup {
     html! {select name=(name) id=(name){@for (k,v) in choices(name){option value=(k) selected[*k==cur]{(v)}}}}
 }
 pub(super) fn prefs(c: &Connection, u: &User) -> Api<(String, String, String, bool)> {
@@ -74,7 +74,7 @@ pub(super) fn night(c: &Connection, u: &User) -> Api<String> {
     .optional()?
     .unwrap_or_else(|| "same".into()))
 }
-fn themes(c: &Connection, cur: &str, personal: bool, name: &str) -> Api<Markup> {
+pub(super) fn themes(c: &Connection, cur: &str, personal: bool, name: &str) -> Api<Markup> {
     let mut st = c.prepare("SELECT id,name FROM palettes ORDER BY name COLLATE NOCASE")?;
     Ok(html! {select name=(name) id=(name){
         @if name=="night"{option value="same" selected[cur=="same"]{"Same as light"}}
@@ -90,7 +90,7 @@ pub(super) fn appearance(c: &Connection, u: &User, key: &str) -> Api<Markup> {
     let (mode, theme, follow, highlight) = prefs(c, u)?;
     Ok(
         html! {form #account-settings method="post" action="/web/settings"{
-            (field("csrf",key))(field("page","personal"))
+            (field("csrf",key))(field("page","personal"))(field("appearanceRevision",&appearance::Appearance::load(c,u)?.revision))
             h2{"Appearance"}
             div.native-look{
                 label{"Theme"(themes(c,&theme,true,"theme")?)}
@@ -260,6 +260,41 @@ pub(super) fn admin_page(c: &Connection, u: &User, key: &str, q: &Options) -> Ap
         }}
     })
 }
+fn check_theme(c: &Connection, id: &str) -> Api<()> {
+    if !matches!(id, "" | "paper")
+        && !c
+            .prepare("SELECT 1 FROM palettes WHERE id=?")?
+            .exists([id])?
+    {
+        return Err(BAD);
+    }
+    Ok(())
+}
+fn save_night(c: &Connection, u: &User, night: &str) -> Api<()> {
+    if night == "same" {
+        c.execute("DELETE FROM dark_preferences WHERE user=?", [&u.id])?;
+    } else {
+        check_theme(c, night)?;
+        c.execute("INSERT INTO dark_preferences VALUES(?,?) ON CONFLICT(user) DO UPDATE SET theme=excluded.theme",params![u.id,night])?;
+    }
+    Ok(())
+}
+pub(super) fn save_appearance(
+    c: &Connection,
+    u: &User,
+    mode: &str,
+    theme: &str,
+    night: &str,
+) -> Api<()> {
+    if !choices("mode").iter().any(|v| v.0 == mode) {
+        return Err(BAD);
+    }
+    check_theme(c, theme)?;
+    save_night(c, u, night)?;
+    c.execute("INSERT INTO preferences(user,mode,theme) VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET mode=excluded.mode,theme=excluded.theme",params![u.id,mode,theme])?;
+    Ok(())
+}
+
 pub(super) async fn update(
     State(s): State<App>,
     h: HeaderMap,
@@ -276,31 +311,29 @@ pub(super) async fn update(
             return Ok("/settings?notice=saved".into())
         }
         let theme=get("theme");
-        if !theme.is_empty() && theme!="paper" && !c.prepare("SELECT 1 FROM palettes WHERE id=?")?.exists([theme])?{return Err(BAD)}
-        if matches!(page,"appearance"|"personal") && let Some(dark)=f.get("night"){
-            if !f.contains_key("theme"){return Err(BAD)}
-            if dark=="same"{
-                c.execute("DELETE FROM dark_preferences WHERE user=?",[&u.id])?;
-            }else{
-                if !matches!(dark.as_str(),""|"paper") && !c.prepare("SELECT 1 FROM palettes WHERE id=?")?.exists([dark])?{return Err(BAD)}
-                c.execute("INSERT OR REPLACE INTO dark_preferences VALUES(?,?)",params![u.id,dark])?;
+        if matches!(page,"appearance"|"personal"){
+            let current=appearance::Appearance::load(c,u)?;
+            let base=f.get("appearanceRevision");
+            if base.is_some_and(|rev|rev!=&current.revision){return Err(CONFLICT)}
+            if f.contains_key("night") && !f.contains_key("theme"){return Err(BAD)}
+            if page=="appearance"{
+                // Older tabs submit just a style or a theme without a revision.
+                if !f.contains_key("mode") && !f.contains_key("theme"){return Err(BAD)}
+                let mode=f.get("mode").unwrap_or(&current.mode);
+                let theme=f.get("theme").unwrap_or(&current.theme);
+                let night=f.get("night").unwrap_or(&current.night);
+                save_appearance(c,u,mode,theme,night)?;
+                return Ok(if base.is_some(){format!("saved:{}",appearance::Appearance::load(c,u)?.revision)}else{"saved".into()})
             }
+            if let Some(dark)=f.get("night"){save_night(c,u,dark)?}
         }
-        if page=="appearance"{
-            // Header pickers submit one preference. Accept both from older open tabs.
-            if !f.contains_key("mode") && !f.contains_key("theme"){return Err(BAD)}
-            let (saved_mode,saved_theme,_,_)=prefs(c,u)?;
-            let mode=if f.contains_key("mode"){pick("mode")?}else{&saved_mode};
-            let theme=if f.contains_key("theme"){theme}else{&saved_theme};
-            c.execute("INSERT INTO preferences(user,mode,theme) VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET mode=excluded.mode,theme=excluded.theme",params![u.id,mode,theme])?;
-            return Ok("saved".to_owned())
-        }
+        check_theme(c,theme)?;
         if page=="personal"{
             if let Some(base)=f.get("finishRevision"){
                 if base.parse::<i64>().map_err(|_|BAD)?!=native::finish_revision(c,u)?{return Err(CONFLICT)}
                 c.execute("INSERT INTO native_finish VALUES(?,?) ON CONFLICT(user) DO UPDATE SET mark=excluded.mark WHERE mark<>excluded.mark",params![u.id,get("markRead")=="on"])?;
             }
-            c.execute("INSERT OR REPLACE INTO preferences VALUES(?,?,?,?,?)",params![u.id,pick("mode")?,theme,pick("follow")?,get("highlight")=="on"])?;
+            c.execute("INSERT INTO preferences(user,mode,theme,follow,highlight) VALUES(?,?,?,?,?) ON CONFLICT(user) DO UPDATE SET mode=excluded.mode,theme=excluded.theme,follow=excluded.follow,highlight=excluded.highlight",params![u.id,pick("mode")?,theme,pick("follow")?,get("highlight")=="on"])?;
             return Ok("/settings?notice=saved".to_owned())
         }
         if !admin(u){return Err(FORBIDDEN)}
@@ -326,49 +359,21 @@ pub(super) async fn update(
         };
         Ok(format!("/admin?view={view}&notice=saved"))
     }).await?;
-    if path == "saved" {
-        return Ok("saved".into_response());
+    if path == "saved" || path.starts_with("saved:") {
+        return Ok(path.into_response());
     }
     Ok(Redirect::to(&path).into_response())
 }
 
 // A personal choice changes only the palette and style. Installing a theme
 // still goes through the separately permissioned theme administration route.
-pub(super) fn picker(
-    c: &Connection,
-    mode: &str,
-    theme: &str,
-    night: &str,
-    can_install: bool,
-) -> Api<Markup> {
-    let mut st =
-        c.prepare("SELECT id,name,light,dark FROM palettes ORDER BY name COLLATE NOCASE")?;
-    let mut themes = vec![
-        (
-            "".to_string(),
-            "Server default".to_string(),
-            String::new(),
-            String::new(),
-        ),
-        (
-            "paper".into(),
-            "Paper & Ink".into(),
-            "#fcfbf8 #272722 #23594a".into(),
-            "#211f1c #f6f2e9 #a8d9c4".into(),
-        ),
-    ];
-    for row in st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? {
-        themes.push(row?)
-    }
-    let default = setting(c, "theme", "paper")?;
-    if let Some(index) = themes.iter().position(|(id, _, _, _)| id == &default) {
-        let (_, name, l, d) = themes[index].clone();
-        themes[0] = ("".into(), format!("Server default · {name}"), l, d);
-    }
+pub(super) fn picker(look: &appearance::Appearance, can_install: bool) -> Markup {
+    let themes = &look.choices;
+    let (theme, night, mode) = (&look.theme[..], &look.night[..], &look.mode[..]);
     let options = |field: &str, selected: &str| {
         html! {
             div.choices.palette-list role="radiogroup" aria-label=(if field=="night"{"Dark theme"}else{"Theme"}){
-                @for (id,name,l,d) in &themes{
+                @for (id,name,l,d) in themes{
                     @let [light,dark]=variants::pair(l,d);
                     label{
                         input type="radio" name=(field) value=(id) data-name=(name) data-auto=(if l.is_empty(){"Light"}else if d.is_empty(){"Dark"}else{""}) checked[selected==id];
@@ -397,7 +402,7 @@ pub(super) fn picker(
             }
         }
     };
-    Ok(html! {
+    html! {
         (dialog("theme","Theme",html!{
             div.samples{
                 @for side in ["Light","Dark"]{
@@ -426,5 +431,5 @@ pub(super) fn picker(
             }
             small #sunrise hidden{}
         }))
-    })
+    }
 }

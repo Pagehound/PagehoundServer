@@ -24,6 +24,7 @@ pub(in crate::http) fn routes() -> Router<App> {
         .route("/v1/refresh", post(rotate))
         .route("/v1/logout", post(close))
         .route("/v1/me", get(profile))
+        .route("/v1/appearance", get(appearance::get).put(appearance::put))
         .route("/v1/files/{item}/{index}", get(original))
         .route("/v1/playback/{item}/{index}", get(original))
         .route("/v1/covers/{id}", get(art))
@@ -65,6 +66,9 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
     }
     // Replace the earlier trigger that ignored windows within the same percent.
     tx.execute_batch("DROP TRIGGER IF EXISTS native_work_UPDATE")?;
+    // The first theme choice inserts a row with the implicit follow policy.
+    // Upgrade existing triggers so this cannot invalidate a pending position.
+    tx.execute_batch("DROP TRIGGER IF EXISTS native_preferences_INSERT")?;
     // Web, CLI imports and listeners can all change the same resources.
     // Maintain the clocks in SQLite so they cannot miss another writer.
     for (table, kind, user, keys) in [
@@ -130,6 +134,7 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
                 }
                 ("work", "INSERT") => "WHEN NEW.kind='align'",
                 ("work", "DELETE") => "WHEN OLD.kind='align'",
+                ("preferences", "INSERT") => "WHEN NEW.follow<>'ask'",
                 ("preferences", "UPDATE") => "WHEN NEW.follow<>OLD.follow",
                 _ => "",
             };
