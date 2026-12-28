@@ -1029,9 +1029,14 @@ async fn charset_recovery_retries_old_missing_profiles_once() {
     let _app = http::router(store.clone()).unwrap();
     c.execute_batch("DROP TABLE native_charset_retry;
         INSERT INTO native_text SELECT id,digest,'[0]',NULL,'Existing' FROM items WHERE kind='epub';").unwrap();
+    c.execute("UPDATE items SET active=2 WHERE title='Recover'", [])
+        .unwrap();
     init(&mut c).unwrap();
     assert!(index_next(&c).unwrap());
     init(&mut c).unwrap();
+    assert!(!index_next(&c).unwrap());
+    c.execute("UPDATE items SET active=1 WHERE title='Recover'", [])
+        .unwrap();
     assert!(index_next(&c).unwrap());
     assert!(!index_next(&c).unwrap());
     init(&mut c).unwrap();

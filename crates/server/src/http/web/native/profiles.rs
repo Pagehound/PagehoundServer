@@ -24,7 +24,7 @@ fn profile(package: &mut media::Package) -> Result<String> {
 pub(crate) fn index_next(c: &Connection) -> Result<bool> {
     let b=c.query_row("SELECT i.id,i.library,i.title,i.author,i.kind,i.tracks,i.added,
         coalesce((SELECT root FROM reading_copies WHERE item=i.id),(SELECT root FROM uploaded_books WHERE item=i.id),l.root),'{}'
-        FROM items i JOIN libraries l ON i.library=l.id WHERE i.active AND i.kind='epub'
+        FROM items i JOIN libraries l ON i.library=l.id WHERE i.active=1 AND i.kind='epub'
         AND (NOT EXISTS(SELECT 1 FROM native_text WHERE item=i.id)
             OR EXISTS(SELECT 1 FROM native_charset_retry WHERE item=i.id)) LIMIT 1",[],Book::from_row).optional()?;
     let Some(b) = b else { return Ok(false) };
@@ -39,15 +39,23 @@ pub(crate) fn index_next(c: &Connection) -> Result<bool> {
     // A replacement receives a new item ID. Managed copies have namespaced
     // scanner digests, so always derive the wire generation from tracks.
     let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    // A scan can mark this item unavailable while we read the EPUB. Keep the
+    // retry until the same item is back online.
+    if !tx
+        .prepare("SELECT 1 FROM items WHERE id=? AND active=1")?
+        .exists([&b.id])?
+    {
+        return Ok(true);
+    }
     // A failed retry keeps the previous reading order and description. A
     // successful retry uses the normal profile update trigger for device sync.
     tx.execute(
-        "INSERT INTO native_text SELECT id,?,?,?,? FROM items WHERE id=? AND active
+        "INSERT INTO native_text(item,generation,reading_order,profile,description) VALUES(?,?,?,?,?)
          ON CONFLICT(item) DO UPDATE SET reading_order=excluded.reading_order,
             profile=excluded.profile,description=excluded.description
          WHERE native_text.profile IS NULL AND excluded.profile IS NOT NULL
             AND native_text.generation=excluded.generation",
-        params![recording(&b.tracks), order, data, description, b.id],
+        params![b.id, recording(&b.tracks), order, data, description],
     )?;
     tx.execute("DELETE FROM native_charset_retry WHERE item=?", [&b.id])?;
     tx.commit()?;
