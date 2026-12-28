@@ -1,0 +1,295 @@
+//! Manager-initiated conversion of a local, unencrypted reflowable ebook.
+//! Source paths are always relative to a granted library. Nothing is written there.
+use super::*;
+use anyhow::{Result, ensure};
+use std::{
+    fs,
+    io::{Read, Seek, SeekFrom},
+    path::Path as FsPath,
+    process::{Command, Stdio},
+};
+
+fn can(c: &Connection, u: &User) -> Api<()> {
+    if !rights(c, u)?.convert {
+        return Err(FORBIDDEN);
+    }
+    Ok(())
+}
+fn source(path: &str) -> bool {
+    !path.starts_with('/')
+        && path.len() <= 2048
+        && path
+            .split('/')
+            .all(|p| !matches!(p, "" | "." | "..") && !p.starts_with('.'))
+        && path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(), "azw3" | "mobi"))
+}
+fn preview(c: &Connection, u: &User, id: &str) -> Api<Book> {
+    c.query_row("SELECT p.id,p.library,p.title,p.author,'epub',p.tracks,0,p.root,'{}' FROM ebook_preview p JOIN grants g ON g.library=p.library AND g.user=p.user WHERE p.user=? AND p.id=? AND p.expires>?",params![u.id,id,now()],Book::from_row).optional()?.ok_or(MISSING)
+}
+pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
+    can(c, u)?;
+    if !q.job.is_empty() {
+        let b = preview(c, u, &q.job)?;
+        let part = q.spine.unwrap_or_else(|| media::first_text(&b));
+        let section = media::section(&b, part).map_err(|_| MISSING)?;
+        return Ok(html! {section.panel{
+            h1{"Review EPUB"}p{(b.title)" · "(b.author)}
+            details{summary{"Contents · "(section.toc.len())" sections"}
+                @for (i,title) in section.toc.iter().enumerate(){a.line href=(format!("/epub?job={}&spine={i}",q.job)){(title)}}
+            }
+            article.preview{h2{(section.toc[part])}@for line in section.text.iter().take(5){p{(line.chars().take(700).collect::<String>())}}}
+            p{"The original stays in its folder. Adding this copy makes it available to everyone with access to the library."}
+            form.row method="post" action="/web/epub"{
+                (field("csrf",key))(field("key",&q.job))
+                button.primary name="op" value="add"{"Add edition"}button name="op" value="discard"{"Discard preview"}
+            }
+        }});
+    }
+    let mut st = c.prepare(
+        "SELECT l.id,l.name,l.root FROM libraries l JOIN grants g ON g.library=l.id WHERE g.user=?",
+    )?;
+    let mut list = vec![];
+    for row in st.query_map([&u.id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })? {
+        let (lib, name, root) = row?;
+        for entry in walkdir::WalkDir::new(&root)
+            .follow_root_links(false)
+            .max_depth(16)
+            .into_iter()
+            .take(50000)
+            .flatten()
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Some(rel) = entry
+                .path()
+                .strip_prefix(&root)
+                .ok()
+                .and_then(FsPath::to_str)
+            else {
+                continue;
+            };
+            if !source(rel)
+                || entry.path().with_extension("epub").is_file()
+                || !rel.to_lowercase().contains(&q.q.to_lowercase())
+            {
+                continue;
+            }
+            if c.prepare("SELECT 1 FROM reading_copies WHERE library=? AND source=?")?
+                .exists(params![lib, rel])?
+            {
+                continue;
+            }
+            list.push(html!{form.line method="post" action="/web/epub"{
+                (field("csrf",key))(field("key",&lib))(field("path",rel))
+                span.grow{strong{(entry.file_name().to_string_lossy())}small{(name)" · Original kept"}}
+                button name="op" value="preview"{"Create preview"}
+            }});
+            if list.len() >= 50 {
+                break;
+            }
+        }
+    }
+    Ok(html! {section.panel{
+        a.back href="/library"{"Library"} h1{"Convert to EPUB"}
+        p{"Choose a reflowable, DRM-free MOBI or AZW3 file from your library. Review the text before adding a reading copy."}
+        @if q.notice=="failed"{p.error{"Couldn’t create a readable EPUB. Check the source format and converter."}}
+        form.row{label.grow{"File name" input name="q" value=(q.q);}button{"Find files"}}
+        @if list.is_empty(){p{"No eligible files found."}}
+        @for form in list{(form)}
+    }})
+}
+fn generate(dir: &FsPath, root: &str, rel: &str) -> Result<crate::catalog::Track> {
+    let mut input = crate::catalog::open(FsPath::new(root), rel)?;
+    ensure!(input.metadata()?.len() <= 100_000_000, "Oversize file");
+    let mut header = [0u8; 82];
+    input.read_exact(&mut header)?;
+    ensure!(&header[60..68] == b"BOOKMOBI", "Unknown book");
+    let offset = u32::from_be_bytes(header[78..82].try_into()?);
+    input.seek(SeekFrom::Start(u64::from(offset)))?;
+    let mut record = [0; 20];
+    input.read_exact(&mut record)?;
+    ensure!(
+        record[12..14] == [0, 0] && &record[16..] == b"MOBI",
+        "Encrypted or invalid"
+    );
+    input.rewind()?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".conversion-")
+        .tempdir_in(dir)?;
+    let mut src = fs::File::create(tmp.path().join("book.mobi"))?;
+    ensure!(
+        std::io::copy(&mut input.take(100000001), &mut src)? <= 100000000,
+        "Oversize"
+    );
+    drop(src);
+    let status = Command::new("timeout")
+        .args([
+            "-k",
+            "2",
+            "60",
+            "prlimit",
+            "--as=805306368",
+            "--fsize=134217728",
+            "--cpu=45",
+            "--",
+            "mobitool",
+            "-e",
+            "book.mobi",
+        ])
+        .current_dir(tmp.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    ensure!(status.success(), "Conversion failed");
+    let path = tmp.path().join("book.epub");
+    let _validated =
+        crate::catalog::inspect(tmp.path(), "book.epub".into(), "epub", &Default::default())?;
+    let name = format!("{}.epub", id());
+    let dest = dir.join(&name);
+    fs::rename(path, &dest)?;
+    let mut result = crate::catalog::inspect(dir, name.clone(), "epub", &Default::default())?;
+    if FsPath::new(&name).file_stem() == Some(std::ffi::OsStr::new(&result.title)) {
+        result.title = FsPath::new(rel)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+    }
+    Ok(result)
+}
+pub(super) fn validate_copy(dir: &FsPath, t: &crate::catalog::Track) -> Result<()> {
+    let b = Book {
+        id: String::new(),
+        library: String::new(),
+        title: t.title.clone(),
+        author: t.author.clone(),
+        kind: "epub".into(),
+        tracks: vec![t.clone()],
+        added: 0,
+        root: dir.to_string_lossy().into_owned(),
+        info: json!({}),
+    };
+    let part = media::first_text(&b);
+    ensure!(
+        media::section(&b, part).is_ok_and(|s| !s.text.is_empty()),
+        "Empty conversion"
+    );
+    Ok(())
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Import {
+    csrf: String,
+    key: String,
+    path: String,
+    op: String,
+}
+pub(super) async fn convert(
+    State(s): State<App>,
+    h: HeaderMap,
+    Form(f): Form<Import>,
+) -> Api<Response> {
+    let raw = validate(&s, &h, &f.csrf)?;
+    let dir = s.store.0.join("editions");
+    if f.op == "preview" && source(&f.path) {
+        let lib = f.key.clone();
+        let root = request(&s, raw.clone(), false, move |c, u, _| {
+            can(c, u)?;
+            c.query_row(
+                "SELECT root FROM libraries JOIN grants ON id=library WHERE user=? AND library=?",
+                params![u.id, lib],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or(MISSING)
+        })
+        .await?;
+        let gate = s.provider.clone().try_acquire_owned().map_err(|_| BUSY)?;
+        let path = f.path.clone();
+        let folder = dir.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            fs::create_dir_all(&folder)?;
+            let t = generate(&folder, &root, &path)?;
+            if let Err(e) = validate_copy(&folder, &t) {
+                let _ = fs::remove_file(folder.join(&t.rel));
+                return Err(e);
+            }
+            Ok(t)
+        })
+        .await
+        .map_err(|_| BUSY)?;
+        let Ok(t) = result else {
+            return Ok(Redirect::to("/epub?notice=failed").into_response());
+        };
+        let cleanup = dir.join(&t.rel);
+        let result = request(&s, raw, true, move |c, u, _| {
+            can(c, u)?;
+            if !c
+                .prepare("SELECT 1 FROM grants WHERE user=? AND library=?")?
+                .exists(params![u.id, f.key])?
+            {
+                return Err(FORBIDDEN);
+            }
+            t.file(&dir.to_string_lossy()).map_err(|_| MISSING)?;
+            let key = id();
+            c.execute(
+                "INSERT INTO ebook_preview VALUES(?,?,?,?,?,?,?,?,?)",
+                params![
+                    key,
+                    u.id,
+                    f.key,
+                    f.path,
+                    t.title,
+                    t.author,
+                    dir.to_string_lossy(),
+                    json!([t]).to_string(),
+                    now() + HOUR
+                ],
+            )?;
+            Ok(key)
+        })
+        .await;
+        return Ok(match result {
+            Ok(key) => Redirect::to(&format!("/epub?job={key}")).into_response(),
+            Err(_) => {
+                let _ = fs::remove_file(cleanup);
+                Redirect::to("/epub?notice=failed").into_response()
+            }
+        });
+    }
+    let (dest,remove)=request(&s,raw,true,move|c,u,_|{
+        can(c,u)?;
+        let b=preview(c,u,&f.key)?;
+        let t=b.tracks.first().ok_or(MISSING)?;
+        let result=match f.op.as_str(){
+            "add"=>{
+                t.file(&b.root).map_err(|_|MISSING)?;
+                let digest=crate::catalog::recording(&b.tracks);
+                if c.prepare("SELECT 1 FROM items WHERE library=?1 AND active<>0 AND digest IN (?2,'copy:upload:'||?2)")?.exists(params![b.library,digest])?{return Err(CONFLICT)}
+                if c.execute("INSERT OR IGNORE INTO items VALUES(?,?,?,1,?,?,?,'epub',?)",params![b.id,b.library,format!("copy:{}",t.digest),now(),b.title,b.author,json!(b.tracks).to_string()])?!=1{return Err(CONFLICT)}
+                if c.execute("INSERT OR IGNORE INTO reading_copies SELECT id,root,library,source FROM ebook_preview WHERE id=?",[&b.id])?!=1{return Err(CONFLICT)}
+                reconcile(c)?;
+                (format!("/book/{}",b.id),None)
+            }
+            "discard"=>("/epub".into(),Some(t.rel.clone())),
+            _=>return Err(BAD)
+        };
+        c.execute("DELETE FROM ebook_preview WHERE id=?",[&f.key])?;
+        Ok(result)
+    }).await?;
+    if let Some(path) = remove {
+        let _ = fs::remove_file(dir.join(path));
+    }
+    Ok(Redirect::to(&dest).into_response())
+}

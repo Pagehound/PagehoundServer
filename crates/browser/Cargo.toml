@@ -1,0 +1,24 @@
+[package]
+name = "pagehound-browser"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wasm-bindgen = "=0.2.131"
+wasm-bindgen-futures = "0.4.81"
+js-sys = "0.3.108"
+web-sys = {version="0.3.108",features=[
+    "CssStyleDeclaration","MediaQueryList","Window","Document","HtmlDocument","HtmlElement","HtmlInputElement","HtmlSelectElement","Element","Node","NodeList",
+    "Event","MouseEvent","KeyboardEvent","EventTarget","HtmlMediaElement","HtmlAudioElement","Location",
+    "File","FileList","Blob","DataTransfer","DragEvent","AbortController","AbortSignal","FormData","RequestInit","RequestCredentials","Response","Headers","Url","History","HtmlFormElement","HtmlDialogElement","FocusOptions",
+    "Storage","DomParser","SupportedType","Navigator","DomRect","HtmlButtonElement","HtmlAnchorElement"
+]}
+
+[dependencies.serde_json]
+workspace=true

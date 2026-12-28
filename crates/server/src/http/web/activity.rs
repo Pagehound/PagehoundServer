@@ -1,0 +1,310 @@
+use super::*;
+use view::{cover, length};
+
+pub(super) fn convert(c: &Connection, u: &User, b: &Book, key: &str, q: &Options) -> Api<Markup> {
+    if b.kind != "audio" || !rights(c, u)?.convert {
+        return Err(FORBIDDEN);
+    }
+    let chapters = media::chapters(b);
+    let fmt = if q.format.is_empty() {
+        setting(c, "format", "m4b")?
+    } else {
+        q.format.clone()
+    };
+    let format = if chapters.len() < 2 || !matches!(fmt.as_str(), "mp3" | "opus") {
+        "m4b"
+    } else {
+        &fmt
+    };
+    let kbps = setting(
+        c,
+        "bitrate",
+        match format {
+            "opus" => "48",
+            "mp3" => "128",
+            _ => "96",
+        },
+    )?;
+    let days = setting(c, "zip", "7")?;
+    Ok(html! {section.panel{
+        a.back href=(format!("/book/{}",b.id)){(b.title)}
+        h1{"Convert audio"}
+        p{"The original recording, listening progress and bookmarks stay in place."}
+        nav.browse{
+            @for (ext,name) in [("m4b","M4B"),("mp3","MP3"),("opus","Opus")]{
+                @if ext=="m4b"||chapters.len()>1{a aria-current=[(format==ext).then_some("page")] href=(format!("?format={ext}")){(name)}}
+            }
+        }
+        h2{(if format=="m4b"{"One audiobook"}else{"One file per chapter"})}
+        @if format=="m4b"{p{"An AAC copy with chapter markers will appear under Editions."}}
+        @else {p{"Download the ZIP from Activity within "(days)" days."}}
+        @if chapters.len()<2{small{"Chapter exports need at least two chapters."}}
+        details{summary{(b.tracks.len())" source tracks · "(chapters.len())" chapters · "(length(b.duration()))}
+            ol{@for t in &b.tracks{li{(t.filename())" · "(length(t.secs))}}}
+        }
+        form method="post" action="/web/work"{
+            (field("csrf",key))(field("item",&b.id))(field("op","start"))(field("kind",format))
+            details{summary{"Audio settings"}
+                div.fields{label{"Bitrate" select #kbps name="bitrate"{@for rate in ["48","64","96","128","192"]{option selected[rate==kbps] value=(rate){(rate)" kbps"}}}}
+                label{"Channels" select name="channels"{option value="2"{"Stereo"}option value="1"{"Mono"}}}}
+            }
+            p #estimate data-duration=(b.duration()){"About "((b.duration()*kbps.parse::<f64>().unwrap_or(96.)/8000.).ceil() as i64)" MB"}
+            button.primary{"Convert to "(format.to_uppercase())}
+        }
+    }})
+}
+
+// Match the fixed 26-second analysis windows, including short track tails.
+// The waveform is a progress meter. Its shape does not represent audio samples.
+fn checked_seconds(b: &Book, mut cursor: i64) -> f64 {
+    let mut seconds = 0.;
+    for t in &b.tracks {
+        if cursor <= 0 {
+            break;
+        }
+        seconds += t.secs.min(cursor as f64 * 26.);
+        cursor -= (t.secs / 26.).ceil() as i64;
+    }
+    seconds
+}
+fn percent(value: f64) -> String {
+    if value > 0. && value < 1. {
+        "<1%".into()
+    } else {
+        format!("{}%", value.floor())
+    }
+}
+pub(super) fn wave(value: f64, compact: bool) -> Markup {
+    use std::fmt::Write;
+    let mut paths = [String::new(), String::new()];
+    let count = if compact { 96 } else { 132 };
+    for i in 0..count {
+        let x = i as f64 / count as f64;
+        let peak = |center: f64, width: f64| (-((x - center) / width).powi(2)).exp();
+        let h = (3.
+            + (25. * peak(0.01, 0.039)
+                + 8. * peak(0.085, 0.043)
+                + 27. * peak(0.236, 0.048)
+                + 6. * peak(0.35, 0.032)
+                + 30. * peak(0.48, 0.06)
+                + 7. * peak(0.59, 0.034)
+                + 20. * peak(0.724, 0.05)
+                + 8. * peak(0.83, 0.035)
+                + 27. * peak(0.946, 0.05))
+                * (0.88 + 0.12 * (x * 398.).sin()))
+        .round() as i32;
+        let _ = write!(
+            paths[usize::from(x * 100. < value)],
+            "M{} {}v{}",
+            i * 5 + 2,
+            36 - h,
+            h * 2
+        );
+    }
+    html! {
+        svg.wave.compact[compact] viewBox=(format!("0 0 {} 72",count*5)) preserveAspectRatio="none" role="progressbar" aria-label="Progress" aria-valuenow=(value) aria-valuemin="0" aria-valuemax="100" stroke-linecap="round" stroke-width="2.9" fill="none"{
+            path.rest d=(&paths[0]){}path d=(&paths[1]){}
+        }
+    }
+}
+fn completion(b: &Book, cursor: i64, pct: i64) -> f64 {
+    if cursor > 0 && b.duration() > 0. && pct < 100 {
+        (100. * checked_seconds(b, cursor) / b.duration()).min(99.99)
+    } else {
+        pct as f64
+    }
+}
+fn again(key: &str, audio: &str, ebook: &str, manage: bool) -> Markup {
+    html! {details.again{
+        summary{(if manage{"Analyze again"}else{"Request reanalysis"})}
+        p{"Pagehound will match this pair again from the beginning. Existing matches stay available until the new analysis succeeds. Your places and bookmarks are kept."}
+        form method="post" action="/web/work"{
+            (field("csrf",key))(field("op","start"))(field("kind","align"))(field("item",audio))(field("key",ebook))
+            button.primary{(if manage{"Start new analysis"}else{"Send request"})}
+        }
+    }}
+}
+pub(super) fn status(c: &Connection, u: &User, b: &Book, key: &str, q: &Options) -> Api<Markup> {
+    let row = c.query_row("SELECT id,state,progress,cursor,note FROM work WHERE item=? AND ebook=? AND kind='align' ORDER BY updated DESC,rowid DESC LIMIT 1",params![b.id,q.job],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?))).optional()?;
+    let ready = c
+        .prepare("SELECT 1 FROM work WHERE item=? AND ebook=? AND kind='align' AND state='ready'")?
+        .exists(params![b.id, q.job])?;
+    Ok(html! {
+        div.row.pane-title{
+            h2.grow{"Read along"}
+            @if let Some((id,state,_,_,_))=&row{a href=(format!("/activity?job={id}")){(if matches!(state.as_str(),"running"|"queued"|"paused"){"View progress"}else{"View details"})}}
+        }
+        @if let Some((id,state,progress,cursor,note))=&row{
+            @let running=matches!(state.as_str(),"running"|"paused"|"queued");
+            @let value=completion(b,*cursor,*progress);
+            div data-meter=(format!("{id}-{state}")){div.row.meter-label data-live[running||state=="requested"]{
+                span.grow{(label(state,"align"))} @if running{strong{(percent(value))}}
+            }
+            @if running{(wave(value,true))}@if state=="queued"&&!note.is_empty(){p{(note)}}}
+            @if ready && state!="ready"{p{"The previous matches are still available."}}
+            @else if state=="mismatch"{p{"These editions don’t match closely enough. You can still read and listen separately."}}
+        }
+        @if row.as_ref().is_some_and(|(_,state,_,_,_)|matches!(state.as_str(),"ready"|"failed"|"mismatch"|"canceled")){
+            (again(key,&b.id,&q.job,rights(c,u)?.analyze))
+        }@else if row.is_none(){
+            p{"Match the narration to the text to switch at the same passage."}
+            form method="post" action="/web/work"{
+                (field("csrf",key))(field("op","start"))(field("kind","align"))(field("item",&b.id))(field("key",&q.job))
+                button{(if rights(c,u)?.analyze{"Analyze editions"}else{"Request analysis"})}
+            }
+        }
+    })
+}
+fn label<'a>(state: &'a str, kind: &str) -> &'a str {
+    match state {
+        "running" if kind == "align" => "Matching narration",
+        "running" => "Converting audio",
+        "queued" => "Waiting to start",
+        "ready" => "Ready",
+        "failed" => "Needs attention",
+        "paused" => "Paused",
+        "canceled" => "Canceled",
+        "requested" => "Requested",
+        "mismatch" => "Edition mismatch",
+        "expired" | "removed" => "Removed",
+        _ => state,
+    }
+}
+pub(super) fn editions(c: &Connection, u: &User, b: &Book, key: &str) -> Api<Markup> {
+    let mut st=c.prepare("SELECT id,bitrate FROM work WHERE kind='m4b' AND state='ready' AND item=? ORDER BY updated DESC")?;
+    Ok(html! {
+        @for row in st.query_map([&b.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?{
+            @let (id,kbps)=row?;
+            details{summary{"M4B · "(kbps)" kbps"}
+                audio controls preload="none" src=(format!("/web/output/{id}?view=play")){}
+                @if u.download{a.line download href=(format!("/web/output/{id}")){"Download M4B"}}
+                @if rights(c,u)?.convert{form method="post" action="/web/work"{
+                    (field("csrf",key))(field("key",&id))(field("item",&b.id))
+                    button name="op" value="discard"{"Remove this copy"}
+                }}
+            }
+        }
+    })
+}
+pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
+    let access = rights(c, u)?;
+    let mut st=c.prepare("SELECT w.id,w.item,w.kind,w.state,w.progress,w.note,w.processor,w.seconds,w.bitrate,w.ebook,w.cursor,w.expires
+      FROM work w JOIN items i ON i.id=w.item JOIN grants g ON g.library=i.library AND g.user=?1 WHERE i.active=1
+      AND (w.ebook IS NULL OR EXISTS(SELECT 1 FROM joined_books j WHERE j.user=?1 AND j.audio=w.item AND j.ebook=w.ebook))
+      AND (?2='' OR w.id=?2)
+      AND (?2!='' OR w.kind!='align' OR w.id=(SELECT x.id FROM work x WHERE x.item=w.item AND x.ebook=w.ebook AND x.kind='align' ORDER BY x.updated DESC,x.rowid DESC LIMIT 1))
+      AND (w.kind IN ('align','m4b') OR ?3) ORDER BY w.state IN ('running','requested','queued','paused') DESC,w.updated DESC LIMIT 80")?;
+    let mut rows = st.query(params![u.id, q.job, access.convert])?;
+    let mut jobs = vec![];
+    while let Some(r) = rows.next()? {
+        let s = |i| r.get::<_, String>(i);
+        let (id, item, kind, state, progress) = (s(0)?, s(1)?, s(2)?, s(3)?, r.get::<_, i64>(4)?);
+        let b = book(c, &u.id, &item)?;
+        let analysis = kind == "align";
+        let manage = if analysis {
+            access.analyze
+        } else {
+            access.convert
+        };
+        let active = matches!(
+            state.as_str(),
+            "running" | "queued" | "paused" | "requested"
+        );
+        let detail = !q.job.is_empty();
+        let expired = r.get::<_, Option<i64>>(11)?.is_some_and(|v| v <= now());
+        let mate = if analysis {
+            Some(book(c, &u.id, &s(9)?)?)
+        } else {
+            None
+        };
+        let cursor = r.get::<_, i64>(10)?;
+        let value = if analysis {
+            completion(&b, cursor, progress)
+        } else {
+            progress as f64
+        };
+        let elapsed = r.get::<_, f64>(7)?;
+        let title = if analysis {
+            "Read-along analysis".to_string()
+        } else {
+            format!("Convert to {}", kind.to_uppercase())
+        };
+        let voices = view::narrators(&b);
+        let url = format!("/book/{item}");
+        jobs.push(html!{
+            @if detail{a.back href=(&url){"Book"}}
+            section.job.focusjob[detail] data-live[active]{
+                a.job-cover href=(&url) aria-label=(format!("Open {}",b.title)){
+                    div.duo[analysis]{
+                        @if let Some(e)=mate.as_ref(){(cover(e,detail))}
+                        (cover(&b,detail))
+                    }
+                    @if detail{
+                        h2{(b.title)}span{(b.author)}
+                        @if !voices.is_empty(){small{"Read by "(voices)}}
+                    }
+                }
+                div.job-body{
+                    @if detail{h1{(title)}}@else{
+                        small{(title)}
+                        h2{a href=(format!("/activity?job={id}")){(b.title)}}
+                    }
+                    div data-meter=(format!("{id}-{state}-{}",s(6)?)){div.row.meter-label{strong.grow{(label(&state,&kind))} @if active{span{(percent(value))}}}
+                    @if active{
+                        (wave(value,!detail))
+                        div.row.estimate{
+                            @if analysis{span.grow{(length(checked_seconds(&b,cursor)))" of "(length(b.duration()))" checked"}}
+                            @if state=="running"&&value>0.&&elapsed>2.{
+                                span{"About "(length(elapsed*(100.-value)/value))" left"}
+                            }
+                        }
+                        @if detail && analysis && state=="running"{p.muted{"Pagehound is matching spoken passages to the ebook on your server. You can keep reading or listening separately."}}
+                        @if s(6)?.starts_with("Downloading "){small{(s(6)?)}}
+                    }
+                    @if !s(5)?.is_empty(){p{(s(5)?)}}
+                    }
+                    @if state=="mismatch"{p{"Too few passages matched. Both saved places are unchanged."}}
+                    div.job-links{
+                    @if state=="ready" && !expired{
+                        @if analysis{a.primary href=(&url){"Choose where to continue"}}
+                        @else if u.download{a.primary download href=(format!("/web/output/{id}")){"Download "(if kind=="m4b"{"M4B"}else{"ZIP"})}}
+                        @if let Some(until)=r.get::<_,Option<i64>>(11)?{small{"Expires in "(length((until-now()) as f64/1000.))}}
+                    }
+                    @if !detail{a.job-link href=(format!("/activity?job={id}")){"View details"}}
+                    }
+                    @if detail{
+                        @if analysis && !active && !c.prepare("SELECT 1 FROM work WHERE item=? AND kind='align' AND state IN ('running','queued','paused','requested','stopping')")?.exists([&b.id])?{
+                            (again(key,&b.id,&s(9)?,manage))
+                        }
+                        @if manage && (analysis||u.download) && (active || state=="failed"){
+                            form.row.job-actions method="post" action="/web/work"{
+                                (field("csrf",key))(field("item",&item))(field("key",&id))
+                                @if matches!(state.as_str(),"paused"|"requested"|"failed"){
+                                    button.primary name="op" value="resume"{(match state.as_str(){"requested"=>"Approve","failed"=>"Retry",_=>"Resume"})}
+                                }@else{button.primary name="op" value="pause"{svg width="14" height="16" aria-hidden="true" fill="currentColor"{path d="M2 1h3v14H2zM9 1h3v14H9z"{}}"Pause"}}
+                                @if active{details{summary{(if analysis{"Cancel analysis"}else{"Cancel conversion"})}p{"This stops the job for everyone. Original files and saved places are unchanged."}button name="op" value="cancel"{"Confirm cancellation"}}}
+                            }
+                            @if !analysis && active{small{"Resuming a conversion restarts the encoder."}}
+                        }
+                        details.technical{summary{"Technical details"}
+                            @if analysis{p{(s(6)?)}p data-meter=(format!("{id}-windows")){(cursor)" windows processed"}}
+                            @else{p{(r.get::<_,i64>(8)?)" kbps · "(b.tracks.len())" source tracks"}}
+                        }
+                    }
+                }
+            }
+        });
+    }
+    Ok(html! {section.activity-page #activity{
+        @if q.job.is_empty(){h1{"Activity"}}
+        @if jobs.is_empty(){p{"No jobs here yet. Open a book to analyze its editions or convert audio."}}
+        @for job in jobs{(job)}
+    }})
+}
+#[test]
+fn progress_keeps_partial_first_percent() {
+    assert_eq!(percent(0.), "0%");
+    assert_eq!(percent(0.04), "<1%");
+    assert_eq!(percent(78.9), "78%");
+    assert_eq!(percent(100.), "100%");
+}

@@ -1,0 +1,456 @@
+use super::*;
+use axum::{
+    Form,
+    extract::OriginalUri,
+    http::Method,
+    response::{Html, Redirect},
+};
+use maud::{DOCTYPE, Html as Markup, html};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+
+mod actions;
+mod appearance;
+use appearance::document;
+mod artwork;
+pub(super) use artwork::Previews;
+mod activity;
+mod editions;
+mod handoff;
+mod import;
+pub(crate) mod jobs;
+mod members;
+mod metadata;
+use members::rights;
+mod ratings;
+mod settings;
+mod stacks;
+mod themes;
+pub(super) mod uploads;
+mod variants;
+mod view;
+use actions::*;
+use editions::*;
+pub(super) use uploads::Uploads;
+
+const COOKIE: &str = "__Host-pagehound";
+const FORBIDDEN: Error = Error(Code::FORBIDDEN);
+const CONFLICT: Error = Error(Code::CONFLICT);
+
+pub(super) fn routes(server: App) -> Router<App> {
+    let router = Router::new()
+        .route("/web/work", post(jobs::submit))
+        .route("/web/output/{id}", get(jobs::artifact))
+        .route("/activity", get(page))
+        .route("/convert/{item}", get(page))
+        .route("/along/{item}", get(page))
+        .route("/switch/{item}", get(page))
+        .route("/join/{id}", get(page))
+        .route("/authors", get(page))
+        .route("/author/{id}", get(page))
+        .route("/series", get(page))
+        .route("/web/photo/{id}", get(photo))
+        .route(
+            "/library.css",
+            image("text/css; charset=utf-8", include_bytes!("web/library.css")),
+        )
+        .route(
+            "/serif.woff2",
+            image("font/woff2", include_bytes!("../brand/source-serif.woff2")),
+        )
+        .route(
+            "/font-license",
+            image(
+                "text/plain; charset=utf-8",
+                include_bytes!("../brand/OFL.txt"),
+            ),
+        )
+        .route("/", get(page))
+        .route("/library", get(page))
+        .route("/collections", get(page))
+        .route("/covers/{id}", get(page))
+        .route("/portraits/{id}", get(page))
+        .route("/web/art/search", post(artwork::search))
+        .route("/web/art/save", post(artwork::save))
+        .route("/web/art/image/{nonce}", get(artwork::image))
+        .route("/edit/{id}", get(page))
+        .route("/web/match", post(metadata::search))
+        .route("/web/metadata", post(metadata::update))
+        .route("/epub", get(page))
+        .route("/web/epub", post(import::convert))
+        .route("/admin", get(page))
+        .route("/themes", get(page))
+        .route("/web/settings", post(settings::update))
+        .route("/web/themes", post(themes::search))
+        .route("/web/install", post(themes::confirm))
+        .route("/settings", get(page))
+        .route("/book/{item}", get(page))
+        .route("/listen/{item}", get(page))
+        .route("/read/{item}", get(page))
+        .route("/upload", get(page))
+        .route("/web/uploads", post(uploads::begin))
+        .route("/web/uploads/{id}/check", post(uploads::check))
+        .route("/web/uploads/{id}/publish", post(uploads::publish))
+        .route("/web/uploads/{id}/cancel", post(uploads::cancel))
+        .route("/add-reader", get(page))
+        .route("/web/users", post(members::save))
+        .route("/web/sign-in", post(sign_in))
+        .route("/web/sign-out", post(sign_out))
+        .route("/web/change", post(change))
+        .route("/web/position", post(position))
+        .route("/web/cover/{item}", get(cover))
+        .route("/web/audio/{item}/{index}", get(file))
+        .route("/web/download/{item}/{index}", get(file))
+        .layer(DefaultBodyLimit::max(262144));
+    #[cfg(feature = "web-ui")]
+    let router = router
+        .route(
+            "/player.js",
+            image(
+                "text/javascript; charset=utf-8",
+                include_bytes!("../../generated/player.js"),
+            ),
+        )
+        .route(
+            "/player_bg.wasm",
+            image(
+                "application/wasm",
+                include_bytes!("../../generated/player_bg.wasm"),
+            ),
+        );
+    router
+        .route(
+            "/web/uploads/{id}/chunk/{offset}",
+            post(uploads::chunk).layer(DefaultBodyLimit::max(uploads::CHUNK)),
+        )
+        .route(
+            "/web/art/upload/{kind}/{id}",
+            post(artwork::upload).layer(DefaultBodyLimit::max(9 * 1024 * 1024)),
+        )
+        .route(
+            "/web/import",
+            post(themes::upload).layer(DefaultBodyLimit::max(9 * 1024 * 1024)),
+        )
+        .layer(axum::middleware::from_fn_with_state(server, web_headers))
+}
+
+async fn web_headers(
+    State(s): State<App>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if req.headers().contains_key(header::AUTHORIZATION) {
+        return FORBIDDEN.into_response();
+    }
+    if !req.headers().contains_key(header::HOST)
+        && let Some(host) = req
+            .uri()
+            .authority()
+            .and_then(|v| header::HeaderValue::from_str(v.as_str()).ok())
+    {
+        req.headers_mut().insert(header::HOST, host);
+    }
+    let raw = cookie(req.headers());
+    let day = appearance::hint(req.headers());
+    let mut response = next.run(req).await;
+    let style = appearance::finish(&s, &mut response, raw, day).await;
+    let h = response.headers_mut();
+    h.insert(header::CONTENT_SECURITY_POLICY,header::HeaderValue::from_str(&format!("default-src 'none'; img-src 'self'; style-src 'self'{style}; font-src 'self'; media-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")).unwrap());
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        "cross-origin-resource-policy",
+        header::HeaderValue::from_static("same-origin"),
+    );
+    response
+}
+
+fn cookie(h: &HeaderMap) -> Option<String> {
+    let mut cookies = h
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(|(k, _)| *k == COOKIE);
+    let (_, v) = cookies.next()?;
+    (cookies.next().is_none()
+        && v.len() == 72
+        && v.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+    .then(|| v.to_owned())
+}
+fn token() -> String {
+    format!("{}{}", id(), id())
+}
+fn with_cookie(mut res: Response, v: &str, ttl: i64) -> Response {
+    res.headers_mut().insert(
+        header::SET_COOKIE,
+        format!("{COOKIE}={v}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={ttl}")
+            .parse()
+            .unwrap(),
+    );
+    res
+}
+fn csrf(raw: &str) -> String {
+    digest(&format!("form:{raw}"))
+}
+fn access(raw: &str) -> String {
+    format!("web:{}", digest(raw))
+}
+fn validate(s: &App, h: &HeaderMap, key: &str) -> Api<String> {
+    let raw = cookie(h).ok_or(FORBIDDEN)?;
+    let from = h
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(FORBIDDEN)?;
+    let allowed = if let Some(origin) = &s.origin {
+        from == origin
+    } else if let Some(host) = h.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        from == format!("https://{host}")
+            || (from == format!("http://{host}")
+                && matches!(host.split(':').next(), Some("localhost" | "127.0.0.1")))
+    } else {
+        false
+    };
+    if !allowed
+        || key != csrf(&raw)
+        || h.get("sec-fetch-site").is_some_and(|v| v != "same-origin")
+        || h.get_all(header::ORIGIN).iter().count() != 1
+    {
+        return Err(FORBIDDEN);
+    }
+    Ok(raw)
+}
+async fn request<T: Send + 'static>(
+    s: &App,
+    raw: String,
+    write: bool,
+    work: impl FnOnce(&Connection, &User, &str) -> Api<T> + Send + 'static,
+) -> Api<T> {
+    s.run(move |c| {
+        let tx = c.transaction_with_behavior(if write {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        })?;
+        let user = authenticate(&tx, &access(&raw))?;
+        let result = work(&tx, &user, &csrf(&raw))?;
+        tx.commit()?;
+        Ok(result)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct Login {
+    username: String,
+    password: String,
+    csrf: String,
+}
+async fn sign_in(State(s): State<App>, h: HeaderMap, Form(f): Form<Login>) -> Api<Response> {
+    let prior = validate(&s, &h, &f.csrf)?;
+    let result = open_login(
+        s.clone(),
+        Credentials {
+            username: f.username,
+            password: f.password,
+        },
+        move |tx, login| {
+            let new = token();
+            tx.execute("DELETE FROM logins WHERE access=?", [access(&prior)])?;
+            if tx.execute(
+                "UPDATE logins SET access=?,access_until=expires WHERE id=?",
+                params![access(&new), login],
+            )? != 1
+            {
+                return Err(DENIED);
+            }
+            Ok(new)
+        },
+    )
+    .await;
+    match result {
+        Ok(raw) => Ok(with_cookie(
+            Redirect::to("/").into_response(),
+            &raw,
+            30 * 86400,
+        )),
+        Err(Error(Code::UNAUTHORIZED)) => {
+            signin_page(
+                &s,
+                &h,
+                Code::UNAUTHORIZED,
+                "Check your username and password and try again.",
+            )
+            .await
+        }
+        Err(Error(Code::TOO_MANY_REQUESTS)) => {
+            signin_page(
+                &s,
+                &h,
+                Code::TOO_MANY_REQUESTS,
+                "Too many attempts. Try again in a minute.",
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    }
+}
+#[derive(Deserialize)]
+struct Exit {
+    csrf: String,
+}
+async fn sign_out(State(s): State<App>, h: HeaderMap, Form(f): Form<Exit>) -> Api<Response> {
+    let raw = validate(&s, &h, &f.csrf)?;
+    s.run(move |c| {
+        c.execute("DELETE FROM logins WHERE access=?", [access(&raw)])?;
+        Ok(())
+    })
+    .await?;
+    let mut res = with_cookie(Redirect::to("/").into_response(), "", 0);
+    appearance::clear_hint(&mut res);
+    Ok(res)
+}
+
+async fn signin_page(_s: &App, h: &HeaderMap, status: Code, msg: &str) -> Api<Response> {
+    Ok(welcome(h, status, msg))
+}
+fn welcome(h: &HeaderMap, status: Code, msg: &str) -> Response {
+    let old = cookie(h);
+    let raw = old.clone().unwrap_or_else(token);
+    let body = html! {main.signin{
+        img.portrait src="/pagehound.webp" width="880" height="880" alt="";
+        section{
+            h1{"Pagehound"}
+            form method="post" action="/web/sign-in"{
+                (field("csrf",&csrf(&raw)))
+                label for="username"{"Username"}
+                input #username name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required;
+                label for="password"{"Password"}
+                input #password name="password" type="password" autocomplete="current-password" required;
+                @if !msg.is_empty(){p.error role="alert"{(msg)}}
+                button.primary type="submit"{"Sign in"}
+            }
+            a.muted href="/connect"{"Connect app"}
+        }
+    }};
+    let response = (
+        status,
+        Html(appearance::markup("Sign in", body, false, "", "", "")),
+    )
+        .into_response();
+    if old.is_none() {
+        with_cookie(response, &raw, 3600)
+    } else {
+        response
+    }
+}
+fn field(name: &str, value: &str) -> Markup {
+    html! {input type="hidden" name=(name) value=(value);}
+}
+fn enc(s: &str) -> String {
+    utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Options {
+    job: String,
+    via: String,
+    series: String,
+    author: String,
+    q: String,
+    format: String,
+    state: String,
+    sort: String,
+    collection: String,
+    page: u32,
+    spine: Option<usize>,
+    paragraph: Option<usize>,
+    at: Option<f64>,
+    #[serde(skip)]
+    seek: bool,
+    view: String,
+    notice: String,
+    find: String,
+}
+async fn page(
+    State(s): State<App>,
+    h: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    Query(q): Query<Options>,
+) -> Api<Response> {
+    let Some(raw) = cookie(&h) else {
+        return signin_page(&s, &h, Code::OK, "").await;
+    };
+    let path = uri.path().to_owned();
+    let result = request(&s, raw, false, move |c, u, key| {
+        view::render(c, u, key, &path, q)
+    })
+    .await;
+    match result{
+        Err(Error(Code::UNAUTHORIZED))=>signin_page(&s,&h,Code::OK,"").await,
+        Err(Error(Code::NOT_FOUND))=>Ok((Code::NOT_FOUND,document("Unavailable",html!{main.message{h1{"Book unavailable"}p{"This book has moved or you no longer have access."}a href="/library"{"Back to library"}}},false)).into_response()),
+        Ok(res)=>Ok(res),
+        Err(e)=>Err(e)
+    }
+}
+async fn photo(State(s): State<App>, h: HeaderMap, Path(id): Path<String>) -> Api<Response> {
+    request(&s, cookie(&h).ok_or(DENIED)?, false, move |c, u, _| {
+        directories::portrait(c, u, &id)
+    })
+    .await
+}
+async fn cover(State(s): State<App>, h: HeaderMap, Path(item): Path<String>) -> Api<Response> {
+    let b = request(&s, cookie(&h).ok_or(DENIED)?, false, move |c, u, _| {
+        book(c, &u.id, &item)
+    })
+    .await?;
+    media::render_cover(s, b).await
+}
+async fn file(
+    State(s): State<App>,
+    h: HeaderMap,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    Path((item, index)): Path<(String, usize)>,
+) -> Api<Response> {
+    let download = uri.path().starts_with("/web/download/");
+    let (b, login) = request(&s, cookie(&h).ok_or(DENIED)?, false, move |c, u, _| {
+        let b = book(c, &u.id, &item)?;
+        if (download && !u.download) || (!download && b.kind != "audio") {
+            return Err(FORBIDDEN);
+        }
+        Ok((b, u.login.clone()))
+    })
+    .await?;
+    stream::browser(s, h, method, b, index, login, download).await
+}
+pub(crate) fn refresh_pairs(s: &Store) {
+    if let Ok(c) = s.connect() {
+        let _ = reconcile(&c);
+    }
+}
+pub(crate) fn scan_due(s: &Store, elapsed: u64, default: u64) -> bool {
+    let Ok(c) = s.connect() else { return false };
+    if setting(&c, "pending_scan", "no").is_ok_and(|v| v == "yes")
+        && c.execute("DELETE FROM server_options WHERE name='pending_scan'", [])
+            .is_ok_and(|n| n > 0)
+    {
+        return true;
+    }
+    match setting(&c, "scan", "default").as_deref() {
+        Ok("manual") => false,
+        Ok("hour") => elapsed >= 3600,
+        Ok("night") => elapsed >= 3600 && now() / HOUR % 24 == 2,
+        _ => elapsed >= default,
+    }
+}
+pub(super) fn name(c: &Connection) -> String {
+    setting(c, "name", "Pagehound").unwrap_or_else(|_| "Pagehound".into())
+}

@@ -1,0 +1,498 @@
+use super::*;
+use anyhow::{Context, Result, ensure};
+use roxmltree::Document;
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Cursor, Read},
+};
+use zip::ZipArchive;
+
+const MAX_ART: usize = 16 * 1024 * 1024;
+fn entry(zip: &mut ZipArchive<File>, name: &str, cap: usize) -> Result<Vec<u8>> {
+    ensure!(
+        !name.contains('\\') && name.split('/').all(|s| !matches!(s, "" | "." | "..")),
+        "invalid package path"
+    );
+    let mut buf = vec![];
+    zip.by_name(name)?
+        .take(cap as u64 + 1)
+        .read_to_end(&mut buf)?;
+    ensure!(buf.len() <= cap, "entry too large");
+    Ok(buf)
+}
+
+fn link(parent: &str, name: &str) -> Option<String> {
+    let name = percent_encoding::percent_decode_str(name.split('#').next()?)
+        .decode_utf8()
+        .ok()?;
+    if name.starts_with('/') || name.contains([':', '\\']) {
+        return None;
+    }
+    let mut parts: Vec<_> = parent.split('/').collect();
+    parts.pop();
+    for part in name.split('/') {
+        match part {
+            "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            "" => return None,
+            s => parts.push(s),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+pub(super) struct Package {
+    zip: ZipArchive<File>,
+    cover: Option<String>,
+    pub(super) spine: Vec<String>,
+    toc: Vec<String>,
+    description: String,
+    pub(super) language: Option<String>,
+}
+fn xml(src: &str) -> Result<Document<'_>> {
+    Ok(Document::parse_with_options(
+        src,
+        roxmltree::ParsingOptions {
+            nodes_limit: 125000,
+            ..Default::default()
+        },
+    )?)
+}
+impl Package {
+    pub(super) fn open(b: &Book) -> Result<Self> {
+        let mut zip = ZipArchive::new(b.tracks[0].file(&b.root)?)?;
+        ensure!(zip.len() <= 50000, "large EPUB");
+        let container = String::from_utf8(entry(&mut zip, "META-INF/container.xml", 128 * 1024)?)?;
+        let doc = xml(&container)?;
+        let path = doc
+            .descendants()
+            .find(|n| n.has_tag_name("rootfile"))
+            .and_then(|n| n.attribute("full-path"))
+            .context("missing package")?;
+        let opf = String::from_utf8(entry(&mut zip, path, 2097152)?)?;
+        let doc = xml(&opf)?;
+        let mut cover = None;
+        let mut ncx = None;
+        let mut nav = None;
+        let mut files = HashMap::new();
+        let cover_id = doc
+            .descendants()
+            .find(|n| n.attribute("name") == Some("cover"))
+            .and_then(|n| n.attribute("content"));
+        for n in doc.descendants().filter(|n| n.has_tag_name("item")) {
+            let Some(id) = n.attribute("id") else {
+                continue;
+            };
+            let Some(file) = n.attribute("href").and_then(|name| link(path, name)) else {
+                continue;
+            };
+            let prop = n.attribute("properties").unwrap_or("");
+            let mime = n.attribute("media-type").unwrap_or("");
+            if prop.split_whitespace().any(|s| s == "cover-image")
+                || Some(id) == cover_id
+                || (cover.is_none()
+                    && mime.starts_with("image/")
+                    && file.to_lowercase().contains("cover"))
+            {
+                cover = Some(file.clone());
+            }
+            if mime == "application/x-dtbncx+xml" {
+                ncx = Some(file.clone())
+            }
+            if prop.split_whitespace().any(|s| s == "nav") {
+                nav = Some(file.clone())
+            }
+            files.insert(id, file);
+        }
+        let spine: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("itemref"))
+            .map(|n| {
+                n.attribute("idref")
+                    .and_then(|id| files.get(id))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+        ensure!(
+            !spine.is_empty() && spine.len() <= 4096,
+            "invalid reading order"
+        );
+        let mut labels = HashMap::new();
+        if let Some(nav) = ncx.or(nav)
+            && let Ok(bytes) = entry(&mut zip, &nav, 1048576)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && let Ok(tree) = xml(text)
+        {
+            for n in tree.descendants() {
+                let pair = if n.has_tag_name("content") {
+                    n.attribute("src").zip(
+                        n.parent()
+                            .and_then(|p| p.descendants().find(|e| e.has_tag_name("text")))
+                            .and_then(|e| e.text()),
+                    )
+                } else if n.has_tag_name("a") {
+                    n.attribute("href").zip(n.text())
+                } else {
+                    None
+                };
+                if let Some((src, title)) = pair
+                    && let Some(key) = link(&nav, src)
+                {
+                    labels
+                        .entry(key)
+                        .or_insert_with(|| title.trim().chars().take(160).collect::<String>());
+                }
+            }
+        }
+        let toc = spine
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                labels
+                    .remove(name)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("Section {}", i + 1))
+            })
+            .collect();
+        let description = doc
+            .descendants()
+            .find(|n| n.has_tag_name("description"))
+            .and_then(|n| n.text())
+            .unwrap_or("")
+            .chars()
+            .take(1600)
+            .collect();
+        Ok(Self {
+            zip,
+            cover,
+            spine,
+            toc,
+            description,
+            language: doc
+                .descendants()
+                .find(|n| n.tag_name().name() == "language")
+                .and_then(|n| n.text())
+                .map(str::to_owned),
+        })
+    }
+    pub(super) fn paragraphs(&mut self, chapter: usize) -> Result<Vec<String>> {
+        let file = self.spine.get(chapter).context("no section")?;
+        let mut source = String::from_utf8(entry(&mut self.zip, file, 2 * 1024 * 1024)?)?;
+        // EPUB 2 often includes an external XHTML doctype. Never load an
+        // external subset or expand user-defined entities.
+        if let Some(i) = source.find("<!DOCTYPE")
+            && let Some(end) = source[i..].find('>')
+            && !source[i..i + end].contains('[')
+        {
+            source.replace_range(i..=i + end, "");
+        }
+        let mut normalized = String::new();
+        for (i, part) in source.split('&').enumerate() {
+            if i > 0 {
+                if let Some(name) = part
+                    .as_bytes()
+                    .iter()
+                    .take(32)
+                    .position(|&ch| ch == b';')
+                    .map(|end| &part[..end])
+                    && name.bytes().all(|c| c.is_ascii_alphanumeric())
+                    && !matches!(name, "amp" | "lt" | "gt" | "quot" | "apos")
+                {
+                    let encoded = format!("&{name};");
+                    let plain = html_escape::decode_html_entities(&encoded);
+                    if plain != encoded {
+                        normalized.push_str(&plain);
+                        normalized.push_str(&part[name.len() + 1..]);
+                        continue;
+                    }
+                }
+                normalized.push('&');
+            }
+            normalized.push_str(part);
+        }
+        let source = normalized;
+        // Text is the only content crossing the trust boundary. Never insert
+        // publisher HTML, event handlers, styles or external links.
+        let doc = xml(&source)?;
+        let body = doc
+            .descendants()
+            .find(|n| n.has_tag_name("body"))
+            .context("no body")?;
+        let mut rows = vec![String::new()];
+        fn gather(n: roxmltree::Node<'_, '_>, rows: &mut Vec<String>, depth: u8) -> Result<()> {
+            ensure!(depth < 80, "deep markup");
+            if n.is_text() {
+                rows.last_mut().unwrap().push_str(n.text().unwrap_or(""));
+                return Ok(());
+            }
+            let tag = n.tag_name().name();
+            if !n.is_element()
+                || matches!(
+                    tag,
+                    "script"
+                        | "style"
+                        | "svg"
+                        | "math"
+                        | "template"
+                        | "iframe"
+                        | "object"
+                        | "form"
+                        | "audio"
+                        | "video"
+                        | "noscript"
+                )
+                || n.has_attribute("hidden")
+            {
+                return Ok(());
+            }
+            let block = matches!(
+                tag,
+                "p" | "div"
+                    | "br"
+                    | "li"
+                    | "section"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "blockquote"
+                    | "tr"
+                    | "hr"
+            );
+            if block && !rows.last().unwrap().is_empty() {
+                rows.push(String::new())
+            }
+            for child in n.children() {
+                gather(child, rows, depth + 1)?
+            }
+            if block && !rows.last().unwrap().is_empty() {
+                rows.push(String::new())
+            }
+            Ok(())
+        }
+        gather(body, &mut rows, 0)?;
+        Ok(rows
+            .into_iter()
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty())
+            .collect())
+    }
+}
+
+pub(super) struct Section {
+    pub toc: Vec<String>,
+    pub text: Vec<String>,
+}
+pub(super) fn first_text(b: &Book) -> usize {
+    let Ok(mut package) = Package::open(b) else {
+        return 0;
+    };
+    // Image-only front matter can span many sections. Bound total expanded
+    // work as well as the existing per-section and spine limits.
+    let mut remaining = 128_u64 * 1024 * 1024;
+    for i in 0..package.spine.len() {
+        let size = package
+            .zip
+            .by_name(&package.spine[i])
+            .map(|f| f.size())
+            .unwrap_or(0);
+        let Some(rest) = remaining.checked_sub(size.min(2 * 1024 * 1024 + 1)) else {
+            break;
+        };
+        remaining = rest;
+        if package.paragraphs(i).is_ok_and(|rows| !rows.is_empty()) {
+            return i;
+        }
+    }
+    0
+}
+pub(super) fn section(b: &Book, index: usize) -> Result<Section> {
+    let mut p = Package::open(b)?;
+    Ok(Section {
+        text: p.paragraphs(index)?,
+        toc: p.toc,
+    })
+}
+pub(super) fn description(b: &Book) -> String {
+    Package::open(b).map(|p| p.description).unwrap_or_default()
+}
+
+pub(super) fn chapters(b: &Book) -> Vec<(f64, String)> {
+    let mut out = Vec::new();
+    let mut time = 0.;
+    for t in &b.tracks {
+        let before = out.len();
+        if let Some(list) = &t.chapters {
+            out.extend(
+                list.iter()
+                    .map(|(start, title)| (time + start, title.clone())),
+            );
+        }
+        if out.len() == before {
+            out.push((time, t.title.clone()))
+        }
+        time += t.secs;
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
+    out
+}
+
+fn embedded(b: &Book) -> Result<Vec<u8>> {
+    let track = &b.tracks[0];
+    let data = if b.kind == "epub" {
+        let mut p = Package::open(b)?;
+        entry(&mut p.zip, &p.cover.context("no cover")?, MAX_ART)?
+    } else {
+        let mut f = track.file(&b.root)?;
+        if track.mime == "audio/mp4" {
+            let tag = mp4ameta::Tag::read_with(
+                &mut f,
+                &mp4ameta::ReadConfig {
+                    read_meta_items: true,
+                    read_image_data: true,
+                    ..mp4ameta::ReadConfig::NONE
+                },
+            )?;
+            tag.artwork().context("no artwork")?.data.to_vec()
+        } else {
+            use lofty::{
+                config::ParseOptions,
+                file::{AudioFile, TaggedFile, TaggedFileExt},
+                mpeg::MpegFile,
+            };
+            let file: TaggedFile = MpegFile::read_from(&mut f, ParseOptions::new())?.into();
+            let tag = file
+                .primary_tag()
+                .or_else(|| file.first_tag())
+                .context("no tag")?;
+            tag.pictures()
+                .first()
+                .context("no artwork")?
+                .data()
+                .to_vec()
+        }
+    };
+    Ok(data)
+}
+fn sidecar(b: &Book) -> Result<Vec<u8>> {
+    let (folder, name) = b.tracks[0]
+        .rel
+        .rsplit_once('/')
+        .context("no media folder")?;
+    let stem = name.rsplit_once('.').map_or(name, |(base, _)| base);
+    for name in [
+        &format!("{stem}.jpg"),
+        &format!("{stem}.png"),
+        "cover.jpg",
+        "cover.png",
+        "cover.jpeg",
+        "Cover.jpg",
+        "folder.jpg",
+    ] {
+        if let Ok(file) =
+            crate::catalog::open(std::path::Path::new(&b.root), &format!("{folder}/{name}"))
+        {
+            let mut bytes = vec![];
+            file.take(MAX_ART as u64 + 1).read_to_end(&mut bytes)?;
+            return Ok(bytes);
+        }
+    }
+    anyhow::bail!("no sidecar")
+}
+pub(super) fn artwork(b: &Book) -> Result<Vec<u8>> {
+    embedded(b)
+        .and_then(thumbnail)
+        .or_else(|_| sidecar(b).and_then(thumbnail))
+}
+pub(crate) fn thumbnail(data: Vec<u8>) -> Result<Vec<u8>> {
+    ensure!(data.len() <= MAX_ART, "large cover");
+    let mut src = ::image::ImageReader::new(Cursor::new(data)).with_guessed_format()?;
+    let mut limits = ::image::Limits::default();
+    limits.max_image_width = Some(6000);
+    limits.max_image_height = Some(6000);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    src.limits(limits);
+    let thumb = src.decode()?.thumbnail(450, 600).into_rgb8();
+    let mut data = Vec::new();
+    ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 87).encode_image(&thumb)?;
+    Ok(data)
+}
+
+pub(super) async fn abs_cover(
+    State(s): State<App>,
+    h: HeaderMap,
+    Path(item): Path<String>,
+    uri: axum::extract::OriginalUri,
+) -> Api<Response> {
+    let h = compat::media_headers(h, &uri)?;
+    let b = s
+        .request(&h, false, move |c, u| book(c, &u.id, &item))
+        .await?;
+    render_cover(s, b).await
+}
+pub(super) async fn render_cover(s: App, b: Book) -> Api<Response> {
+    let key = b.id.clone();
+    let id = key.clone();
+    if let Some(bytes) = s
+        .run(move |c| {
+            Ok(c.query_row(
+                "SELECT cover FROM metadata WHERE item=? AND cover IS NOT NULL",
+                [id],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?)
+        })
+        .await?
+    {
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
+    let cached = s
+        .covers
+        .lock()
+        .unwrap()
+        .get(&key)
+        .filter(|(when, _)| when.elapsed() < Duration::from_secs(60))
+        .map(|(_, bytes)| bytes.clone());
+    let data = if let Some(hit) = cached {
+        hit
+    } else {
+        let gate = s.artwork.clone().acquire_owned().await.map_err(|_| BUSY)?;
+        let data = tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            artwork(&b)
+        })
+        .await
+        .map_err(|_| MISSING)?
+        .map_err(|_| MISSING)?;
+        let mut cache = s.covers.lock().unwrap();
+        if cache.len() >= 160 {
+            cache.clear()
+        }
+        cache.insert(key, (Instant::now(), data.clone()));
+        data
+    };
+    if data.is_empty() {
+        return Err(MISSING);
+    }
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        data,
+    )
+        .into_response())
+}

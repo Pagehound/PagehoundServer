@@ -1,0 +1,4 @@
+services:
+  pagehound:
+    image: ghcr.io/melonsmasher/pagehound:0.1.0-cuda
+    gpus: all

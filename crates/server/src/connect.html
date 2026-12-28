@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Connect app · Pagehound</title>
+<link rel="icon" type="image/x-icon" sizes="16x16 32x32 48x48" href="/favicon.ico">
+<link rel="icon" type="image/png" sizes="192x192" href="/pagehound.png">
+<link rel="apple-touch-icon" href="/pagehound.png">
+<style>
+:root{color-scheme:light dark;--ink:#272722;--paper:#fcfbf8;--link:#23594a;--tint:#efeee9}
+@media(prefers-color-scheme:dark){:root{--paper:#211f1c;--ink:#f9f6ef;--link:#a8d9c4;--tint:#34322e}}
+*{box-sizing:border-box}
+body{margin:0;display:grid;place-items:center;min-height:100vh;min-height:100svh;background:var(--paper);color:var(--ink);font:1.04rem/1.55 system-ui,sans-serif}
+main{display:flex;align-items:center;gap:clamp(2rem,6vw,5rem);width:min(58rem,88vw);padding-block:3rem}
+main>img{flex:0 1 35%;width:35%;height:auto;border-radius:22%}
+section{flex:1;min-width:0}
+h1{font:700 clamp(2.7rem,5.3vw,4.15rem)/1.05 "Source Serif 4","Iowan Old Style",Georgia,serif;letter-spacing:-.048em;margin:0 0 1.6rem}
+p{max-width:39ch;margin:1.2rem 0 0}
+label{display:block;font-size:.95rem;font-weight:600;margin:1.7rem 0 .4rem}
+input{display:block;width:100%;min-height:3.5rem;padding:.7rem .85rem;background:var(--tint);color:var(--ink);font:inherit;font-size:clamp(1rem,2vw,1.15rem);border:none;border-radius:.3rem;user-select:all}
+input:focus-visible{outline:3px solid var(--link);outline-offset:3px}
+a{color:var(--link);text-decoration:none;font-weight:550}
+a:hover{text-decoration:underline;text-underline-offset:.2em}
+.store{display:inline-flex;align-items:center;gap:.75rem;min-height:2.75rem;font-size:1.15rem}
+.store img{flex:none}
+.back{display:inline-block;margin-top:2rem;font-size:.97rem}
+@media(max-width:47rem){main{flex-direction:column;align-items:flex-start;gap:1.5rem;width:min(32rem,87vw);padding-block:2rem}main>img{width:min(42%,10rem);flex:none}section{width:100%}h1{font-size:clamp(2.5rem,12vw,4rem)}}
+</style>
+</head>
+<body>
+<main>
+<img src="/pagehound.webp" width="880" height="880" alt="">
+<section>
+<h1>Connect app</h1>
+<a class="store" href="https://play.google.com/store/apps/details?id=codes.noli.sniffreader" rel="noreferrer">
+  <img src="/google-play.png" width="32" height="32" alt="">
+  <span>Sniff Reader on Google Play <span aria-hidden="true">↗</span></span>
+</a>
+{{address}}
+<p>In Prologue and other listening apps, choose <strong>Audiobookshelf</strong>. Add this server and sign in with your Pagehound account.</p>
+<a class="back" href="/">‹ Back to Pagehound</a>
+</section>
+</main>
+</body>
+</html>

@@ -1,0 +1,14 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/*/
+!crates/*/Cargo.toml
+!crates/*/src/
+!crates/*/src/**
+!crates/browser/build.sh
+!crates/analysis/examples/**
+!crates/analysis/fixtures/**
+!LICENSE
+!NOTICE
+!licenses/**

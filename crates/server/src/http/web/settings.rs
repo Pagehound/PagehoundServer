@@ -1,0 +1,424 @@
+use super::*;
+use std::collections::HashMap;
+type Fields = HashMap<String, String>;
+
+pub(super) fn install(c: &Connection, u: &User) -> Api<bool> {
+    Ok(rights(c, u)?.install)
+}
+fn choices(name: &str) -> &'static [(&'static str, &'static str)] {
+    match name {
+        "mode" => &[
+            ("system", "System"),
+            ("light", "Light"),
+            ("dark", "Dark"),
+            ("day", "Day & Night"),
+            ("contrast", "High contrast"),
+        ],
+        "follow" => &[
+            ("ask", "Ask me"),
+            ("together", "Keep together"),
+            ("apart", "Keep separate"),
+        ],
+        "scan" => &[
+            ("default", "Server interval"),
+            ("hour", "Every hour"),
+            ("night", "Every night"),
+            ("manual", "Manually"),
+        ],
+        "processor" => &[("auto", "Auto"), ("cpu", "CPU"), ("nvidia", "NVIDIA")],
+        "hours" => &[
+            ("any", "Any time"),
+            ("night", "10 pm – 6 am UTC"),
+            ("late", "Midnight – 5 am UTC"),
+        ],
+        "jobs" => &[
+            ("1", "1 at a time"),
+            ("2", "2 at a time"),
+            ("3", "3 at a time"),
+        ],
+        "format" => &[
+            ("m4b", "M4B"),
+            ("mp3", "MP3 chapters"),
+            ("opus", "Opus chapters"),
+        ],
+        "bitrate" => &[
+            ("96", "96 kbps"),
+            ("48", "48 kbps"),
+            ("64", "64 kbps"),
+            ("128", "128 kbps"),
+            ("192", "192 kbps"),
+        ],
+        "zip" => &[("7", "7 days"), ("1", "1 day"), ("30", "30 days")],
+        "pair" => &[("yes", "On"), ("no", "Off")],
+        _ => &[("no", "Off"), ("yes", "On")],
+    }
+}
+fn select(name: &str, cur: &str) -> Markup {
+    html! {select name=(name) id=(name){@for (k,v) in choices(name){option value=(k) selected[*k==cur]{(v)}}}}
+}
+pub(super) fn prefs(c: &Connection, u: &User) -> Api<(String, String, String, bool)> {
+    Ok(c.query_row(
+        "SELECT mode,theme,follow,highlight FROM preferences WHERE user=?",
+        [&u.id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .optional()?
+    .unwrap_or_else(|| ("system".into(), String::new(), "ask".into(), false)))
+}
+pub(super) fn night(c: &Connection, u: &User) -> Api<String> {
+    Ok(c.query_row(
+        "SELECT theme FROM dark_preferences WHERE user=?",
+        [&u.id],
+        |r| r.get(0),
+    )
+    .optional()?
+    .unwrap_or_else(|| "same".into()))
+}
+fn themes(c: &Connection, cur: &str, personal: bool, name: &str) -> Api<Markup> {
+    let mut st = c.prepare("SELECT id,name FROM palettes ORDER BY name COLLATE NOCASE")?;
+    Ok(html! {select name=(name) id=(name){
+        @if name=="night"{option value="same" selected[cur=="same"]{"Same as light"}}
+        @if personal{option value="" selected[cur.is_empty()]{"Server default"}}
+        option value="paper" selected[cur=="paper"]{"Pagehound · Paper & Ink"}
+        @for r in st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
+            @let (id,name)=r?;
+            option value=(id) selected[cur==id]{(name)}
+        }
+    }})
+}
+pub(super) fn appearance(c: &Connection, u: &User, key: &str) -> Api<Markup> {
+    let (mode, theme, follow, highlight) = prefs(c, u)?;
+    Ok(
+        html! {form #account-settings method="post" action="/web/settings"{
+            (field("csrf",key))(field("page","personal"))
+            h2{"Appearance"}
+            div.native-look{
+                label{"Theme"(themes(c,&theme,true,"theme")?)}
+                label{"Dark theme"(themes(c,&night(c,u)?,true,"night")?)}
+                label{"Style"(select("mode",&mode))}
+            }
+            div.account-look{
+                button.line type="button" data-look="theme" aria-controls="theme-picker" aria-haspopup="dialog"{strong.grow{"Theme"}span #theme-name{}"›"}
+                button.line type="button" data-look="mode" aria-controls="mode-picker" aria-haspopup="dialog"{strong.grow{"Style"}span #style-name{}"›"}
+            }
+            div.preview{h2{"A page of your own"}p{"The day began with the sound of rain against the window."}a href="/library"{"Open library"}}
+            p.muted #daylight hidden{}
+            @if install(c,u)?{a.line href="/themes"{"Install a theme"}}
+            h2{"Reading and listening"}
+            label{"When switching formats"(select("follow",&follow))}
+            p.muted{"Keep together opens the latest matched passage. Each edition keeps its own saved place until you read or play."}
+            label.line{input type="checkbox" name="highlight" checked[highlight];"Mark the narrated paragraph"}
+            button.primary{"Save preferences"}
+        }},
+    )
+}
+type Field = (&'static str, &'static str, &'static str);
+fn fields(section: &str) -> &'static [Field] {
+    match section {
+        "library" => &[
+            (
+                "pair",
+                "Join matching editions",
+                "Only unique matches with the same title and author.",
+            ),
+            (
+                "scan",
+                "Scan for new books",
+                "Original files stay in their folders.",
+            ),
+        ],
+        "analysis" => &[
+            (
+                "auto",
+                "Analyze new pairs automatically",
+                "Start when both editions are available.",
+            ),
+            (
+                "processor",
+                "Processor",
+                "Auto tries NVIDIA and falls back to CPU.",
+            ),
+            (
+                "hours",
+                "Run automatic analysis",
+                "Manually started jobs take priority.",
+            ),
+            (
+                "jobs",
+                "Concurrent books",
+                "Lower this if playback slows down.",
+            ),
+        ],
+        "conversion" => &[
+            (
+                "format",
+                "Audio format",
+                "M4B copies appear under Editions.",
+            ),
+            (
+                "bitrate",
+                "Bitrate",
+                "Managers can change this for each conversion.",
+            ),
+            (
+                "zip",
+                "Keep ZIP downloads for",
+                "Expired downloads can be created again.",
+            ),
+        ],
+        "permissions" => &[
+            (
+                "invite_manager",
+                "Managers can add readers",
+                "Limited to their own libraries. New readers can read and listen only.",
+            ),
+            (
+                "upload_manager",
+                "Managers can upload books",
+                "Add ebooks and audiobooks to their libraries.",
+            ),
+            (
+                "upload_reader",
+                "Readers can upload books",
+                "Includes existing guest accounts.",
+            ),
+            (
+                "allow_reader",
+                "Readers can install themes",
+                "Install themes for everyone.",
+            ),
+            (
+                "allow_manager",
+                "Managers can install themes",
+                "Install themes for everyone.",
+            ),
+        ],
+        _ => &[],
+    }
+}
+const SECTIONS: [(&str, &str); 7] = [
+    ("general", "General"),
+    ("users", "Users"),
+    ("library", "Library"),
+    ("analysis", "Analysis"),
+    ("conversion", "Conversion"),
+    ("themes", "Themes"),
+    ("permissions", "Permissions"),
+];
+pub(super) fn admin_page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
+    if !admin(u) {
+        return Err(FORBIDDEN);
+    }
+    let (page, title) = SECTIONS
+        .iter()
+        .find(|v| v.0 == q.view)
+        .copied()
+        .unwrap_or(SECTIONS[0]);
+    Ok(html! {
+        a.back href="/library"{"Back to library"}
+        div.manage{nav{h2{"Administration"}
+            @for (id,name) in SECTIONS{a href=(format!("/admin?view={id}")) aria-current=[(page==id).then_some("page")]{(name)}}
+        }
+        section{
+            @if page=="users"{(members::list(c,u,key,q)?)}@else{
+            h1{(if page=="analysis"{"Read-along analysis"}else{title})}
+            @if page=="conversion" && u.download{a.line href="/epub"{"Convert a DRM-free ebook to EPUB"}}
+            @if page=="analysis"{p{"These defaults apply to new analysis jobs."}}
+            @if page=="permissions"{p{"Everyone can choose an installed theme. Administrators can always install themes."}}
+            form method="post" action="/web/settings"{
+                (field("csrf",key))(field("page",page))
+                @if page=="general"{
+                    label{"Server name" input name="name" required maxlength="36" value=(setting(c,"name","Pagehound")?);}
+                    a.line href="/activity"{"Background activity"}
+                }
+                @if page=="library"{
+                    @let mut st=c.prepare("SELECT name,root FROM libraries ORDER BY name")?;
+                    @for r in st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
+                        @let (name,path)=r?;
+                        div.line{strong.grow{(name)}small{(path)" · Read only"}}
+                    }
+                }
+                @for (name,label,hint) in fields(page){
+                    label.line{span.grow{strong{(label)}small{(hint)}}(select(name,&setting(c,name,choices(name)[0].0)?))}
+                }
+                @if page=="themes"{label{"Server default"(themes(c,&setting(c,"theme","paper")?,false,"theme")?)}p{"Readers with a personal choice keep it."}}
+                div.row.actions{button.primary{"Save changes"}button type="reset"{"Reset changes"}}
+            }
+            @if page=="library"{form method="post" action="/web/settings"{(field("csrf",key))(field("page","scan"))button{"Scan now"}}}
+            @if page=="themes"{
+                h2{"Installed themes"}a href="/themes"{"Install a theme"}
+                @let mut st=c.prepare("SELECT id,name,source,(SELECT count(*) FROM preferences WHERE theme=p.id OR user IN (SELECT user FROM dark_preferences WHERE theme=p.id)) FROM palettes p ORDER BY name")?;
+                @for r in st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?)))?{
+                    @let (id,name,source,count)=r?;
+                    details{summary{(name)}p{(source)}p{(count)" personal selections will revert to the server default."}
+                    @if setting(c,"theme","paper")?==id{p{"Select another server default to remove this theme."}}@else{form method="post" action="/web/settings"{(field("csrf",key))(field("page","remove"))(field("id",&id))button{"Remove theme"}}}}
+                }
+            }
+          }
+        }}
+    })
+}
+pub(super) async fn update(
+    State(s): State<App>,
+    h: HeaderMap,
+    Form(f): Form<Fields>,
+) -> Api<Response> {
+    let raw = validate(&s, &h, f.get("csrf").ok_or(BAD)?)?;
+    let path=request(&s,raw,true,move|c,u,_|{
+        let get=|n:&str|f.get(n).map(String::as_str).unwrap_or_default();
+        let pick=|n:&str|choices(n).iter().find(|v|v.0==get(n)).map(|v|v.0).ok_or(BAD);
+        let save=|n:&str,v:&str|c.execute("INSERT OR REPLACE INTO server_options VALUES(?,?)",[n,v]);
+        let page=get("page");
+        if page=="reading"{
+            c.execute("INSERT INTO preferences(user,follow,highlight) VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET follow=excluded.follow,highlight=excluded.highlight",params![u.id,pick("follow")?,get("highlight")=="on"])?;
+            return Ok("/settings?notice=saved".into())
+        }
+        let theme=get("theme");
+        if !theme.is_empty() && theme!="paper" && !c.prepare("SELECT 1 FROM palettes WHERE id=?")?.exists([theme])?{return Err(BAD)}
+        if matches!(page,"appearance"|"personal") && let Some(dark)=f.get("night"){
+            if !f.contains_key("theme"){return Err(BAD)}
+            if dark=="same"{
+                c.execute("DELETE FROM dark_preferences WHERE user=?",[&u.id])?;
+            }else{
+                if !matches!(dark.as_str(),""|"paper") && !c.prepare("SELECT 1 FROM palettes WHERE id=?")?.exists([dark])?{return Err(BAD)}
+                c.execute("INSERT OR REPLACE INTO dark_preferences VALUES(?,?)",params![u.id,dark])?;
+            }
+        }
+        if page=="appearance"{
+            // Header pickers submit one preference. Accept both from older open tabs.
+            if !f.contains_key("mode") && !f.contains_key("theme"){return Err(BAD)}
+            let (saved_mode,saved_theme,_,_)=prefs(c,u)?;
+            let mode=if f.contains_key("mode"){pick("mode")?}else{&saved_mode};
+            let theme=if f.contains_key("theme"){theme}else{&saved_theme};
+            c.execute("INSERT INTO preferences(user,mode,theme) VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET mode=excluded.mode,theme=excluded.theme",params![u.id,mode,theme])?;
+            return Ok("saved".to_owned())
+        }
+        if page=="personal"{
+            c.execute("INSERT OR REPLACE INTO preferences VALUES(?,?,?,?,?)",params![u.id,pick("mode")?,theme,pick("follow")?,get("highlight")=="on"])?;
+            return Ok("/settings?notice=saved".to_owned())
+        }
+        if !admin(u){return Err(FORBIDDEN)}
+        let view=match page{
+            "general"=>{let name=get("name").trim();if name.is_empty()||name.len()>144{return Err(BAD)}save("name",name)?;
+                page},
+            "themes" if !theme.is_empty()=>{save("theme",theme)?;page},
+            "remove"=>{
+                let id=get("id");if id==setting(c,"theme","paper")?{return Err(CONFLICT)}
+                c.execute("DELETE FROM palettes WHERE id=?",[id])?;
+                c.execute("UPDATE preferences SET theme='' WHERE theme=?",[id])?;
+                c.execute("UPDATE dark_preferences SET theme='' WHERE theme=?",[id])?;
+                c.execute("DELETE FROM server_options WHERE name='theme' AND value=?",[id])?;
+                "themes"
+            }
+            "scan"=>{save("pending_scan","yes")?;"library"}
+            _ if !fields(page).is_empty()=>{for (name,_,_) in fields(page){save(name,pick(name)?)?;}
+                if page=="analysis"&&get("processor")!="nvidia"{
+                    c.execute("UPDATE work SET note='' WHERE kind='align' AND state='queued' AND note<>''",[])?;
+                }
+                page}
+            _=>return Err(BAD)
+        };
+        Ok(format!("/admin?view={view}&notice=saved"))
+    }).await?;
+    if path == "saved" {
+        return Ok("saved".into_response());
+    }
+    Ok(Redirect::to(&path).into_response())
+}
+
+// A personal choice changes only the palette and style. Installing a theme
+// still goes through the separately permissioned theme administration route.
+pub(super) fn picker(
+    c: &Connection,
+    mode: &str,
+    theme: &str,
+    night: &str,
+    can_install: bool,
+) -> Api<Markup> {
+    let mut st =
+        c.prepare("SELECT id,name,light,dark FROM palettes ORDER BY name COLLATE NOCASE")?;
+    let mut themes = vec![
+        (
+            "".to_string(),
+            "Server default".to_string(),
+            String::new(),
+            String::new(),
+        ),
+        (
+            "paper".into(),
+            "Paper & Ink".into(),
+            "#fcfbf8 #272722 #23594a".into(),
+            "#211f1c #f6f2e9 #a8d9c4".into(),
+        ),
+    ];
+    for row in st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? {
+        themes.push(row?)
+    }
+    let default = setting(c, "theme", "paper")?;
+    if let Some(index) = themes.iter().position(|(id, _, _, _)| id == &default) {
+        let (_, name, l, d) = themes[index].clone();
+        themes[0] = ("".into(), format!("Server default · {name}"), l, d);
+    }
+    let options = |field: &str, selected: &str| {
+        html! {
+            div.choices.palette-list role="radiogroup" aria-label=(if field=="night"{"Dark theme"}else{"Theme"}){
+                @for (id,name,l,d) in &themes{
+                    @let [light,dark]=variants::pair(l,d);
+                    label{
+                        input type="radio" name=(field) value=(id) data-name=(name) data-auto=(if l.is_empty(){"Light"}else if d.is_empty(){"Dark"}else{""}) checked[selected==id];
+                        span.swatch aria-hidden="true" data-variant="Light" data-sample=(light){"Aa"}
+                        span.swatch aria-hidden="true" data-variant="Dark" data-sample=(dark){"Aa"}
+                        span.grow{(if id.is_empty(){"Follow server default"}else{name})}
+                        span.tick aria-hidden="true"{"✓"}
+                    }
+                }
+            }
+        }
+    };
+    let dialog = |name: &str, title: &str, options: Markup| {
+        html! {
+            dialog.sheet.look id=(format!("{name}-picker")) aria-labelledby=(format!("{name}-title")){
+                button.dismiss type="button" data-dismiss aria-label="Close"{"×"}
+                h2 id=(format!("{name}-title")){(title)}
+                form.personal-look method="dialog" data-choice=(name){
+                    (options)
+                    p.error role="alert" hidden{}
+                    div.row.end{
+                        @if name=="theme"&&can_install{a.install href="/themes"{"Install theme"}}
+                        button type="button" data-dismiss{"Cancel"}button.primary type="submit"{(if name=="theme"{"Apply theme"}else{"Apply style"})}
+                    }
+                }
+            }
+        }
+    };
+    Ok(html! {
+        (dialog("theme","Theme",html!{
+            div.samples{
+                @for side in ["Light","Dark"]{
+                    div.preview data-side=(side) data-variant=(side){
+                        div.row{strong.grow{(side)}small data-auto-label hidden{"Generated"}}
+                        span.preview-name{}
+                        p{"The last light faded over the hills."}
+                        strong{"Continue reading"}
+                    }
+                }
+            }
+            p.contrast-hint{"High contrast is on. Switch Style to see these colors in the library."}
+            label.split-check{input type="checkbox" #split-colors checked[night!="same"];"Choose separate light and dark themes"}
+            div.theme-lists{
+                div{h3{"Light theme"}(options("theme",theme))}
+                div{h3{"Dark theme"}(options("night",if night=="same"{theme}else{night}))}
+            }
+        }))
+        (dialog("mode","Style",html!{
+            div.choices.styles role="radiogroup" aria-labelledby="mode-title"{
+                @for (id,name) in choices("mode"){
+                    label{input type="radio" name="mode" value=(*id) data-name=(*name) checked[mode==*id];span.mode data-icon=(*id){}
+                    span.grow{strong{(name)}small{(match *id{"system"=>"Follow this device","day"=>"Light at sunrise, dark at sunset","contrast"=>"Black text on white, regardless of theme","light"=>"Always use the light style",_=>"Always use the dark style"})}}
+                    span.tick aria-hidden="true"{"✓"}}
+                }
+            }
+            small #sunrise hidden{}
+        }))
+    })
+}

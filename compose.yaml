@@ -1,0 +1,19 @@
+services:
+  pagehound:
+    image: ghcr.io/melonsmasher/pagehound:0.1.0
+    command: [serve, --bind, "0.0.0.0:8080", --cert, /tls/fullchain.pem, --key, /tls/key.pem]
+    ports:
+      - "8080:8080"
+    volumes:
+      - state:/state
+      - ${PAGEHOUND_BOOKS:-./books}:/books:ro
+      - ${PAGEHOUND_TLS:-./tls}:/tls:ro
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    environment:
+      - PAGEHOUND_PUBLIC_ORIGIN
+    restart: unless-stopped
+
+volumes:
+  state:
