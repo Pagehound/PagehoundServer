@@ -98,7 +98,7 @@ pub(super) fn tick() {
             attr(&reader, "data-book")
         );
         spawn_local(async move {
-            if navigate(&url, false).await.is_err() {
+            if navigate(&url, false, false).await.is_err() {
                 clear(&f, "data-turn");
                 away();
                 if let Some(e) = get("gap") {

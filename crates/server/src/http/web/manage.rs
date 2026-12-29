@@ -112,6 +112,11 @@ async fn dispatch(State(s): State<App>, h: HeaderMap, Json(f): Json<Command>) ->
     {
         return Err(BAD);
     }
+    let action_login = if f.action.is_empty() {
+        None
+    } else {
+        Some(request(&s, &h, false, |_, u| Ok(u.login.clone())).await?)
+    };
     let account_change = matches!(f.area.as_str(), "admin" | "settings") && !f.action.is_empty();
     let app = s.clone();
     let result = match f.area.as_str() {
@@ -138,6 +143,9 @@ async fn dispatch(State(s): State<App>, h: HeaderMap, Json(f): Json<Command>) ->
         "epub" => import::native(s, h, f).await,
         _ => Err(BAD),
     }?;
+    if let Some(login) = action_login {
+        sessions::after(&app, login).await;
+    }
     if account_change && result.0["changed"] == true {
         // A committed operation must never look uncommitted if housekeeping is busy.
         uploads::prune(&app).await;
@@ -178,8 +186,14 @@ async fn file(mut form: Multipart, theme: bool) -> Api<Upload> {
 }
 
 async fn theme_preview(State(s): State<App>, h: HeaderMap, form: Multipart) -> Reply {
-    request(&s, &h, false, themes::permit_native).await?;
-    themes::native_upload(s, h, file(form, true).await?).await
+    let login = request(&s, &h, false, |c, u| {
+        themes::permit_native(c, u)?;
+        Ok(u.login.clone())
+    })
+    .await?;
+    let result = themes::native_upload(s.clone(), h, file(form, true).await?).await?;
+    sessions::after(&s, login).await;
+    Ok(result)
 }
 
 async fn art_preview(
@@ -191,13 +205,15 @@ async fn art_preview(
     if !matches!(area.as_str(), "covers" | "portraits") || id.len() > 512 {
         return Err(BAD);
     }
-    request(&s, &h, false, |c, u| {
+    let login = request(&s, &h, false, |c, u| {
         if rights(c, u)?.metadata {
-            Ok(())
+            Ok(u.login.clone())
         } else {
             Err(FORBIDDEN)
         }
     })
     .await?;
-    artwork::native_upload(s, h, area, id, file(form, false).await?).await
+    let result = artwork::native_upload(s.clone(), h, area, id, file(form, false).await?).await?;
+    sessions::after(&s, login).await;
+    Ok(result)
 }

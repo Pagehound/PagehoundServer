@@ -389,6 +389,7 @@ pub(super) async fn bookmark(
             c.execute("INSERT INTO marks VALUES(?,?,?,?,?,0,0,?)",params![id(),u.id,key,mark.title,mark.time,at])?;
             at
         };
+        sessions::record(c,&u.login)?;
         Ok(Json(json!({"libraryItemId":key,"time":mark.time,"title":mark.title,"createdAt":at})))
     }).await
 }
@@ -400,6 +401,7 @@ pub(super) async fn unmark(
     s.request(&h,true,move|c,u|{
         if book(c,&u.id,&key)?.kind!="audio"{return Err(MISSING)}
         if c.execute("DELETE FROM marks WHERE id=(SELECT id FROM marks WHERE user=? AND item=? AND seconds=? ORDER BY added LIMIT 1)",params![u.id,key,time])?==0{return Err(MISSING)}
+        sessions::record(c,&u.login)?;
         Ok(Json(json!({"success":true})))
     }).await
 }

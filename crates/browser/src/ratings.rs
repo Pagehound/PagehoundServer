@@ -21,7 +21,7 @@ pub(super) fn after_playback(player: &Element, book: &str) {
     let book = book.to_owned();
     spawn_local(async move {
         let url = format!("/book/{book}?notice=finished");
-        let Ok((page, _)) = load_view(&url, &view).await else {
+        let Ok((page, _)) = load_view(&url, &view, false).await else {
             return;
         };
         if player.is_connected()

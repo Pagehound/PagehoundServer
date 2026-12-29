@@ -30,6 +30,7 @@ mod compat;
 mod directories;
 pub(crate) mod media;
 mod offline;
+mod sessions;
 mod stream;
 pub(crate) mod web;
 use books::*;
@@ -222,7 +223,15 @@ async fn open_login<T: Send + 'static>(
         tx.execute("DELETE FROM logins WHERE expires<=?", [now()])?;
         tx.execute(
             "INSERT INTO logins SELECT ?,id,?,?,?,? FROM users WHERE active=1 AND id=? AND hash=?",
-            params![login, id(), id(), now(), now() + 30 * 24 * HOUR, user, hash],
+            params![
+                login,
+                id(),
+                id(),
+                now(),
+                now() + sessions::WINDOW,
+                user,
+                hash
+            ],
         )?;
         let reply = finish(&tx, &login)?;
         if let Some(new_hash) = replacement {
@@ -353,6 +362,7 @@ pub fn router(store: Store) -> anyhow::Result<Router> {
         .connect()?
         .execute_batch(include_str!("http/web/schema.sql"))?;
     web::native::init(&mut store.connect()?)?;
+    sessions::upgrade(&mut store.connect()?)?;
     crate::storage::uploads::rebind(&store, &store.connect()?)?;
     let server = Arc::new(Server {
         store,

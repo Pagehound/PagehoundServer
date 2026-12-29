@@ -24,6 +24,7 @@ pub(in crate::http) fn routes() -> Router<App> {
         .route("/v1/activity", get(catalog::activity))
         .route("/v1/bookmarks", get(catalog::bookmarks))
         .route("/v1/session", post(session))
+        .route("/v1/session/activity", post(sessions::activity))
         .route("/v1/activate", post(activate))
         .route("/v1/refresh", post(rotate))
         .route("/v1/logout", post(close))
@@ -276,7 +277,7 @@ async fn activate(State(s): State<App>, h: HeaderMap) -> Reply {
         }
         c.execute(
             "UPDATE logins SET expires=? WHERE id=?",
-            params![now() + 30 * 24 * HOUR, u.login],
+            params![now() + sessions::WINDOW, u.login],
         )?;
         c.execute("INSERT INTO native_devices VALUES(?)", [&u.login])?;
         tokens(c, &u.login)
@@ -358,7 +359,12 @@ async fn original(
             Ok((b, u.login.clone()))
         })
         .await?;
-    stream::browser(s, h, method, b, index, login, download).await
+    let played = !download && method == Method::GET;
+    let response = stream::browser(s.clone(), h, method, b, index, login.clone(), download).await?;
+    if played && response.status().is_success() {
+        sessions::after(&s, login).await;
+    }
+    Ok(response)
 }
 async fn art(State(s): State<App>, h: HeaderMap, Path(key): Path<String>) -> Api<Response> {
     let _slot = s.image_slot().await?;

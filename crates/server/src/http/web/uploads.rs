@@ -194,7 +194,7 @@ pub(super) async fn begin(
     Json(m): Json<Manifest>,
 ) -> Reply {
     let a = s.clone();
-    session
+    let (result, login) = session
         .read(&s, move |c, u| {
             allow(c, u, &m.library)?;
             let size = m.size()?;
@@ -231,9 +231,13 @@ pub(super) async fn begin(
                     })),
                 },
             );
-            Ok(Json(json!({"id":key})))
+            Ok((Json(json!({"id":key})), u.login.clone()))
         })
-        .await
+        .await?;
+    if matches!(session, Session::Device(_)) {
+        sessions::after(&s, login).await;
+    }
+    Ok(result)
 }
 pub(super) async fn chunk(
     State(s): State<App>,
@@ -452,6 +456,9 @@ pub(super) async fn publish(
             params![item, root],
         )?;
         reconcile(&tx)?;
+        if matches!(session, Session::Device(_)) {
+            sessions::record(&tx, &u.login)?;
+        }
         // Cancel and publish have one linearization point. The directory is kept
         // only after commit, even if the client disconnected during the request.
         let mut map = a.uploads.0.lock().map_err(|_| BUSY)?;

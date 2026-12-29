@@ -227,20 +227,28 @@ pub(super) async fn items(
 pub(super) async fn search(
     State(s): State<App>,
     h: HeaderMap,
+    method: axum::http::Method,
     Path(lib): Path<String>,
     Query(q): Query<Page>,
 ) -> Reply {
-    s.request(&h, false, move |c, u| {
-        let (hits, _, _, _) = listing(c, u, &lib, &q, false)?;
-        let books: Vec<_> = hits
-            .into_iter()
-            .map(|b| json!({"libraryItem":b,"matchKey":null,"matchText":null}))
-            .collect();
-        Ok(Json(
-            json!({"book":books,"authors":[],"series":[],"tags":[],"narrators":[]}),
-        ))
-    })
-    .await
+    let searching = method == axum::http::Method::GET && !q.q.trim().is_empty();
+    let (result, login) = s
+        .request(&h, false, move |c, u| {
+            let (hits, _, _, _) = listing(c, u, &lib, &q, false)?;
+            let books: Vec<_> = hits
+                .into_iter()
+                .map(|b| json!({"libraryItem":b,"matchKey":null,"matchText":null}))
+                .collect();
+            Ok((
+                Json(json!({"book":books,"authors":[],"series":[],"tags":[],"narrators":[]})),
+                u.login.clone(),
+            ))
+        })
+        .await?;
+    if searching {
+        sessions::after(&s, login).await;
+    }
+    Ok(result)
 }
 pub(super) async fn shelves(State(s): State<App>, h: HeaderMap, Path(lib): Path<String>) -> Reply {
     s.request(&h,false,move|c,u|{
@@ -336,6 +344,7 @@ pub(super) async fn play(
         let start=place["currentTime"].as_f64().unwrap_or_default();
         let rev=place["revision"].as_i64().unwrap_or_default();
         offline::observe(c,u,&key,rev)?;
+        sessions::record(c,&u.login)?;
         let session=id();
         // Some listeners construct this route, others use the advertised
         // content URL. Neither needs file-download permission to play.
@@ -430,6 +439,20 @@ pub(super) async fn sync(
                     Err(Error(Code::CONFLICT)) => None,
                     Err(e) => return Err(e),
                 };
+                // After a conflict the shared place belongs to another device.
+                // A newer timestamp on the same paused ticket isn't movement.
+                let moved = match next {
+                    Some(rev) => rev != base,
+                    None if !ambiguous => {
+                        let (prior, time) = c.query_row(
+                            "SELECT seconds,client_time FROM playback_updates WHERE ticket=?
+                             ORDER BY client_time DESC,rowid DESC LIMIT 1",
+                            [&ticket], |r| Ok((r.get::<_,f64>(0)?, r.get::<_,i64>(1)?)),
+                        ).optional()?.unwrap_or((0.,0));
+                        (time == 0 || stamp > time) && !same_position(prior,seconds,b.duration())
+                    }
+                    None => false,
+                };
                 let fresh = c.execute(
                     "INSERT OR IGNORE INTO playback_updates VALUES(?,?,?,?,?,?,?)",
                     params![
@@ -442,6 +465,9 @@ pub(super) async fn sync(
                         if next.is_some() { "applied" } else { "held" }
                     ],
                 )?;
+                if fresh == 1 && moved {
+                    sessions::record(c, &u.login)?;
+                }
                 let Some(next) = next else {
                     if fresh == 1 && !ambiguous {
                         web::native::hold(c,u,&b,seconds,&format!("live:{ticket}"),stamp)?;
@@ -476,7 +502,7 @@ pub(super) async fn sync(
     }
 }
 
-fn same_position(current: f64, seconds: f64, duration: f64) -> bool {
+pub(super) fn same_position(current: f64, seconds: f64, duration: f64) -> bool {
     current == seconds || (current >= duration && seconds == duration)
 }
 

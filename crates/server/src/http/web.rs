@@ -199,12 +199,42 @@ async fn web_headers(
         ]
         .iter()
         .any(|prefix| req.uri().path().starts_with(prefix));
+    let submitted = req.method() == Method::POST
+        && !matches!(
+            req.uri().path(),
+            "/web/sign-in" | "/web/sign-out" | "/web/appearance" | "/web/position"
+        );
     let day = appearance::hint(req.headers());
     let mut response = if blocked {
         FORBIDDEN.into_response()
     } else {
         next.run(req).await
     };
+    if (submitted || response.extensions().get::<Interaction>().is_some())
+        && (response.status().is_success() || response.status() == Code::SEE_OTHER)
+        && let Some(value) = raw.as_ref().filter(|v| !v.starts_with("t-"))
+        && !response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|v| v.as_bytes().starts_with(b"__Host-pagehound="))
+    {
+        let key = access(value);
+        // Recheck after the handler, outside any read transaction. A concurrent
+        // logout or a new login cannot restore the previous cookie.
+        if s.run(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let u = authenticate(&tx, &key)?;
+            sessions::record(&tx, &u.login)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .is_ok()
+        {
+            response = with_cookie(response, value, sessions::WINDOW / 1000);
+        }
+    }
     let style = appearance::finish(&s, &mut response, raw, day).await;
     let h = response.headers_mut();
     h.insert(header::CONTENT_SECURITY_POLICY,header::HeaderValue::from_str(&format!("default-src 'none'; img-src 'self'; style-src 'self'{style}; font-src 'self'; media-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")).unwrap());
@@ -249,7 +279,7 @@ fn token() -> String {
     format!("{}{}", id(), id())
 }
 fn with_cookie(mut res: Response, v: &str, ttl: i64) -> Response {
-    res.headers_mut().insert(
+    res.headers_mut().append(
         header::SET_COOKIE,
         format!("{COOKIE}={v}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={ttl}")
             .parse()
@@ -343,7 +373,7 @@ async fn sign_in(State(s): State<App>, h: HeaderMap, Form(f): Form<Login>) -> Ap
         Ok(raw) => Ok(with_cookie(
             Redirect::to("/").into_response(),
             &raw,
-            30 * 86400,
+            sessions::WINDOW / 1000,
         )),
         Err(Error(Code::UNAUTHORIZED)) => {
             signin_page(
@@ -453,9 +483,30 @@ struct Options {
     notice: String,
     find: String,
 }
+#[derive(Clone)]
+struct Interaction;
+
+fn navigated(h: &HeaderMap) -> bool {
+    if h.contains_key("purpose") || h.contains_key("sec-purpose") {
+        return false;
+    }
+    if h.get("x-pagehound-navigation").is_some_and(|v| v == "1") {
+        return true;
+    }
+    match (h.get("sec-fetch-mode"), h.get("sec-fetch-dest")) {
+        (Some(mode), Some(dest)) => mode == "navigate" && dest == "document",
+        (None, None) => h
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("text/html")),
+        _ => false,
+    }
+}
+
 async fn page(
     State(s): State<App>,
     h: HeaderMap,
+    method: Method,
     OriginalUri(uri): OriginalUri,
     Query(q): Query<Options>,
 ) -> Api<Response> {
@@ -470,7 +521,12 @@ async fn page(
     match result{
         Err(Error(Code::UNAUTHORIZED))=>signin_page(&s,&h,Code::OK,"").await,
         Err(Error(Code::NOT_FOUND))=>Ok((Code::NOT_FOUND,document("Unavailable",html!{main.message{h1{"Book unavailable"}p{"This book has moved or you no longer have access."}a href="/library"{"Back to library"}}},false)).into_response()),
-        Ok(res)=>Ok(res),
+        Ok(mut res)=>{
+            if method == Method::GET && navigated(&h) {
+                res.extensions_mut().insert(Interaction);
+            }
+            Ok(res)
+        },
         Err(e)=>Err(e)
     }
 }

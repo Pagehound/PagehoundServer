@@ -131,6 +131,7 @@ fn apply(c: &Connection, u: &User, v: &Local) -> Api<bool> {
         |r| r.get(0),
     )?;
     let mut applied = false;
+    let mut moved = false;
     let mut conflict = !eligible || base.is_none();
     if let Some((revision, first, prev, prior, _)) = base {
         conflict |= v.started_at < first || (v.started_at <= prev && prior != session);
@@ -140,6 +141,7 @@ fn apply(c: &Connection, u: &User, v: &Local) -> Api<bool> {
             match save(c, u, &b, seconds, revision) {
                 Ok(next) => {
                     web::native::external(c, u, &b, revision, next)?;
+                    moved = next != revision;
                     c.execute("UPDATE downloads SET base=?,last_client_update=?,last_session=? WHERE login=? AND item=?",params![next,v.updated_at,session,u.login,b.id])?;
                     applied = true;
                 }
@@ -151,6 +153,11 @@ fn apply(c: &Connection, u: &User, v: &Local) -> Api<bool> {
     if conflict {
         if v.updated_at<=now()+CLOCK_SKEW_MS && !c.prepare("SELECT 1 FROM offline_updates WHERE session=? AND user=? AND item=? AND updated>=?")?.exists(params![session,u.id,b.id,v.updated_at])?{
             web::native::hold(c,u,&b,seconds,&format!("offline:{session}"),v.updated_at)?;
+            let previous = c.query_row(
+                "SELECT seconds FROM offline_updates WHERE user=? AND item=? AND session=? ORDER BY updated DESC LIMIT 1",
+                params![u.id, b.id, session], |r| r.get::<_,f64>(0),
+            ).optional()?;
+            moved = !same_position(previous.unwrap_or(0.), seconds, b.duration());
         }
         c.execute(
             "UPDATE offline_sessions SET held=1 WHERE user=? AND item=? AND session=?",
@@ -169,6 +176,9 @@ fn apply(c: &Connection, u: &User, v: &Local) -> Api<bool> {
             if applied { "applied" } else { "held" }
         ],
     )?;
+    if moved {
+        sessions::record(c, &u.login)?;
+    }
     Ok(applied)
 }
 

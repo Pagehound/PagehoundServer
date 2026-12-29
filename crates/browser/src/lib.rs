@@ -389,8 +389,19 @@ fn configure() {
         }
     });
 }
-async fn load_view(url: &str, old: &Element) -> Result<(Document, Element), JsValue> {
-    let response: Response = JsFuture::from(win().fetch_with_str(url))
+async fn load_view(
+    url: &str,
+    old: &Element,
+    navigation: bool,
+) -> Result<(Document, Element), JsValue> {
+    let init = RequestInit::new();
+    if navigation {
+        // With the player mounted, a real link click uses fetch just like a poll.
+        let headers = web_sys::Headers::new()?;
+        headers.set("X-Pagehound-Navigation", "1")?;
+        init.set_headers(&headers);
+    }
+    let response: Response = JsFuture::from(win().fetch_with_str_and_init(url, &init))
         .await?
         .dyn_into()?;
     if !response.ok() {
@@ -408,9 +419,9 @@ async fn load_view(url: &str, old: &Element) -> Result<(Document, Element), JsVa
     }
     Ok((next, view))
 }
-async fn navigate(url: &str, push: bool) -> Result<(), JsValue> {
+async fn navigate(url: &str, push: bool, navigation: bool) -> Result<(), JsValue> {
     let old = get("view").ok_or(JsValue::NULL)?;
-    let (next, view) = load_view(url, &old).await?;
+    let (next, view) = load_view(url, &old, navigation).await?;
     if !old.is_connected() {
         return Ok(());
     }
@@ -479,7 +490,7 @@ fn visit(url: String, push: bool) {
         return;
     }
     spawn_local(async move {
-        if navigate(&url, push).await.is_err() {
+        if navigate(&url, push, true).await.is_err() {
             let _ = win().location().assign(&url);
         }
     })

@@ -53,6 +53,9 @@ fn record(c: &Connection, u: &User, f: Value) -> Reply {
         "INSERT INTO native_receipts VALUES(?,?,?,?)",
         params![u.id, op, fingerprint, reply.to_string()],
     )?;
+    if kind != "place" || reply["revision"] != base || f["consent"] == true {
+        sessions::record(c, &u.login)?;
+    }
     Ok(Json(reply))
 }
 

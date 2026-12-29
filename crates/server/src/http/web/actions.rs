@@ -114,7 +114,7 @@ pub(super) async fn position(
     State(s): State<App>,
     h: HeaderMap,
     Form(a): Form<Action>,
-) -> Api<String> {
+) -> Api<Response> {
     let raw = validate(&s, &h, &a.csrf)?;
     if !a.op.is_empty() && a.op != "finish" {
         return Err(BAD);
@@ -123,7 +123,11 @@ pub(super) async fn position(
         let b = book(c, &u.id, &a.item)?;
         let next = update(c, u, &b, &a)?;
         native::external(c, u, &b, a.base, next)?;
-        Ok(next.to_string())
+        let mut response = next.to_string().into_response();
+        if next != a.base {
+            response.extensions_mut().insert(Interaction);
+        }
+        Ok(response)
     })
     .await
 }

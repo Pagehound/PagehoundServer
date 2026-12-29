@@ -154,6 +154,7 @@ pub(super) async fn put(State(s): State<App>, h: HeaderMap, Json(f): Json<Change
             return Err(CONFLICT);
         }
         settings::save_appearance(c, u, &f.mode, &f.theme, &f.night)?;
+        sessions::record(c, &u.login)?;
         Appearance::load(c, u)?.response()
     })
     .await

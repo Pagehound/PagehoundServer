@@ -123,6 +123,7 @@ pub(super) async fn put_reading(
 ) -> Reply {
     s.request(&h, true, move |c, u| {
         save_reading(c, u, Some(&f.revision), &f.follow, f.highlight)?;
+        sessions::record(c, &u.login)?;
         Ok(Reading::load(c, u)?.response())
     })
     .await

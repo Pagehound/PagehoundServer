@@ -7,10 +7,18 @@ Use HTTPS and JSON. Send the access token as `Authorization: Bearer …` on each
 1. `GET /v1/info` returns `product` (Pagehound), `version` (1), `instance` (stable ID) and `generation` (positive 64-bit integer). A restore changes the generation and revokes existing logins.
 2. `POST /v1/session` accepts `username`, `password` and optional `preview: true`. A preview issues a 15-minute access token for the account, catalog and item comparison. It has no refresh token, file access or editing rights.
 3. Confirm the preview with `POST /v1/activate`. Discard it with `POST /v1/logout`. Activation consumes the preview. A normal session or activation includes `accessToken` and `refreshToken`.
-4. `POST /v1/refresh` accepts `refreshToken` and rotates both tokens. Serialize refreshes per login. Access tokens last an hour and the login lasts 30 days. On expiry preserve local changes and require sign-in to the same account.
+4. `POST /v1/refresh` accepts `refreshToken` and rotates both tokens. Serialize refreshes per login. Access tokens last an hour. Each normal login expires after **90 days of inactivity** independently of other devices. On expiry preserve local changes and require sign-in to the same account.
 5. `GET /v1/me` returns discovery fields, `userId`, `username`, `libraries` (ID and name), `download`, `analyze`, `manage`, `metadata`, `markRead` and `finishRevision`. These fields also accompany session and catalog responses. Scope local state by server origin, instance, generation, user ID and the installation's own binding.
 
 The same responses include effective `admin`, `invite`, `upload`, `convert` and `install` flags. Only show Add reader to a non-admin with `invite`. Admins use Administration. Check the rights of the current user whenever the catalog changes. Missing optional flags on older servers mean the feature is unavailable.
+
+### Reporting activity
+
+Send `POST /v1/session/activity` with bearer authorization and a **zero-byte body** on foreground entry and deliberate use, including reading downloaded books. Success returns `200 {"ok":true}`. Coalesce bursts and include the final interaction. Refresh once on 401 as usual. A preview cannot report activity. Older servers may return 404 or 405, which clients can ignore.
+
+Each accepted report starts another 90 days on the server clock. New edits and position receipts, playback GETs (including ranges), settings saves and interactive management commands also count. Token rotation, catalog reads, polls, receipt replays and socket checks alone leave the deadline unchanged. Never send a periodic heartbeat. A device offline for 90 days must sign in again. Signing out or revoking a login still takes effect immediately.
+
+The first upgrade grants existing valid ordinary logins one full window because previous versions did not track last use. Browsers need a qualifying visit before their previous cookie expires to receive the longer cookie. Preview and embedded tool grants keep their shorter limits.
 
 ## Account appearance
 
