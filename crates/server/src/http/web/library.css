@@ -224,8 +224,15 @@ progress,progress::-webkit-progress-value,progress::-webkit-progress-bar{border-
 .shelftop h1{margin:0;font-size:2.65rem}
 .browse{background:var(--soft);padding:.25rem;border-radius:.85rem;width:fit-content;gap:.12rem}
 .browse a{padding:.5rem 1rem;color:var(--hint);border-radius:.62rem}
-.shelftop>.browse{max-width:100%;flex-wrap:wrap}
-@media(max-width:480px){.shelftop>.browse a{padding-inline:.5rem}}
+.shelftop>.browse{container:library-tabs / inline-size;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));flex:1 1 15rem;max-width:min(100%,30rem)}
+.shelftop>.browse a{min-width:2.75rem;min-height:2.75rem;justify-content:center;padding:.5rem .25rem;gap:.375rem;white-space:nowrap}
+.shelftop>.browse span{display:none}
+@container library-tabs (min-width:28rem){.shelftop>.browse span{display:inline}}
+@media(max-width:52rem){
+ .shelftop:has(>.browse){gap:.8rem}
+ .shelftop>.browse{flex-basis:calc(100% - 11rem);max-width:100%}
+}
+@media(max-width:43rem){.shelftop>.browse{flex-basis:100%}}
 .browse a[aria-current]{background:var(--paper);box-shadow:0 1px 4px #0002;color:var(--text);font-weight:600}
 .refine,.feature details.more{margin:0;border:0;padding:0}
 .refine{margin-left:auto}

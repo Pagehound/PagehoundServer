@@ -1646,8 +1646,37 @@ async fn web_genres_count_visible_books_and_link_both_formats() {
     p.join().await;
     let cookie = p.open_browser().await;
     let visit = async |path: &str| p.browser(path, &cookie, "", 200).await.1;
-    for path in ["/library", "/authors", "/series"] {
-        assert!(visit(path).await.contains(r#"href="/genres">Genres</a>"#));
+    let sections = [
+        ("/library", "Books", "M19 17H7"),
+        ("/authors", "Authors", "M16 7A4"),
+        ("/series", "Series", "M19 3H5"),
+        ("/genres", "Genres", "M3 5Q3"),
+    ];
+    for (current, _, _) in sections {
+        let page = visit(current).await;
+        let tabs = page
+            .split_once(r#"aria-label="Browse by">"#)
+            .unwrap()
+            .1
+            .split_once("</nav>")
+            .unwrap()
+            .0;
+        assert_eq!(tabs.matches("aria-current").count(), 1);
+        assert_eq!(tabs.matches("<svg").count(), 4);
+        for (url, label, path) in sections {
+            let link = tabs
+                .split_once(&format!(r#"href="{url}""#))
+                .unwrap()
+                .1
+                .split_once("</a>")
+                .unwrap()
+                .0;
+            assert_eq!(link.contains(r#"aria-current="page""#), current == url);
+            assert!(link.contains(&format!(r#"aria-label="{label}" title="{label}""#)));
+            assert!(link.contains(&format!(r#"d="{path}"#)));
+            assert!(link.contains("aria-hidden=\"true\""));
+            assert!(link.contains(&format!("<span>{label}</span>")));
+        }
     }
     assert!(
         visit("/genres")
@@ -1675,7 +1704,7 @@ async fn web_genres_count_visible_books_and_link_both_formats() {
     p.send(&page, 200).await;
     c.execute_batch("INSERT INTO preferences(user,mode) SELECT id,'contrast' FROM users WHERE username='manager';").unwrap();
     let index = visit("/genres").await;
-    assert!(index.contains(r#"href="/genres" aria-current="page">Genres</a>"#));
+    assert!(index.contains(r#"title="Genres" aria-current="page""#));
     assert!(index.contains(r#"data-theme="contrast""#));
     assert_eq!(index.matches(r#"class="group""#).count(), 2);
     assert_eq!(index.matches("<small>1 book</small>").count(), 2);
@@ -2455,6 +2484,14 @@ async fn paired_web_modes_stay_in_order_in_the_reader_and_player() {
     let before = p.browser(&book, &cookie, "", 200).await.1;
     assert!(!before.contains("aria-label=\"Read Along\""));
     assert!(before.contains(r#"d="M12 3V15 M7 10L12 15L17 10"#));
+    let activity = before
+        .split_once(r#"href="/activity" aria-label="Activity""#)
+        .unwrap()
+        .1
+        .split_once("</a>")
+        .unwrap()
+        .0;
+    assert!(activity.contains(r#"d="M12 2a10 10 0 1 0 10 10H12V2m4 1v1m4 2v1m2 2v1""#));
     let rail = before
         .split_once(r#"aria-label="Main">"#)
         .unwrap()

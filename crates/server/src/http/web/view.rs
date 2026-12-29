@@ -29,6 +29,10 @@ pub(super) fn length(sec: f64) -> String {
 pub(super) enum Icon {
     Home,
     Library,
+    Volume,
+    Author,
+    Series,
+    Genre,
     Collections,
     Activity,
     Server,
@@ -47,10 +51,22 @@ impl Icon {
         let d = match self {
             Self::Home => "M2 11L12 2L22 11 M5 9V21H10V15H14V21H19V9",
             Self::Library => "M3 4h4v16h-4z M7 6h4v14h-4z M13 5l4 -1 4 15 -4 1z",
+            Self::Volume => {
+                "M19 17H7Q5 17 5 19Q5 21 7 21H19 M5 19V5Q5 3 7 3H19V17 M17 17V21 M10 3V11L12.5 9L15 11V3"
+            }
+            Self::Author => {
+                "M16 7A4 4 0 0 1 8 7A4 4 0 0 1 16 7Z M4 21V20Q4 14 12 14Q20 14 20 20V21"
+            }
+            Self::Series => {
+                "M19 3H5Q2 3 2 6Q2 9 5 9H19 M17 3V9 M5 9H19Q22 9 22 12Q22 15 19 15H5 M7 9V15 M19 15H5Q2 15 2 18Q2 21 5 21H19 M17 15V21"
+            }
+            Self::Genre => {
+                "M3 5Q3 3 5 3H12L21 12Q22 13 21 14L14 21Q13 22 12 21L3 12Z M9 7.5A1.5 1.5 0 0 1 6 7.5A1.5 1.5 0 0 1 9 7.5Z"
+            }
             Self::Collections => {
                 "M3 10Q3 8 5 8H19Q21 8 21 10V19Q21 21 19 21H5Q3 21 3 19Z M5 5H19 M8 2H16"
             }
-            Self::Activity => "M2 12H7L10 3L14 21L17 12H22",
+            Self::Activity => "M12 2a10 10 0 1 0 10 10H12V2m4 1v1m4 2v1m2 2v1",
             Self::Server => {
                 "M5 3H19Q21 3 21 5V8Q21 10 19 10H5Q3 10 3 8V5Q3 3 5 3Z M5 14H19Q21 14 21 16V19Q21 21 19 21H5Q3 21 3 19V16Q3 14 5 14Z M7 6.5H8 M7 17.5H8"
             }
@@ -70,9 +86,20 @@ fn icon(audio: bool) -> Markup {
     if audio { Icon::Listen } else { Icon::Read }.svg(17)
 }
 fn browse(section: &str) -> Markup {
-    html! {nav.browse aria-label="Browse by"{@for (name,url) in [("Books","/library"),("Authors","/authors"),("Series","/series"),("Genres","/genres")]{
-        a href=(url) aria-current=[(section==name).then_some("page")]{(name)}
-    }}}
+    html! {
+        nav.browse aria-label="Browse by" {
+            @for (name,url,icon) in [
+                ("Books","/library",Icon::Volume),
+                ("Authors","/authors",Icon::Author),
+                ("Series","/series",Icon::Series),
+                ("Genres","/genres",Icon::Genre)
+            ] {
+                a href=(url) aria-label=(name) title=(name) aria-current=[(section==name).then_some("page")] {
+                    (icon.svg(22)) span{(name)}
+                }
+            }
+        }
+    }
 }
 pub(super) fn cover(b: &Book, eager: bool) -> Markup {
     jacket_art(&b.id, &b.title, &b.author, b.kind == "audio", eager)
