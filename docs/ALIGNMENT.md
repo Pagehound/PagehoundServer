@@ -36,7 +36,7 @@ The server checks the usual match first. In a 26-second window that fails, it ca
 
 Both neighboring windows must match normally on the same track. The next match must be identical with or without the proposed recovery. The server commits both windows together, so an interruption leaves no provisional markers. Jobs that already had checkpoints before this change keep their original matching rules.
 
-For recordings with explicit closing credits, a bonus chapter label and final bonus closing credits, the server can exclude whole bonus windows from speech coverage. The story must reach at least 95% of the ebook near the main closing credits. The extra must fit in the last 10% of the recording and account for at most 10% of voiced windows. Evidence that narration continues in the remaining text cancels this exception. Coverage must still reach 90% and the full recording must pass the density, span and distributed passage checks.
+When audiobook chapter markers identify the main closing credits, a bonus chapter and its closing credits, the server can exclude whole bonus windows from speech coverage. The story must reach at least 95% of the ebook near the main closing credits. The extra must fit in the last 10% of the recording and account for at most 10% of voiced windows. Evidence that narration continues in the remaining text cancels this exception. Coverage must still reach 90% and the full recording must pass the density, span and distributed passage checks.
 
 Web and device markers stop at the last verified word before a gap of more than five seconds or twelve words. Neither skipped prose nor unmatched bonus material gets an estimated position.
 

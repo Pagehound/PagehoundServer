@@ -259,7 +259,15 @@ fn media(ev: Event) {
                 remember_audio(true)
             }
         }
-        "pause" | "seeked" if !a.ended() => remember_audio(false),
+        "seeked" => {
+            // A paused scrub can cross a cut (or return from one) without a
+            // playing timeupdate. tick also respects manual reading.
+            follow::tick();
+            if !a.ended() {
+                remember_audio(false)
+            }
+        }
+        "pause" if !a.ended() => remember_audio(false),
         "timeupdate" => {
             if !a.paused() {
                 follow::tick()
@@ -410,11 +418,27 @@ async fn navigate(url: &str, push: bool) -> Result<(), JsValue> {
         if let Some(live) = get("transport")
             && attr(&live, "data-book") == attr(&player, "data-book")
         {
-            if player.has_attribute("data-seek") {
+            let playing = sound().is_some_and(|a| !a.paused());
+            // Reading in Keep together can commit a new listening place.
+            // Adopt its time and revision together, only on a paused return.
+            // A follow turn and a live-clock handoff carry a transient time.
+            let base = attr(&player, "data-base");
+            let resume = !playing
+                && !live.has_attribute("data-saving")
+                && !live.has_attribute("data-conflict")
+                && !player.has_attribute("data-transient")
+                && matches!((base.parse::<u64>(), attr(&live,"data-base").parse::<u64>()),
+                    (Ok(next),Ok(old)) if next > old);
+            if resume {
+                set(&live, "data-base", &base);
+                clear(&live, "data-last");
+                note(&live, "");
+            }
+            if resume || player.has_attribute("data-seek") {
                 // Previewing a mapped passage must not overwrite the last played place.
-                let playing = sound().is_some_and(|a| !a.paused());
                 if !playing {
                     clear(&live, "data-played");
+                    clear(&live, "data-track-played");
                 }
                 jump(num(&player, "data-at"), playing)
             }
@@ -555,7 +579,9 @@ fn click(ev: Event) {
         }
         return;
     }
-    if let Ok(Some(link)) = t.closest(".readerlinks a[href]") {
+    if sound().is_none()
+        && let Ok(Some(link)) = t.closest(".readerlinks a[href]")
+    {
         m.prevent_default();
         visit(attr(&link, "href"), true);
         return;

@@ -627,7 +627,9 @@ pub(super) fn listen(b: &Book, p: &Place, key: &str, q: &Options, links: Markup)
         }}
     };
     Ok(html! {
-        div #transport data-book=(b.id) data-base=(p.revision) data-track=(track) data-length=(b.duration()) data-at=(start) data-seek[q.seek || (q.at.is_some() && q.via!="along")]{
+        div #transport data-book=(b.id) data-base=(p.revision) data-track=(track) data-length=(b.duration()) data-at=(start)
+            data-seek[q.seek || (q.at.is_some() && q.via!="along")]
+            data-transient[q.via=="along" && !q.seek && (q.spine.is_some() || q.at.is_some())]{
             a.now href=(format!("/listen/{}",b.id)){(b.title)}
             audio #sound controls preload="metadata" src=(format!("/web/audio/{}/{}#t={:.3}",b.id,track+1,(start-offset).max(0.))){"Audio playback requires a modern browser."}
             div.audio.enhanced{

@@ -3,6 +3,7 @@ use super::*;
 #[derive(Copy, Clone, PartialEq)]
 pub(super) enum Mode {
     Book(bool),
+    Setup,
     Read,
     Listen,
     Along,
@@ -11,9 +12,13 @@ pub(super) enum Mode {
 // Preserve the live player's clock and the reader's pending page save when
 // switching. The selected mode is deliberately inert, including on reload.
 pub(super) fn modes(e: &Book, a: &Book, active: Mode) -> Markup {
+    modes_at(e, a, active, None)
+}
+
+fn modes_at(e: &Book, a: &Book, active: Mode, page: Option<(usize, usize)>) -> Markup {
     use Mode::*;
-    let read = if active == Along {
-        format!("/read/{}", e.id)
+    let read = if let Some((part, para)) = page {
+        format!("/read/{}?spine={part}&paragraph={para}", e.id)
     } else {
         format!("/switch/{}?via=read", e.id)
     };
@@ -166,7 +171,7 @@ pub(super) fn along(c: &Connection, u: &User, e: &Book, key: &str, q: &Options) 
     let Some(id) = available(c, u, e, &a)? else {
         return Ok(html! {section.panel{
             a.back href=(format!("/book/{}",e.id)){(e.title)}
-            (modes(e,&a,Mode::Book(true)))
+            (modes(e,&a,Mode::Setup))
             @if !u.download {h1{"Read along"} p{"Ask your administrator for download permission to use read-along timings."}}
             @else if native::blocked(c,u,e,&a)? {
                 h1{"Read along is paused"}
@@ -224,8 +229,8 @@ pub(super) fn along(c: &Connection, u: &User, e: &Book, key: &str, q: &Options) 
     };
     Ok(html! {
         div #follow data-away[q.spine.is_some()&&q.at.is_none()] data-match=(json!(ranges)) data-highlight[highlight]{
-            (view::read(e,&ep,key,&reader,modes(e,&a,Mode::Along))?)
-            (view::listen(&a,&ap,key,&Options{at:Some(at),via:"along".into(),seek,..Default::default()},html!{})?)
+            (view::read(e,&ep,key,&reader,modes_at(e,&a,Mode::Along,Some((part,para))))?)
+            (view::listen(&a,&ap,key,&Options{at:q.at,spine:q.spine,via:"along".into(),seek,..Default::default()},html!{})?)
         }
         (view::bookmarks(c,u,e,key)?)
     })

@@ -1755,6 +1755,18 @@ async fn web_read_along_observes_pair_overrides_holds_exact_tie_and_boundary() {
     assert!(playing.contains("Smaller text"));
     let explicit = p.browser(&format!("{url}?at=2"), &cookie, "", 200).await.1;
     assert!(explicit.contains("data-seek"));
+    assert!(explicit.contains(&format!(
+        "/read/{}?spine=1&amp;paragraph=2",
+        p.e["id"].as_str().unwrap()
+    )));
+    assert!(!explicit.contains("data-transient"));
+    for query in ["via=player&at=2", "at=2&spine=1&paragraph=2"] {
+        let page = p
+            .browser(&format!("{url}?{query}"), &cookie, "", 200)
+            .await
+            .1;
+        assert!(page.contains("data-transient") && !page.contains("data-seek"));
+    }
     let length = p.a["tracks"][0]["seconds"].as_f64().unwrap();
     let boundary = ((length - 15.) * 1000.).floor() as i64;
     // Exercise the same last safe millisecond using each source.
@@ -2232,6 +2244,58 @@ async fn native_catalog_defers_initial_text_indexing_across_full_and_delta_pages
     )
     .unwrap();
     get(&p.app, &next, &p.token, 410).await;
+}
+
+#[tokio::test]
+async fn switching_back_after_reading_returns_the_mapped_time_and_revision_for_the_next_save() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    p.mode("together").await;
+    p.send(&p.movement(true, json!({"seconds":1.})), 200).await;
+    let cookie = p.open_browser().await;
+    let a = p.a["id"].as_str().unwrap();
+    let e = p.e["id"].as_str().unwrap();
+    let listen = format!("/switch/{a}?via=listen");
+    let before = p.browser(&listen, &cookie, "", 200).await.1;
+    assert!(before.contains("data-base=\"1\"") && before.contains("data-at=\"1\""));
+    let page = p
+        .browser(&format!("/switch/{e}?via=read&at=1"), &cookie, "", 200)
+        .await
+        .1;
+    let csrf = page
+        .split_once("data-csrf=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    p.browser(
+        "/web/position",
+        &cookie,
+        &format!("csrf={csrf}&item={e}&base=1&spine=1&paragraph=2"),
+        200,
+    )
+    .await;
+    let after = p.browser(&listen, &cookie, "", 200).await.1;
+    let player = after
+        .split_once("id=\"transport\"")
+        .unwrap()
+        .1
+        .split('>')
+        .next()
+        .unwrap();
+    assert!(
+        player.contains("data-base=\"2\"") && player.contains("data-at=\"2\""),
+        "{player}"
+    );
+    assert!(!player.contains("data-transient"));
+    p.browser(
+        "/web/position",
+        &cookie,
+        &format!("csrf={csrf}&item={a}&base=2&seconds=3"),
+        200,
+    )
+    .await;
 }
 
 #[tokio::test]
