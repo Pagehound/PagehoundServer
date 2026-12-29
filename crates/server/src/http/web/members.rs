@@ -23,7 +23,7 @@ pub(super) fn rights(c: &Connection, u: &User) -> Api<Rights> {
 const RULES: [(&str, &str); 6] = [
     ("invite", "Add readers"),
     ("upload", "Upload books"),
-    ("analyze", "Run read-along analysis"),
+    ("analyze", "Run Read Along analysis"),
     ("convert", "Convert audio and ebooks"),
     ("metadata", "Edit metadata and artwork"),
     ("install", "Install themes"),

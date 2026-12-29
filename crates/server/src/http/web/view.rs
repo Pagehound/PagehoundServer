@@ -25,13 +25,49 @@ pub(super) fn length(sec: f64) -> String {
         clock(sec)
     }
 }
-pub(super) fn icon(audio: bool) -> Markup {
-    let d = if audio {
-        "M3 14v-2a9 9 0 0 1 18 0v2M3 14a2 2 0 0 1 2-2h2v8H5a2 2 0 0 1-2-2zM21 14a2 2 0 0 0-2-2h-2v8h2a2 2 0 0 0 2-2z"
-    } else {
-        "M12 6Q8 3 2 5V19Q8 17 12 20Q16 17 22 19V5Q16 3 12 6V20"
-    };
-    html! {svg.format viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"{path d=(d){}}}
+// Shared with Pagehound Mobile's Android drawables and iOS template icons.
+pub(super) enum Icon {
+    Home,
+    Library,
+    Collections,
+    Activity,
+    Server,
+    Download,
+    Read,
+    Listen,
+    Along,
+}
+
+impl Icon {
+    pub(super) fn svg(&self, size: u8) -> Markup {
+        let (bounds, stroke) = match self {
+            Self::Along => ("0 0 32 32", "2"),
+            _ => ("0 0 24 24", "1.8"),
+        };
+        let d = match self {
+            Self::Home => "M2 11L12 2L22 11 M5 9V21H10V15H14V21H19V9",
+            Self::Library => "M3 4h4v16h-4z M7 6h4v14h-4z M13 5l4 -1 4 15 -4 1z",
+            Self::Collections => {
+                "M3 10Q3 8 5 8H19Q21 8 21 10V19Q21 21 19 21H5Q3 21 3 19Z M5 5H19 M8 2H16"
+            }
+            Self::Activity => "M2 12H7L10 3L14 21L17 12H22",
+            Self::Server => {
+                "M5 3H19Q21 3 21 5V8Q21 10 19 10H5Q3 10 3 8V5Q3 3 5 3Z M5 14H19Q21 14 21 16V19Q21 21 19 21H5Q3 21 3 19V16Q3 14 5 14Z M7 6.5H8 M7 17.5H8"
+            }
+            Self::Download => "M12 3V15 M7 10L12 15L17 10 M3 15V19Q3 21 5 21H19Q21 21 21 19V15",
+            Self::Read => "M12 6Q8 3 2 5V19Q7 17 12 20Q17 17 22 19V5Q16 3 12 6V20",
+            Self::Listen => {
+                "M3 14V12A9 9 0 0 1 21 12V14 M3 14Q3 12 5 12H8V21H6Q3 21 3 18Z M21 14Q21 12 19 12H16V21H18Q21 21 21 18Z"
+            }
+            Self::Along => {
+                "M2 20V16A14 14 0 0 1 30 16V20 M2 18Q2 16 4 16H5V25H4Q2 25 2 22Z M30 18Q30 16 28 16H27V25H28Q30 25 30 22Z M16 16Q12 13 8.5 14V26Q12 25 16 28Q20 25 23.5 26V14Q20 13 16 16V28"
+            }
+        };
+        html! {svg.format viewBox=(bounds) width=(size) height=(size) aria-hidden="true" stroke="currentColor" fill="none" stroke-width=(stroke) stroke-linecap="round" stroke-linejoin="round"{path d=(d){}}}
+    }
+}
+fn icon(audio: bool) -> Markup {
+    if audio { Icon::Listen } else { Icon::Read }.svg(17)
 }
 fn browse(section: &str) -> Markup {
     html! {nav.browse aria-label="Browse by"{@for (name,url) in [("Books","/library"),("Authors","/authors"),("Series","/series"),("Genres","/genres")]{
@@ -235,7 +271,7 @@ const FORMATS: &[(&str, &str)] = &[
     ("", "All formats"),
     ("epub", "Ebooks"),
     ("audio", "Audiobooks"),
-    ("both", "Read and listen"),
+    ("both", "Both formats"),
     ("missing-audio", "Missing audiobook"),
     ("missing-ebook", "Missing ebook"),
 ];
@@ -505,7 +541,7 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
             @let saved=place(c,u,audio)?;
             section aria-label="Listening progress" {
                 h2{"Where should listening resume?"}
-                p.muted{"Your listening app sent a different place. Read-along syncing is paused until you choose."}
+                p.muted{"Your listening app sent a different place. Read Along syncing is paused until you choose."}
                 form.row.actions method="post" action="/web/change"{
                     (controls(audio,&saved,key))(field("key",&held))(field("held_revision",&version.to_string()))
                     button name="op" value="keep"{"Keep "(clock(saved.seconds))" in Pagehound"}
@@ -544,7 +580,7 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
                         form method="post" action="/web/change"{(controls(b,p,key))
                             button name="op" value=(if p.finished{"unfinished"}else{"finish"}){(if p.finished{"Mark unfinished"}else{"Mark finished"})}
                         }
-                        @if u.download && !tools::embedded(u){details{summary{"Download"}
+                        @if u.download && !tools::embedded(u){details{summary{(Icon::Download.svg(17)) " Download"}
                             @for (index,t) in b.tracks.iter().enumerate(){a.line download href=(format!("/web/download/{}/{}",b.id,index+1)){(t.filename())}}
                         }}
                         @if rights(c,u)?.metadata{a.line href=(format!("/covers/{}",jacket(b,mate.as_ref()).id)){"Change cover"}a.line href=(format!("/edit/{}",b.id)){"Edit metadata"}}
@@ -576,7 +612,7 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
                     @for ed in ebook.into_iter().chain(audio){
                         p{(ed.tracks[0].filename())}
                         @if u.download && !tools::embedded(u){@for (i,t) in ed.tracks.iter().enumerate(){
-                            a.line download href=(format!("/web/download/{}/{}",ed.id,i+1)){"Download "(t.filename())}
+                            a.line download href=(format!("/web/download/{}/{}",ed.id,i+1)){(Icon::Download.svg(17)) "Download "(t.filename())}
                         }}
                         @if ed.kind=="audio" && rights(c,u)?.convert{a.line href=(format!("/convert/{}",ed.id)){"Convert audio"}}
                     }
@@ -1050,18 +1086,17 @@ pub(super) fn shell(
                     "Pagehound"
                 }
                 nav.rail aria-label="Main"{
-                    @for (url,label,d) in [
-                        ("/","Home","M3 10l9-7 9 7v11h-6v-7H9v7H3z"),
-                        ("/library","Library","M4 4v16M9 4v16M14 5l6 15"),
-                        ("/collections","Collections","M4 5h6l2 3h8v11H4z")
+                    @for (url,label,icon) in [
+                        ("/","Home",Icon::Home),
+                        ("/library","Library",Icon::Library),
+                        ("/collections","Collections",Icon::Collections)
                     ]{
-                        a href=(url) aria-current=[(active==url).then_some("page")]{
-                            svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" aria-hidden="true"{path d=(d){}}
-                            (label)
+                        a href=(url) aria-label=(label) title=(label) aria-current=[(active==url).then_some("page")]{
+                            (icon.svg(22)) span{(label)}
                         }
                     }
                 }
-                a.activity href="/activity"{svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"{path d="M12 2a10 10 0 1 0 10 10H12V2m4 1v1m4 2v1m2 2v1"{}} "Activity"}
+                a.activity href="/activity" aria-label="Activity" title="Activity" aria-current=[(path=="/activity").then_some("page")]{(Icon::Activity.svg(22)) span{"Activity"}}
                 details.quicksearch{
                     summary #find aria-haspopup="dialog" aria-label="Search library"{svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"{circle cx="10" cy="10" r="7"{}path d="m15 15 6 6"{}}"Search"}
                     form.search action="/library" role="search"{
@@ -1073,10 +1108,7 @@ pub(super) fn shell(
                 @if admin(u) || access.install || access.invite || access.convert {
                     @let (url,label)=if admin(u){("/admin","Administration")}else{("/server-tools","Server tools")};
                     a.server href=(url) aria-label=(label) title=(label) aria-current=[server_page.then_some("page")]{
-                        svg width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none" aria-hidden="true"{
-                            path d="M9.5 4.2 10.3 2h3.4l.8 2.2 2 .85 2.15-1 2.4 2.4-1 2.15.85 2 2.1.75v3.3l-2.1.75-.85 2 1 2.15-2.4 2.4-2.15-1-2 .85-.8 2.2h-3.4l-.8-2.2-2-.85-2.15 1-2.4-2.4 1-2.15-.85-2L1 14.65v-3.3l2.1-.75.85-2-1-2.15 2.4-2.4 2.15 1z" transform="translate(1.2 .3) scale(.9)"{}
-                            circle cx="12" cy="12" r="3.5"{}
-                        }
+                        (Icon::Server.svg(22))
                     }
                 }
                 div.personal{

@@ -1,4 +1,4 @@
-# Read-along and analysis
+# Read Along and analysis
 
 Pagehound prepares reusable, versioned word-to-time maps. It can do this automatically when a pair becomes available, while all readers are asleep. A request from the library takes priority. Jobs never need a person's current place. The [library service](PLAN.md) owns user permissions and sync.
 

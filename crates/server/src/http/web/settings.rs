@@ -284,7 +284,7 @@ pub(super) fn admin_page(c: &Connection, u: &User, key: &str, q: &Options) -> Ap
         }
         section{
             @if page=="users"{(members::list(c,u,key,q)?)}@else{
-            h1{(if page=="analysis"{"Read-along analysis"}else{title})}
+            h1{(if page=="analysis"{"Read Along analysis"}else{title})}
             @if page=="conversion" && u.download{a.line href="/epub"{"Convert a DRM-free ebook to EPUB"}}
             @if page=="analysis"{p{"These defaults apply to new analysis jobs."}}
             @if page=="permissions"{p{"Everyone can choose an installed theme. Administrators can always install themes."}}

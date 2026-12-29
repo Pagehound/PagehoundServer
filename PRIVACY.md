@@ -20,7 +20,7 @@ Connected apps request books, artwork and audio using your account permissions. 
 
 Your server and any proxy in front of it receive network requests. Hosting and proxy logs can include IP addresses, request times and URLs. Some listening apps put access tokens in media URLs. Operators should keep those URLs out of logs.
 
-## Read-along and conversion
+## Read Along and conversion
 
 The server processes ebook text and recorded narration locally to match passages, generate timing data and convert files. It keeps job status and results on the server. If it needs a speech model, it can download the model from Hugging Face. The model host receives a request for the model, without your book or recording.
 

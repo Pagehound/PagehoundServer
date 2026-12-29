@@ -191,7 +191,7 @@ An alias can narrow the candidates. New Audiobookshelf catalog imports retain th
 
 Send independent `import` operations for verified places. These skip listening history and automatic following. For a paired migration use `hold: true` on the first write and `hold: false` on the second. The first receipt and both editions in the owner's catalog expose `migrationHold: {id, first}`, the first operation ID and the edition it changed. Send that ID in `holdId` on the second write. A rejected second write leaves the hold in place. After discarding a local import, refresh both places and send `action: "release"` with `holdId` from either edition to retain both current server places. A late second write cannot complete an abandoned hold. To replace a reviewed place, use `action: "replace"` with `confirmed: true`. Include the current base and, for a pair, both generations, pairRevision and otherBase.
 
-## Tracking read-along analysis
+## Tracking Read Along analysis
 
 The paired editions share an `analysis` object for the latest job. Its `id` identifies the attempt, and `revision` protects job controls. A checkpoint update can change the catalog snapshot without invalidating those controls. In this example, speech recognition stopped at 19% after 42 completed windows.
 
@@ -223,7 +223,7 @@ Use `cause` for decisions. The optional explanation in `note` contains only know
 
 A failed replacement leaves the previous compatible map available. The `again` action creates a new job from the beginning.
 
-## Installing read-along results
+## Installing Read Along results
 
 A completed job can have paragraph cues only. Request re-analysis to create a word map. A prior usable map remains available during re-analysis. `GET /v1/maps/{mapId}` requires current download permission and access to both editions. Validate the ID, version, edition IDs and generations, ordered tracks, spine hashes and word bounds before switching maps. The maximum response is 32 MiB.
 

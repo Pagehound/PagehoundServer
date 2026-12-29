@@ -1,5 +1,5 @@
 use super::*;
-use view::{cover, length};
+use view::{Icon, cover, length};
 
 pub(super) fn defaults(
     c: &Connection,
@@ -139,7 +139,7 @@ pub(super) fn status(c: &Connection, u: &User, b: &Book, key: &str, q: &Options)
         .exists(params![b.id, q.job])?;
     Ok(html! {
         div.row.pane-title{
-            h2.grow{"Read along"}
+            h2.grow{"Read Along"}
             @if let Some((id,state,_,_,_))=&row{a href=(format!("/activity?job={id}")){(if matches!(state.as_str(),"running"|"queued"|"paused"){"View progress"}else{"View details"})}}
         }
         @if let Some((id,state,progress,cursor,note))=&row{
@@ -193,7 +193,7 @@ pub(super) fn editions(c: &Connection, u: &User, b: &Book, key: &str) -> Api<Mar
             details{summary{"M4B · "(jobs::rate_label(kbps))}
                 @if !tools::embedded(u) {
                     audio controls preload="none" src=(format!("/web/output/{id}?view=play")){}
-                    @if u.download{a.line download href=(format!("/web/output/{id}")){"Download M4B"}}
+                    @if u.download{a.line download href=(format!("/web/output/{id}")){(Icon::Download.svg(17)) "Download M4B"}}
                 }
                 @if rights(c,u)?.convert{form method="post" action="/web/work"{
                     (field("csrf",key))(field("key",&id))(field("item",&b.id))
@@ -254,7 +254,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
         };
         let elapsed = r.get::<_, f64>(7)?;
         let title = if analysis {
-            "Read-along analysis".to_string()
+            "Read Along analysis".to_string()
         } else {
             format!("Convert to {}", kind.to_uppercase())
         };
@@ -297,7 +297,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                     @if state=="ready" && !expired{
                         @if analysis{a.primary href=(&url){"Choose where to continue"}}
                         @else if u.download && tools::embedded(u){small{"Open Activity in a web browser to download this file."}}
-                        @else if u.download{a.primary download href=(format!("/web/output/{id}")){"Download "(if kind=="m4b"{"M4B"}else{"ZIP"})}}
+                        @else if u.download{a.primary download href=(format!("/web/output/{id}")){(Icon::Download.svg(17)) "Download "(if kind=="m4b"{"M4B"}else{"ZIP"})}}
                         @if let Some(until)=r.get::<_,Option<i64>>(11)?{small{"Expires in "(length((until-now()) as f64/1000.))}}
                     }
                     @if !detail{a.job-link href=(format!("/activity?job={id}")){"View details"}}

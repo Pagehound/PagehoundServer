@@ -208,7 +208,7 @@ fn list(c: &Connection, u: &User) -> Reply {
             &state
         };
         let name = if analysis {
-            "Read-along analysis".to_string()
+            "Read Along analysis".to_string()
         } else {
             audio_label(r, &kind)?
         };

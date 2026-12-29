@@ -4,11 +4,11 @@
 
 Pagehound is a self-hosted library for ebooks and audiobooks. Open a book in your browser, read a few pages, then pick up the narration at the passage you just read. If you prefer to keep two places, you can do that per account.
 
-An EPUB and its audiobook share one entry. Pagehound matches the narration to the text on your server. You can follow along as it plays, or listen in an Audiobookshelf-compatible app such as Prologue. When an adaptation skips a passage, Pagehound leaves the two positions available so you can choose where to continue.
+An EPUB and its audiobook share one entry. Pagehound matches the narration to the text on your server. Use Read Along to follow the text as it plays, or listen in an Audiobookshelf-compatible app such as Prologue. When an adaptation skips a passage, Pagehound leaves the two positions available so you can choose where to continue.
 
 [![Continue reading or listening to Alice’s Adventures in Wonderland above a shelf of recent additions.](docs/screenshots/home.jpg)](docs/screenshots/home.jpg)
 
-[More screenshots](#read-and-listen) · [Server guide](docs/SERVER.md) · [Privacy policy](PRIVACY.md)
+[More screenshots](#read-listen-and-read-along) · [Server guide](docs/SERVER.md) · [Privacy policy](PRIVACY.md)
 
 ## Run it with Docker Compose
 
@@ -52,21 +52,21 @@ Open `https://your-hostname:8080` and sign in as `admin`. Create other accounts 
 
 The books folder is mounted read-only. The `state` volume holds accounts, progress, bookmarks, uploads and analysis results. [Back it up](docs/SERVER.md#back-up-and-recover) before upgrading. Keep a separate backup of the books folder.
 
-## Read and listen
+## Read, Listen and Read Along
 
 <p>
   <a href="docs/screenshots/library.jpg"><img src="docs/screenshots/library.jpg" width="49%" alt="Browse ebooks and audiobooks on the same shelf"></a>
-  <a href="docs/screenshots/book.jpg"><img src="docs/screenshots/book.jpg" width="49%" alt="A paired book with both covers and read-along analysis in progress"></a>
+  <a href="docs/screenshots/book.jpg"><img src="docs/screenshots/book.jpg" width="49%" alt="A paired book with Read, Listen and Read Along controls"></a>
 </p>
 
 - **Add books.** Point Pagehound at EPUB, M4B, M4A or MP3 files, or choose **Library → Upload book**. Keep numbered MP3 tracks together in one folder per audiobook.
 - **Pair editions.** Pagehound joins clear matches automatically. To pair two editions yourself, open a book and choose **More options → Join editions**.
-- **Prepare read-along.** Choose **Analyze editions** on a paired book. The first analysis downloads the speech model. Audio and text stay on the server. You can keep reading or listening while it runs and check progress in **Activity**.
+- **Prepare Read Along.** Choose **Analyze editions** on a paired book. The first analysis downloads the speech model. Audio and text stay on the server. You can keep reading or listening while it runs and check progress in **Activity**.
 - **Connect a listening app.** Choose Audiobookshelf in the app and enter the same HTTPS address and credentials. Pagehound implements the [listener features listed here](docs/SERVER.md#what-to-expect). Some clients and offline workflows still need testing.
 
 <p>
   <a href="docs/screenshots/player.jpg"><img src="docs/screenshots/player.jpg" width="49%" alt="Dark audiobook player with a waveform and chapter list"></a>
-  <a href="docs/screenshots/read-along.jpg"><img src="docs/screenshots/read-along.jpg" width="49%" alt="Read-along in dark mode with a marker beside the narrated paragraph"></a>
+  <a href="docs/screenshots/read-along.jpg"><img src="docs/screenshots/read-along.jpg" width="49%" alt="Read Along in dark mode with a marker beside the narrated paragraph"></a>
 </p>
 
 The sample library uses [Standard Ebooks](https://standardebooks.org/ebooks) covers and [text](https://standardebooks.org/ebooks/lewis-carroll/alices-adventures-in-wonderland/john-tenniel), [LibriVox cover art](https://archive.org/details/alices_adventures_1005_librivox) and synthetic narration.

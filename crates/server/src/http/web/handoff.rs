@@ -34,19 +34,19 @@ fn modes_at(e: &Book, a: &Book, active: Mode, page: Option<(usize, usize)>) -> M
     };
     html! {
         nav.modes.readerlinks[active==Read] aria-label="Reading mode"{
-            @for (mode,label,url) in [(Read,"Read",read),(Listen,"Listen",listen),(Along,"Read along",format!("/along/{}",e.id))] {
-                @let icon=if mode==Along {
-                    html! {svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" {
-                        path d="M2 16v-1a12 12 0 0 1 24 0v1M5 14H4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h1zM23 14h1a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-1zM14 13q-3-2-6-1v11q3-1 6 1 3-2 6-1V12q-3-1-6 1v11"{}
-                    }}
-                }else{view::icon(mode==Listen)};
+            @for (mode,label,url,icon) in [
+                (Read,"Read",read,view::Icon::Read),
+                (Listen,"Listen",listen,view::Icon::Listen),
+                (Along,"Read Along",format!("/along/{}",e.id),view::Icon::Along)
+            ] {
+                @let content=html!{(icon.svg(28)) span.word{(label)}};
                 @if mode==active{
-                    span role="img" aria-current="page" aria-label=(label) title=(label){(icon)}
+                    span aria-current="page" title=(label){(content)}
                 }@else{
                     a.preferred[mode==preferred] href=(url) title=(label) aria-label=(label)
                         data-voice-book=[(mode==Along).then_some(&a.id)]
                         data-switch-read[mode==Read && active==Listen]
-                        data-read-only[mode==Read && active==Along]{(icon)}
+                        data-read-only[mode==Read && active==Along]{(content)}
                 }
             }
         }
@@ -172,14 +172,14 @@ pub(super) fn along(c: &Connection, u: &User, e: &Book, key: &str, q: &Options) 
         return Ok(html! {section.panel{
             a.back href=(format!("/book/{}",e.id)){(e.title)}
             (modes(e,&a,Mode::Setup))
-            @if !u.download {h1{"Read along"} p{"Ask your administrator for download permission to use read-along timings."}}
+            @if !u.download {h1{"Read Along"} p{"Ask your administrator for download permission to use Read Along timings."}}
             @else if native::blocked(c,u,e,&a)? {
-                h1{"Read along is paused"}
+                h1{"Read Along is paused"}
                 p{"Resolve the pending places for this book first."}
                 a.line href=(format!("/book/{}",e.id)){"Review saved places"}
             }
             @else if native::follow(c,u,e,&a)?.0=="apart" {
-                h1{"Read along is paused"}
+                h1{"Read Along is paused"}
                 p{"Reading and listening are set to stay apart. Check your switching preference for this pair or your account."}
                 a.line href="/settings#switching"{"Switching preferences"}
             }

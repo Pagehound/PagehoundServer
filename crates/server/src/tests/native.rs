@@ -1537,7 +1537,7 @@ async fn web_formats_count_books_and_keep_unpaired_editions_distinct() {
         ("", "All formats", 3, true, true),
         ("epub", "Ebooks", 2, true, false),
         ("audio", "Audiobooks", 2, false, true),
-        ("both", "Read and listen", 1, false, false),
+        ("both", "Both formats", 1, false, false),
         ("missing-audio", "Missing audiobook", 1, true, false),
         ("missing-ebook", "Missing ebook", 1, false, true),
     ] {
@@ -2453,7 +2453,30 @@ async fn paired_web_modes_stay_in_order_in_the_reader_and_player() {
     let a = p.a["id"].as_str().unwrap().to_string();
     let book = format!("/book/{e}");
     let before = p.browser(&book, &cookie, "", 200).await.1;
-    assert!(!before.contains("aria-label=\"Read along\""));
+    assert!(!before.contains("aria-label=\"Read Along\""));
+    assert!(before.contains(r#"d="M12 3V15 M7 10L12 15L17 10"#));
+    let rail = before
+        .split_once(r#"aria-label="Main">"#)
+        .unwrap()
+        .1
+        .split_once("</nav>")
+        .unwrap()
+        .0;
+    for (label, path) in [
+        ("Home", "M2 11L12"),
+        ("Library", "M3 4h4"),
+        ("Collections", "M3 10Q3"),
+    ] {
+        let link = rail
+            .split_once(&format!(r#"aria-label="{label}""#))
+            .unwrap()
+            .1
+            .split_once("</a>")
+            .unwrap()
+            .0;
+        assert!(link.contains(&format!(r#"d="{path}"#)));
+        assert!(link.contains(&format!("<span>{label}</span>")));
+    }
     p.mapped().await;
     p.mode("together").await;
     for (url, active) in [
@@ -2461,7 +2484,7 @@ async fn paired_web_modes_stay_in_order_in_the_reader_and_player() {
         (format!("/book/{a}"), ""),
         (format!("/read/{e}?spine=1"), "Read"),
         (format!("/listen/{a}"), "Listen"),
-        (format!("/along/{e}?at=1"), "Read along"),
+        (format!("/along/{e}?at=1"), "Read Along"),
     ] {
         let page = p.browser(&url, &cookie, "", 200).await.1;
         let modes = page
@@ -2473,15 +2496,22 @@ async fn paired_web_modes_stay_in_order_in_the_reader_and_player() {
             .0;
         assert_eq!(modes.matches("<svg").count(), 3);
         assert!(modes.find("\"Read\"") < modes.find("\"Listen\""));
-        assert!(modes.find("\"Listen\"") < modes.find("\"Read along\""));
-        for label in ["Read", "Listen", "Read along"] {
-            assert_eq!(modes.matches(&format!("aria-label=\"{label}\"")).count(), 1);
-            assert!(!modes.contains(&format!(">{label}<")));
+        assert!(modes.find("\"Listen\"") < modes.find("\"Read Along\""));
+        for label in ["Read", "Listen", "Read Along"] {
+            assert_eq!(
+                modes
+                    .matches(&format!(r#"class="word">{label}</span>"#))
+                    .count(),
+                1
+            );
+            let name = if active == label {
+                format!(r#"<span aria-current="page" title="{label}""#)
+            } else {
+                format!(r#"aria-label="{label}""#)
+            };
+            assert_eq!(modes.matches(&name).count(), 1);
         }
-        if !active.is_empty() {
-            assert!(modes.contains(&format!("aria-current=\"page\" aria-label=\"{active}\"")));
-        }
-        if active == "Read along" {
+        if active == "Read Along" {
             assert!(modes.contains("data-read-only"));
             assert!(modes.contains(&format!("/listen/{a}")));
         } else {

@@ -1,6 +1,6 @@
 # Pagehound
 
-**One self-hosted library for ebooks and audiobooks.** Add an EPUB and its narration. Pagehound finds the pair, prepares read-along and serves both. Listen in an Audiobookshelf player, open the web reader at the matching paragraph and pick up on the phone where you stopped reading.
+**One self-hosted library for ebooks and audiobooks.** Add an EPUB and its narration. Pagehound finds the pair, prepares Read Along and serves both. Listen in an Audiobookshelf player, open the web reader at the matching paragraph and pick up on the phone where you stopped reading.
 
 This is a proposal. The first release must work with the original services turned off. All examples and acceptance thresholds are design targets.
 
@@ -125,7 +125,7 @@ The server is the product. Build it in stages so the highest-risk assumptions ar
 | 1. One standalone server | Cold start with media roots, no upstream services and one account. Scan, search, authorize, range-stream, download, restore backup and restart through an interrupted scan. Demonstrate cross-user isolation and read-only media. |
 | 2. Listener parity | Complete the client matrix including real iPhone and Android, direct and negotiated playback, two-way progress, offline sessions, live events and access changes. Keep this as a release regression suite. |
 | 3. Web library and native API | Complete [reader, player, management and accessibility tests](WEB.md) and verify the one-sign-in client contract. Prove phone → web reader → phone handoff with each preference and offline conflicts. Check protocol fixtures with a separately built client. |
-| 4. Automatic read-along | Meet the alignment gates on CPU and NVIDIA, verify native-only images, recover after restart, install and reuse maps across devices. Test partial local analysis at 19% using fixtures and a dev account. |
+| 4. Automatic Read Along | Meet the alignment gates on CPU and NVIDIA, verify native-only images, recover after restart, install and reuse maps across devices. Test partial local analysis at 19% using fixtures and a dev account. |
 | 5. Migration and launch | Rehearse migration and rollback, verify the public project builds alone, complete privacy, dependency and implementation reviews. Report supported client versions, costs, performance and exclusions. Publication, production cutover and device installs require separate decisions. |
 
 A release requires a working one-container deployment without the old services, one native sign-in, passing listener interoperability and no lost or silently overwritten direct places. If a gate fails, keep the current stack working and document the specific trade-off for a release decision. Future CWA compatibility does not gate release.
