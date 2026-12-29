@@ -15,8 +15,8 @@ An EPUB and its audiobook share one entry. Pagehound matches the narration to th
 Docker Compose builds Pagehound from source for Linux x86-64 with AVX2. Clone the repository and run the setup commands from its root.
 
 ```sh
-git clone https://github.com/MelonSmasher/Pagehound.git
-cd Pagehound
+git clone https://github.com/Pagehound/PagehoundServer.git
+cd PagehoundServer
 ```
 
 Create a `.env` file in the repository root with the paths to your books and TLS files. Replace these example paths with yours.

@@ -148,7 +148,11 @@ pub(super) fn fetch(url: &str, max: u64, redirects: u32) -> anyhow::Result<Vec<u
     let _ = rustls::crypto::ring::default_provider().install_default();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
-        .user_agent("Pagehound/0.1 (+https://github.com/MelonSmasher/Pagehound)")
+        .user_agent(concat!(
+            "Pagehound/0.1 (+",
+            env!("CARGO_PKG_REPOSITORY"),
+            ")"
+        ))
         .timeout_global(Some(Duration::from_secs(12)))
         .max_redirects(redirects)
         .build()
