@@ -2233,3 +2233,64 @@ async fn native_catalog_defers_initial_text_indexing_across_full_and_delta_pages
     .unwrap();
     get(&p.app, &next, &p.token, 410).await;
 }
+
+#[tokio::test]
+async fn paired_web_modes_stay_in_order_in_the_reader_and_player() {
+    let mut p = Pair::new().await;
+    let cookie = p.open_browser().await;
+    let e = p.e["id"].as_str().unwrap().to_string();
+    let a = p.a["id"].as_str().unwrap().to_string();
+    let book = format!("/book/{e}");
+    let before = p.browser(&book, &cookie, "", 200).await.1;
+    assert!(!before.contains("aria-label=\"Read along\""));
+    p.mapped().await;
+    p.mode("together").await;
+    for (url, active) in [
+        (book, ""),
+        (format!("/book/{a}"), ""),
+        (format!("/read/{e}?spine=1"), "Read"),
+        (format!("/listen/{a}"), "Listen"),
+        (format!("/along/{e}?at=1"), "Read along"),
+    ] {
+        let page = p.browser(&url, &cookie, "", 200).await.1;
+        let modes = page
+            .split_once("aria-label=\"Reading mode\">")
+            .unwrap()
+            .1
+            .split_once("</nav>")
+            .unwrap()
+            .0;
+        assert_eq!(modes.matches("<svg").count(), 3);
+        assert!(modes.find("\"Read\"") < modes.find("\"Listen\""));
+        assert!(modes.find("\"Listen\"") < modes.find("\"Read along\""));
+        for label in ["Read", "Listen", "Read along"] {
+            assert_eq!(modes.matches(&format!("aria-label=\"{label}\"")).count(), 1);
+            assert!(!modes.contains(&format!(">{label}<")));
+        }
+        if !active.is_empty() {
+            assert!(modes.contains(&format!("aria-current=\"page\" aria-label=\"{active}\"")));
+        }
+        if active == "Read along" {
+            assert!(modes.contains("data-read-only"));
+            assert!(modes.contains(&format!("/listen/{a}")));
+        } else {
+            assert!(modes.contains(&format!("/along/{e}")));
+            assert!(modes.contains(&format!("data-voice-book=\"{a}\"")));
+            assert_eq!(modes.contains("data-switch-read"), active == "Listen");
+        }
+    }
+    let c = p.store.connect().unwrap();
+    c.execute(
+        "UPDATE work SET state='running',progress=37 WHERE id='map-one'",
+        [],
+    )
+    .unwrap();
+    let wait = p.browser(&format!("/along/{e}"), &cookie, "", 200).await.1;
+    assert!(wait.contains("Matching narration") && wait.contains("View progress"));
+    assert!(!wait.contains("data-match="));
+    c.execute("UPDATE work SET state='mismatch' WHERE id='map-one'", [])
+        .unwrap();
+    let miss = p.browser(&format!("/along/{e}"), &cookie, "", 200).await.1;
+    assert!(miss.contains("Analyze again"));
+    assert!(!miss.contains("data-match="));
+}

@@ -164,7 +164,7 @@ pub(super) fn appearance(c: &Connection, u: &User, key: &str) -> Api<Markup> {
                 button.line type="button" data-look="theme" aria-controls="theme-picker" aria-haspopup="dialog"{strong.grow{"Theme"}span #theme-name{}"›"}
                 button.line type="button" data-look="mode" aria-controls="mode-picker" aria-haspopup="dialog"{strong.grow{"Style"}span #style-name{}"›"}
             }
-            h2{"Reading and listening"}
+            h2 #switching{"Reading and listening"}
             (field("readingRevision",&Reading::load(c,u)?.revision))
             label.line{strong.grow{"When switching formats"}(select("follow",&follow))}
             (field("finishRevision",&native::finish_revision(c,u)?.to_string()))

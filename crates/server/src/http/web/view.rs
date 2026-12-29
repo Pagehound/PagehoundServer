@@ -70,8 +70,8 @@ fn chapter_name(s: String) -> String {
         s
     }
 }
-fn resume(b: &Book, p: &Place, primary: bool, paired: bool) -> Markup {
-    let start = p.revision == 0 || !primary;
+fn resume(b: &Book, p: &Place) -> Markup {
+    let start = p.revision == 0;
     let (route, label) = if b.kind == "audio" {
         (
             "listen",
@@ -95,25 +95,14 @@ fn resume(b: &Book, p: &Place, primary: bool, paired: bool) -> Markup {
             },
         )
     };
-    html! {a.primary.secondary[!primary] href=(if paired{format!("/switch/{}?via={route}",b.id)}else{format!("/{route}/{}",b.id)}){
-        (icon(b.kind=="audio"))
-        @if paired && !p.finished{
-            (if b.kind=="audio"{"Listen"}else{"Read"})
-            @if p.revision>0 {
-                @if b.kind=="audio"{
-                    @if let Some(n)=media::chapters(b).iter().rposition(|ch|ch.0<=p.seconds){span.whereat{"Ch. "(n+1)}}
-                    @else{span.whereat{(clock(p.seconds))}}
-                }@else{span.whereat{"Sec. "(p.spine+1)}}
-            }
-        }@else{(label)}
-    }}
+    html! {a.primary href=(format!("/{route}/{}",b.id)){(icon(b.kind=="audio"))(label)}}
 }
 fn buttons(c: &Connection, u: &User, b: &Book, p: &Place, mate: Option<&Book>) -> Api<Markup> {
     if tools::embedded(u) {
         return Ok(html! {});
     }
     let Some(m) = mate else {
-        return Ok(resume(b, p, true, false));
+        return Ok(resume(b, p));
     };
     let mp = place(c, u, m)?;
     let (a, ap, e, ep) = if b.kind == "audio" {
@@ -121,10 +110,11 @@ fn buttons(c: &Connection, u: &User, b: &Book, p: &Place, mate: Option<&Book>) -
     } else {
         (m, &mp, b, p)
     };
-    Ok(html! {
-        (resume(e,ep,ep.updated>=ap.updated,true))
-        (resume(a,ap,ep.updated<ap.updated,true))
-    })
+    Ok(handoff::modes(
+        e,
+        a,
+        handoff::Mode::Book(ep.updated >= ap.updated),
+    ))
 }
 fn jacket<'a>(b: &'a Book, m: Option<&'a Book>) -> &'a Book {
     m.filter(|m| m.kind == "epub").unwrap_or(b)
@@ -652,7 +642,10 @@ pub(super) fn listen(b: &Book, p: &Place, key: &str, q: &Options, links: Markup)
             }
         }
         @if q.via=="along"{(mark())}@else{
-            a.back href=(format!("/book/{}",b.id)){"Book"}
+            div #handoff{
+                a.back href=(format!("/book/{}",b.id)){"Book"}
+                (links)
+            }
             div.listening{
                 article.nowplaying{
                     (cover(b,true))
@@ -669,7 +662,6 @@ pub(super) fn listen(b: &Book, p: &Place, key: &str, q: &Options, links: Markup)
                         }
                         p #full-note role="status"{}
                     }
-                    div #handoff{(links)}
                 }
                 section.chapters{
                     div.row{h2.grow{"Chapters"}a href="#bookmarks" data-show-marks{"Bookmarks"}}
@@ -723,7 +715,7 @@ fn text_settings(sample: &str, publisher: Option<&str>) -> Markup {
     }
 }
 
-pub(super) fn read(b: &Book, p: &Place, key: &str, q: &Options) -> Api<Markup> {
+pub(super) fn read(b: &Book, p: &Place, key: &str, q: &Options, modes: Markup) -> Api<Markup> {
     if b.kind != "epub" {
         return Err(MISSING);
     }
@@ -791,6 +783,12 @@ pub(super) fn read(b: &Book, p: &Place, key: &str, q: &Options) -> Api<Markup> {
                 }
             }
             div.sticky{
+                (modes)
+                @if q.via=="along"{
+                    button #return-voice hidden{"Return to narration"}
+                    button #from-here hidden{"Listen from here"}
+                    span #gap role="status"{}
+                }
                 (mark("bookmark",if q.via=="along"{"Bookmark page"}else{"Bookmark"}))
                 a href="#bookmarks" data-show-marks{"Bookmarks"}small #read-note role="status"{}
             }

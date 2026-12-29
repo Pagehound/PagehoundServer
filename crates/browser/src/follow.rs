@@ -77,7 +77,12 @@ pub(super) fn tick() {
     });
     let Some([_, _, part, para]) = point else {
         if let Some(e) = get("gap") {
-            e.set_text_content(Some("Waiting for the next matched passage"))
+            let later = RANGES.with(|r| r.borrow().last().is_some_and(|last| ms < last[0]));
+            e.set_text_content(Some(if later {
+                "Waiting for the next matched passage"
+            } else {
+                "No matching text for the remaining audio"
+            }))
         }
         each("[data-voice]", |e| clear(&e, "data-voice"));
         clear(&f, "data-current");

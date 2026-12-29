@@ -797,6 +797,10 @@ pub fn start() {
 }
 async fn refresh_panel(url: &str, id: &str) -> Result<(), JsValue> {
     let old = get(id).ok_or(JsValue::NULL)?;
+    // When a pair becomes ready /along serves the reader instead of a
+    // progress panel. Refresh its status without opening or seeking audio.
+    let status = old.get_attribute("data-status-url");
+    let url = status.as_deref().unwrap_or(url);
     let res: Response = JsFuture::from(win().fetch_with_str(url))
         .await?
         .dyn_into()?;
@@ -819,6 +823,9 @@ fn replace_panel(old: &Element, text: &str) -> Result<(), JsValue> {
         return Err(JsValue::NULL);
     }
     if old.id() == "activity" {
+        if let Some(url) = old.get_attribute("data-status-url") {
+            set(&el, "data-status-url", &url);
+        }
         if old.query_selector("dialog[open],details[open]")?.is_some() {
             return Ok(());
         }

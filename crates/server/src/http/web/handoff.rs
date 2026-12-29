@@ -1,5 +1,53 @@
 use super::*;
 
+#[derive(Copy, Clone, PartialEq)]
+pub(super) enum Mode {
+    Book(bool),
+    Read,
+    Listen,
+    Along,
+}
+
+// Preserve the live player's clock and the reader's pending page save when
+// switching. The selected mode is deliberately inert, including on reload.
+pub(super) fn modes(e: &Book, a: &Book, active: Mode) -> Markup {
+    use Mode::*;
+    let read = if active == Along {
+        format!("/read/{}", e.id)
+    } else {
+        format!("/switch/{}?via=read", e.id)
+    };
+    let listen = if active == Along {
+        format!("/listen/{}", a.id)
+    } else {
+        format!("/switch/{}?via=listen", a.id)
+    };
+    let preferred = match active {
+        Book(true) => Read,
+        Book(false) => Listen,
+        _ => active,
+    };
+    html! {
+        nav.modes.readerlinks[active==Read] aria-label="Reading mode"{
+            @for (mode,label,url) in [(Read,"Read",read),(Listen,"Listen",listen),(Along,"Read along",format!("/along/{}",e.id))] {
+                @let icon=if mode==Along {
+                    html! {svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" {
+                        path d="M2 16v-1a12 12 0 0 1 24 0v1M5 14H4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h1zM23 14h1a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-1zM14 13q-3-2-6-1v11q3-1 6 1 3-2 6-1V12q-3-1-6 1v11"{}
+                    }}
+                }else{view::icon(mode==Listen)};
+                @if mode==active{
+                    span role="img" aria-current="page" aria-label=(label) title=(label){(icon)}
+                }@else{
+                    a.preferred[mode==preferred] href=(url) title=(label) aria-label=(label)
+                        data-voice-book=[(mode==Along).then_some(&a.id)]
+                        data-switch-read[mode==Read && active==Listen]
+                        data-read-only[mode==Read && active==Along]{(icon)}
+                }
+            }
+        }
+    }
+}
+
 fn available(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<Option<String>> {
     if !u.download || native::blocked(c, u, e, a)? || native::follow(c, u, e, a)?.0 == "apart" {
         return Ok(None);
@@ -13,7 +61,6 @@ pub(super) fn summary(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<Marku
     let ep = place(c, u, e)?;
     let ap = place(c, u, a)?;
     Ok(html! {
-        a.primary data-voice-book=(a.id) href=(format!("/along/{}",e.id)){"Read along"}
         details{summary{"Your place"}
             a.line href=(format!("/read/{}",e.id)){"Reading · section "(ep.spine+1)}
             a.line href=(format!("/listen/{}?at={}",a.id,ap.seconds)){"Listening · "(view::clock(ap.seconds))}
@@ -119,12 +166,21 @@ pub(super) fn along(c: &Connection, u: &User, e: &Book, key: &str, q: &Options) 
     let Some(id) = available(c, u, e, &a)? else {
         return Ok(html! {section.panel{
             a.back href=(format!("/book/{}",e.id)){(e.title)}
-            h1{"Read along is paused"}
-            @if native::blocked(c,u,e,&a)? {p{"Resolve the pending places for this book first."}}
-            @else if native::follow(c,u,e,&a)?.0=="apart" {p{"Reading and listening are set to stay apart."}}
-            @else {p{"This pair needs a verified read-along match."}}
-            a.line href=(format!("/read/{}",e.id)){"Read only"}
-            a.line href=(format!("/listen/{}",a.id)){"Listen only"}
+            (modes(e,&a,Mode::Book(true)))
+            @if !u.download {h1{"Read along"} p{"Ask your administrator for download permission to use read-along timings."}}
+            @else if native::blocked(c,u,e,&a)? {
+                h1{"Read along is paused"}
+                p{"Resolve the pending places for this book first."}
+                a.line href=(format!("/book/{}",e.id)){"Review saved places"}
+            }
+            @else if native::follow(c,u,e,&a)?.0=="apart" {
+                h1{"Read along is paused"}
+                p{"Reading and listening are set to stay apart. Check your switching preference for this pair or your account."}
+                a.line href="/settings#switching"{"Switching preferences"}
+            }
+            @else {section #activity data-status-url=(format!("/book/{}",e.id)){
+                (activity::status(c,u,&a,key,&Options{job:e.id.clone(),..Default::default()})?)
+            }}
         }});
     };
     let ep = place(c, u, e)?;
@@ -168,14 +224,7 @@ pub(super) fn along(c: &Connection, u: &User, e: &Book, key: &str, q: &Options) 
     };
     Ok(html! {
         div #follow data-away[q.spine.is_some()&&q.at.is_none()] data-match=(json!(ranges)) data-highlight[highlight]{
-            div.row.followtools{
-                a.grow href=(format!("/listen/{}",a.id)){"Listen only"}
-                a data-read-only href=(format!("/read/{}?spine={part}&paragraph={para}",e.id)){"Read only"}
-                button #return-voice hidden{"Return to narration"}
-                button #from-here hidden{"Listen from here"}
-                span #gap role="status"{}
-            }
-            (view::read(e,&ep,key,&reader)?)
+            (view::read(e,&ep,key,&reader,modes(e,&a,Mode::Along))?)
             (view::listen(&a,&ap,key,&Options{at:Some(at),via:"along".into(),seek,..Default::default()},html!{})?)
         }
         (view::bookmarks(c,u,e,key)?)
@@ -190,10 +239,7 @@ pub(super) fn player(
     q: &Options,
 ) -> Api<Markup> {
     let links = if let Some(e) = other(c, u, b)? {
-        html! {
-            a data-switch-read href=(format!("/switch/{}?via=read",e.id)){(view::icon(false))" Switch to reading"}
-            @if available(c,u,&e,b)?.is_some(){a data-voice-book=(b.id) href=(format!("/along/{}",e.id)){"Read along"}}
-        }
+        modes(&e, b, Mode::Listen)
     } else {
         html! {}
     };
@@ -210,13 +256,12 @@ pub(super) fn reader(
     key: &str,
     q: &Options,
 ) -> Api<Markup> {
+    let links = if let Some(a) = other(c, u, b)? {
+        modes(b, &a, Mode::Read)
+    } else {
+        html! {}
+    };
     Ok(html! {
-        @if let Some(a)=other(c,u,b)?{
-            div.row.readerlinks{
-                a href=(format!("/switch/{}?via=listen",a.id)){(view::icon(true))" Listen"}
-                @if available(c,u,b,&a)?.is_some(){a href=(format!("/along/{}",b.id)){"Read along"}}
-            }
-        }
-        (view::read(b,p,key,q)?)(view::bookmarks(c,u,b,key)?)
+        (view::read(b,p,key,q,links)?)(view::bookmarks(c,u,b,key)?)
     })
 }
