@@ -1,6 +1,8 @@
 services:
   pagehound:
-    image: ghcr.io/melonsmasher/pagehound:0.1.0
+    build:
+      context: .
+      target: cpu
     command: [serve, --bind, "0.0.0.0:8080", --cert, /tls/fullchain.pem, --key, /tls/key.pem]
     ports:
       - "8080:8080"

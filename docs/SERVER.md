@@ -1,6 +1,6 @@
 # Running Pagehound
 
-Pagehound runs with a local SQLite database and read-only media folders. It needs no upstream library services. For the published images and Docker Compose setup, start with the [quick start](../README.md#run-it-with-docker-compose). This build accepts only schema version 4. It rejects versions 1 through 3 of state and backups from earlier development builds. There is no supported upgrade path between development builds.
+Pagehound runs with a local SQLite database and read-only media folders. It needs no upstream library services. To build and run it with Docker Compose, follow the [quick start](../README.md#run-it-with-docker-compose). This build accepts only schema version 4. It rejects versions 1 through 3 of state and backups from earlier development builds. There is no supported upgrade path between development builds.
 
 ## Build and initialize on Linux
 
