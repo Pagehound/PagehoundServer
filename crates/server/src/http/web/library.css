@@ -90,8 +90,9 @@ progress::-webkit-progress-value{background:var(--link)}
 .between h2{margin:0}
 form.row,.filters{align-items:end;margin:1.5rem 0 2rem}
 .filters{gap:1rem}
-.filters label{flex:1 1 auto}
-.filters a{padding:.6rem}
+.filters label{flex:1 1 auto;margin:0;min-width:0}
+.filters a{padding:.6rem;text-align:center}
+.sheet .filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));margin:0}
 .back{display:inline-block;margin-bottom:1.4rem}
 .back:before{content:"‹ ";font-size:1.28em}
 .line{border-bottom:1px solid var(--line);padding:.95rem 0;text-decoration:none}
@@ -144,13 +145,14 @@ header{flex-wrap:wrap;gap:1rem;margin:0;padding:1rem 0;border:0}.brand{font-size
 .rail a{font-size:.72rem;flex-direction:column;gap:.18rem;padding:.4rem .08rem}
 .books{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:1.55rem}
 .feature{display:block}.feature .jacket{width:52%;max-width:13rem;margin:0 auto 1.65rem}.feature h1,.feature h2{font-size:2rem}
-.list .tile{grid-template-columns:3.6rem 1fr}.filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.7rem}
+.list .tile{grid-template-columns:3.6rem 1fr}.filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem}
 .fields{grid-template-columns:1fr}.photos{grid-template-columns:repeat(2,minmax(0,1fr))}
 #dock:has(#transport){bottom:calc(4.2rem + env(safe-area-inset-bottom));padding:.55rem 1rem}
 .audio{gap:.45rem}.audio audio{order:-1;flex-basis:100%;height:2.7rem}.audio button{padding:.4rem .65rem}.audio label{font-size:0;gap:0}
 body:has(#dock #transport){padding-bottom:19rem}.tools{gap:.8rem}.tools summary{font-size:.93rem}
 body{padding-bottom:calc(6.4rem + env(safe-area-inset-bottom))}.sticky{gap:.35rem}.sticky button{font-size:.9rem}
 }
+@media(max-width:520px){.filters,.sheet .filters{grid-template-columns:minmax(0,1fr)}}
 /* Desktop library */
 :root{--bg:var(--custom-bg,light-dark(#fcfbf8,#211f1c));--text:var(--custom-text,light-dark(#272722,#f6f2e9));--link:var(--custom-accent,light-dark(#23594a,#a8d9c4));--hint:color-mix(in srgb,var(--text) 72%,var(--bg));--line:color-mix(in srgb,var(--text) 13%,var(--bg));--paper:color-mix(in srgb,var(--bg),white 8%);--tint:color-mix(in srgb,var(--bg),var(--link) 10%);--action:var(--link);--soft:color-mix(in srgb,var(--bg),var(--text) 6%)}
 :root[data-theme=light]{color-scheme:light}

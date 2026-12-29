@@ -1364,6 +1364,9 @@ impl Pair {
         (token, String::from_utf8(body.to_vec()).unwrap())
     }
     async fn open_browser(&self) -> String {
+        self.open_browser_as("manager").await
+    }
+    async fn open_browser_as(&self, name: &str) -> String {
         let (cookie, html) = self.browser("/", "", "", 200).await;
         let csrf = html
             .split("name=\"csrf\" value=\"")
@@ -1375,7 +1378,7 @@ impl Pair {
         self.browser(
             "/web/sign-in",
             &cookie,
-            &format!("csrf={csrf}&username=manager&password={PASSWORD}"),
+            &format!("csrf={csrf}&username={name}&password={PASSWORD}"),
             303,
         )
         .await
@@ -1522,6 +1525,122 @@ async fn series_cover_bursts_keep_every_visible_jacket() {
 }
 
 #[tokio::test]
+async fn web_formats_count_books_and_keep_unpaired_editions_distinct() {
+    let mut p = Pair::new().await;
+    let cookie = p.open_browser().await;
+    p.join().await;
+    let c = p.store.connect().unwrap();
+    // Same titles, different editions. Only the originals are joined.
+    c.execute_batch("INSERT INTO items SELECT 'extra-'||kind,library,'copy-'||digest,1,added,title,author,kind,tracks FROM items;").unwrap();
+    let visit = async |path: &str| p.browser(path, &cookie, "", 200).await.1;
+    for (value, label, count, ebook, audio) in [
+        ("", "All formats", 3, true, true),
+        ("epub", "Ebooks", 2, true, false),
+        ("audio", "Audiobooks", 2, false, true),
+        ("both", "Read and listen", 1, false, false),
+        ("missing-audio", "Missing audiobook", 1, true, false),
+        ("missing-ebook", "Missing ebook", 1, false, true),
+    ] {
+        let page = visit(&format!("/library?format={value}")).await;
+        assert_eq!(page.matches(r#"class="tile""#).count(), count, "{value}");
+        assert_eq!(page.contains("/book/extra-epub"), ebook);
+        assert_eq!(page.contains("/book/extra-audio"), audio);
+        assert!(page.contains(&format!(r#"value="{value}" selected>{label}</option>"#)));
+        if !value.is_empty() {
+            assert!(page.contains(&format!("<span>{label}</span>")));
+        }
+    }
+    // A search matching just the ebook of the pair must not hide its mate.
+    c.execute(
+        "UPDATE items SET title='Solstice' WHERE id=?",
+        [p.e["id"].as_str().unwrap()],
+    )
+    .unwrap();
+    assert!(
+        visit("/library?format=both&q=Solstice")
+            .await
+            .contains("1 result")
+    );
+    for f in ["missing-audio", "missing-ebook"] {
+        let no = visit(&format!("/library?format={f}&q=Solstice")).await;
+        assert!(no.contains("0 results") && no.contains("No books match."));
+        let new = visit(&format!("/library?format={f}&state=new&view=list")).await;
+        assert!(new.contains("<span>Not started</span>") && new.contains("1 result"));
+        assert!(
+            visit(&format!("/library?format={f}&state=current"))
+                .await
+                .contains("0 results")
+        );
+    }
+    let unknown = visit("/library?format=unknown&state=unknown").await;
+    assert!(unknown.contains("0 results") && unknown.contains(">Clear</a>"));
+    assert!(
+        !unknown.contains("<span>Audiobooks</span>") && !unknown.contains("<span>Finished</span>")
+    );
+    assert!(visit("/library?state=unknown").await.contains("3 results"));
+}
+
+#[tokio::test]
+async fn web_missing_formats_follow_access_and_pair_changes() {
+    let mut p = Pair::new().await;
+    let manager = p.open_browser().await;
+    let reader = p.open_browser_as("reader").await;
+    p.join().await;
+    let c = p.store.connect().unwrap();
+    c.execute_batch(
+        "INSERT INTO libraries VALUES('other','Other','/other');
+        INSERT INTO grants SELECT id,'other' FROM users WHERE username='manager';",
+    )
+    .unwrap();
+    for (kind, missing, visible, hidden) in [
+        ("audio", "missing-audio", &p.e, &p.a),
+        ("epub", "missing-ebook", &p.a, &p.e),
+    ] {
+        let url = format!("/library?format={missing}");
+        let browse = async |cookie: &str| p.browser(&url, cookie, "", 200).await.1;
+        c.execute("UPDATE items SET library='other' WHERE kind=?", [kind])
+            .unwrap();
+        assert!(browse(&manager).await.contains("0 results"));
+        let page = browse(&reader).await;
+        assert!(page.contains("1 result") && page.contains(visible["id"].as_str().unwrap()));
+        assert!(!page.contains(hidden["id"].as_str().unwrap()));
+        c.execute_batch("INSERT INTO grants SELECT id,'other' FROM users WHERE username='reader';")
+            .unwrap();
+        assert!(browse(&reader).await.contains("0 results"));
+        c.execute_batch("DELETE FROM grants WHERE library='other' AND user=(SELECT id FROM users WHERE username='reader');").unwrap();
+        assert!(browse(&reader).await.contains("1 result"));
+        for active in [0, 2] {
+            c.execute(
+                "UPDATE items SET active=? WHERE kind=?",
+                rusqlite::params![active, kind],
+            )
+            .unwrap();
+            assert!(browse(&manager).await.contains("1 result"));
+        }
+        c.execute_batch(
+            "UPDATE items SET active=1,library=(SELECT id FROM libraries WHERE name='Shelf');",
+        )
+        .unwrap();
+        assert!(browse(&manager).await.contains("0 results"));
+    }
+    let detach = Pair::op(
+        &p.e,
+        "separate",
+        1,
+        json!({"other":p.a["id"],"otherBase":1,"otherGeneration":p.a["generation"]}),
+    );
+    p.send(&detach, 200).await;
+    for f in ["missing-audio", "missing-ebook"] {
+        assert!(
+            p.browser(&format!("/library?format={f}"), &reader, "", 200)
+                .await
+                .1
+                .contains("1 result")
+        );
+    }
+}
+
+#[tokio::test]
 async fn web_genres_count_visible_books_and_link_both_formats() {
     let mut p = Pair::new().await;
     p.join().await;
@@ -1637,15 +1756,17 @@ async fn web_genre_shelf_preserves_filters_and_pages() {
     let page = visit("/library?genre=Stories&format=audio&view=list&sort=added").await;
     assert_eq!(page.matches(r#"class="tile""#).count(), 24);
     assert!(page.contains("Page 1 of 2"));
-    let next = page
-        .split_once(">Next</a>")
-        .unwrap()
-        .0
-        .rsplit_once("href=\"")
-        .unwrap()
-        .1
-        .trim_end_matches('"')
-        .replace("&amp;", "&");
+    let next_url = |page: &str| {
+        page.split_once(">Next</a>")
+            .unwrap()
+            .0
+            .rsplit_once("href=\"")
+            .unwrap()
+            .1
+            .trim_end_matches('"')
+            .replace("&amp;", "&")
+    };
+    let next = next_url(&page);
     for field in [
         "genre=Stories",
         "format=audio",
@@ -1671,6 +1792,31 @@ async fn web_genre_shelf_preserves_filters_and_pages() {
             .count(),
         1
     );
+
+    // Pair one recording. The missing filter now has exactly one page,
+    // even though the other edition carries a different genre.
+    c.execute(
+        "INSERT INTO pairs SELECT id,'volume-1',1 FROM items WHERE kind='epub'",
+        [],
+    )
+    .unwrap();
+    let missing = "/library?genre=Stories&format=missing-ebook&view=list&sort=added";
+    let one = visit(missing).await;
+    assert!(one.contains("24 results") && !one.contains(">Next</a>"));
+    assert!(!one.contains("Volume 01"));
+    c.execute("DELETE FROM pairs", []).unwrap();
+    let first = visit(missing).await;
+    assert!(first.contains("25 results"));
+    let next_missing = next_url(&first);
+    assert_eq!(
+        next_missing,
+        next.replace("format=audio", "format=missing%2Debook")
+    );
+    let last = visit(&next_missing).await;
+    assert!(last.contains("<span>Missing ebook</span>"));
+    assert!(last.contains("Volume 01") && last.contains("Page 2 of 2"));
+    assert!(!last.contains(r#"name="page""#));
+    assert!(last.contains(r#"href="/library?genre=Stories">Clear filters"#));
 }
 
 #[tokio::test]

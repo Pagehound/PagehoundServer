@@ -166,7 +166,11 @@ fn groups(c: &Connection, u: &User) -> Api<Vec<(String, String, i64)>> {
 }
 const JOINS: &str = " LEFT JOIN places p ON p.item=i.id AND p.user=?1 LEFT JOIN reading r ON r.item=i.id AND r.user=?1 ";
 fn tiles(c: &Connection, u: &User, q: &Options) -> Api<(Vec<Tile>, i64)> {
-    let filter=" AND (?2='' OR i.kind=?2 OR j.ebook IS NOT NULL AND ?2 IN ('both','audio','epub')) AND (?3='' OR instr(lower(i.title),lower(?3)) OR instr(lower(i.author),lower(?3))
+    let filter=" AND (?2='' OR i.kind=?2
+        OR (j.ebook IS NOT NULL AND ?2 IN ('both','audio','epub'))
+        OR (?2='missing-audio' AND i.kind='epub' AND j.ebook IS NULL)
+        OR (?2='missing-ebook' AND i.kind='audio' AND j.ebook IS NULL))
+        AND (?3='' OR instr(lower(i.title),lower(?3)) OR instr(lower(i.author),lower(?3))
         OR instr(lower(json_extract(i.data,'$.series')),lower(?3)) OR instr(lower(json_extract(i.data,'$.isbn')),lower(?3))
         OR instr(lower(json_extract(i.data,'$.genres')),lower(?3)) OR instr(lower(json_extract(i.data,'$.tags')),lower(?3))
         OR EXISTS(SELECT 1 FROM shelf_books m JOIN shelves x ON x.id=m.shelf WHERE x.library=i.library AND m.item=i.id AND instr(lower(x.name),lower(?3)))
@@ -227,19 +231,34 @@ fn genre_url(name: &str) -> String {
         format!("/library?genre={}", enc(name))
     }
 }
+const FORMATS: &[(&str, &str)] = &[
+    ("", "All formats"),
+    ("epub", "Ebooks"),
+    ("audio", "Audiobooks"),
+    ("both", "Read and listen"),
+    ("missing-audio", "Missing audiobook"),
+    ("missing-ebook", "Missing ebook"),
+];
+const PROGRESS: &[(&str, &str)] = &[
+    ("", "Any progress"),
+    ("current", "In progress"),
+    ("new", "Not started"),
+    ("finished", "Finished"),
+];
+
 fn filters(q: &Options) -> Markup {
     html! {form.filters action="/library"{
         (field("q",&q.q))(field("collection",&q.collection))(field("series",&q.series))(field("author",&q.author))
         @if !q.genre.is_empty(){(field("genre",&q.genre))}
         @for (name,label,current,values) in [
-            ("format","Format",&q.format,&[("","All formats"),("epub","Ebooks"),("audio","Audiobooks"),("both","Read and listen")][..]),
-            ("state","Progress",&q.state,&[("","Any progress"),("current","In progress"),("new","Not started"),("finished","Finished")][..]),
+            ("format","Format",&q.format,FORMATS),
+            ("state","Progress",&q.state,PROGRESS),
             ("sort","Sort by",&q.sort,&[("","Title"),("author","Author"),("added","Date added"),("recent","Last opened")][..]),
             ("view","Layout",&q.view,&[("","Covers"),("list","List")][..])
         ]{
             label{(label)select name=(name){@for (val,text) in values{option value=(val) selected[*val==current]{(text)}}}}
         }
-        button{"Apply"}
+        button.primary{"Apply"}
         @if !q.q.is_empty()|| !q.format.is_empty()|| !q.state.is_empty() || !q.sort.is_empty() || !q.collection.is_empty() {a href=(genre_url(&q.genre)){"Clear filters"}}
     }}
 }
@@ -371,10 +390,13 @@ fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
             details.refine{summary{svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke="currentColor" width="19" height="19" aria-hidden="true"{path d="M2 8h5m4 0h11M2 16h11m4 0h5"{}circle cx="9" cy="8" r="2"{}circle cx="15" cy="16" r="2"{}}"Filter and sort"}(filters(q))}
         }
         @if filtered{
-            p.row{(total)(if total==1{" result"}else{" results"})
-                @if !q.q.is_empty(){" for “"(q.q)"”"}
-                @if !q.format.is_empty(){" · "(match q.format.as_str(){"both"=>"Read and listen","epub"=>"Ebooks",_=>"Audiobooks"})}
-                @if !q.state.is_empty(){" · "(match q.state.as_str(){"new"=>"Not started","current"=>"In progress",_=>"Finished"})}
+            p.row{
+                span.muted{(total)(if total==1{" result"}else{" results"}) @if !q.q.is_empty(){" for “"(q.q)"”"}}
+                @for (value, options) in [(&q.format, FORMATS), (&q.state, PROGRESS)] {
+                    @if let Some((_, label)) = options.iter().find(|(key, _)| !key.is_empty() && key == value) {
+                        span{(label)}
+                    }
+                }
                 a href=(genre_url(&q.genre)){"Clear"}
             }
         }
