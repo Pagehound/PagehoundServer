@@ -621,9 +621,8 @@ fn waiting_does_not_block_conversions_or_undo_user_actions() {
         );
     }
 }
-#[test]
-fn worker_rechecks_both_rights_and_grants() {
-    let c = Connection::open_in_memory().unwrap();
+#[cfg(test)]
+fn worker_fixture<'a>(c: &'a Connection, store: &'a Store) -> Job<'a> {
     c.execute_batch(include_str!("../../schema.sql")).unwrap();
     c.execute_batch(include_str!("schema.sql")).unwrap();
     c.execute_batch("INSERT INTO users VALUES('u','dev','unused',1,1,'user');
@@ -633,10 +632,9 @@ fn worker_rechecks_both_rights_and_grants() {
  INSERT INTO pairs VALUES('b','a',1);
  INSERT INTO user_permissions(user,analyze,convert) VALUES('u',1,0);
  INSERT INTO work(id,owner,item,ebook,kind,state,claim,bitrate,channels,updated) VALUES('j','u','a','b','align','running','claim',0,0,1);").unwrap();
-    let store = Store(PathBuf::new());
-    let j = Job {
-        c: &c,
-        store: &store,
+    Job {
+        c,
+        store,
         key: "j".into(),
         claim: "claim".into(),
         kind: "align".into(),
@@ -657,7 +655,13 @@ fn worker_rechecks_both_rights_and_grants() {
         },
         started: Instant::now(),
         previous: 0.,
-    };
+    }
+}
+#[test]
+fn worker_rechecks_both_rights_and_grants() {
+    let c = Connection::open_in_memory().unwrap();
+    let store = Store(PathBuf::new());
+    let j = worker_fixture(&c, &store);
     j.check().unwrap();
     c.execute("DELETE FROM grants WHERE library='e'", [])
         .unwrap();

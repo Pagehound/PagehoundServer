@@ -75,6 +75,19 @@ CREATE TABLE IF NOT EXISTS alignment_rules(
  job TEXT PRIMARY KEY REFERENCES work ON DELETE CASCADE, version INTEGER NOT NULL,
  credits_ms INTEGER, bonus_ms INTEGER, veto INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+-- Provisional offsets are never part of the live matcher's state or a published map.
+CREATE TABLE IF NOT EXISTS reference_tails(
+ job TEXT PRIMARY KEY REFERENCES work ON DELETE CASCADE, words INTEGER NOT NULL,
+ veto INTEGER NOT NULL DEFAULT 0, merged INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE IF NOT EXISTS reference_windows(
+ job TEXT REFERENCES reference_tails ON DELETE CASCADE, seq INTEGER, marks TEXT NOT NULL,
+ PRIMARY KEY(job,seq)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS cancel_reference_tail AFTER UPDATE OF state ON work
+ WHEN NEW.state='canceled' BEGIN
+ DELETE FROM reference_tails WHERE job=NEW.id;
+END;
 CREATE INDEX IF NOT EXISTS alignment_history ON work(item,ebook,updated) WHERE kind='align';
 CREATE INDEX IF NOT EXISTS reverse_cues ON cues(job,spine,para,ms);
 CREATE VIEW IF NOT EXISTS joined_books AS

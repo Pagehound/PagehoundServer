@@ -8,6 +8,8 @@ use std::{
 };
 use zip::ZipArchive;
 
+#[cfg(feature = "speech")]
+mod reference;
 mod typeface;
 
 const MAX_ART: usize = 16 * 1024 * 1024;
@@ -48,6 +50,8 @@ fn link(parent: &str, name: &str) -> Option<String> {
 
 pub(super) struct Package {
     zip: ZipArchive<File>,
+    #[cfg(feature = "speech")]
+    navigation: [Option<String>; 2],
     cover: Option<String>,
     pub(super) spine: Vec<String>,
     pub(super) linear: Vec<usize>,
@@ -254,6 +258,8 @@ impl Package {
             files.insert(id, file);
         }
         let (spine, linear) = reading_order(&doc, &files)?;
+        #[cfg(feature = "speech")]
+        let navigation = [ncx.clone(), nav.clone()];
         let mut labels = HashMap::new();
         if let Some(nav) = ncx.or(nav)
             && let Ok(bytes) = entry(&mut zip, &nav, 1048576)
@@ -301,6 +307,8 @@ impl Package {
             .collect();
         Ok(Self {
             zip,
+            #[cfg(feature = "speech")]
+            navigation,
             cover,
             spine,
             linear,
@@ -316,11 +324,7 @@ impl Package {
     pub(super) fn paragraphs(&mut self, chapter: usize) -> Result<Vec<String>> {
         self.chapter(chapter, None)
     }
-    fn chapter(
-        &mut self,
-        chapter: usize,
-        face: Option<&mut Option<String>>,
-    ) -> Result<Vec<String>> {
+    fn chapter_source(&mut self, chapter: usize) -> Result<String> {
         let file = self.spine.get(chapter).context("no section")?;
         let mut source = String::from_utf8(entry(&mut self.zip, file, 2 * 1024 * 1024)?)?;
         // EPUB 2 often includes an external XHTML doctype. Never load an
@@ -355,7 +359,15 @@ impl Package {
             }
             normalized.push_str(part);
         }
-        let source = normalized;
+        Ok(normalized)
+    }
+    fn chapter(
+        &mut self,
+        chapter: usize,
+        face: Option<&mut Option<String>>,
+    ) -> Result<Vec<String>> {
+        let source = self.chapter_source(chapter)?;
+        let file = &self.spine[chapter];
         // Text is the only content crossing the trust boundary. Never insert
         // publisher HTML, event handlers, styles or external links.
         let mut repaired = String::new();
