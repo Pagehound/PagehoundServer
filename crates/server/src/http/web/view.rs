@@ -37,6 +37,8 @@ pub(super) enum Icon {
     Activity,
     Server,
     Download,
+    Appearance,
+    SignOut,
     Read,
     Listen,
     Along,
@@ -71,6 +73,10 @@ impl Icon {
                 "M5 3H19Q21 3 21 5V8Q21 10 19 10H5Q3 10 3 8V5Q3 3 5 3Z M5 14H19Q21 14 21 16V19Q21 21 19 21H5Q3 21 3 19V16Q3 14 5 14Z M7 6.5H8 M7 17.5H8"
             }
             Self::Download => "M12 3V15 M7 10L12 15L17 10 M3 15V19Q3 21 5 21H19Q21 21 21 19V15",
+            Self::Appearance => {
+                "M12 2a10 10 0 1 0 0 20c4 0-1-4 2-6 2-1 8 1 8-5 0-5-5-9-10-9Z M6.7 12a.7 .7 0 1 0 -1.4 0a.7 .7 0 1 0 1.4 0Z M9.7 7a.7 .7 0 1 0 -1.4 0a.7 .7 0 1 0 1.4 0Z M14.7 6a.7 .7 0 1 0 -1.4 0a.7 .7 0 1 0 1.4 0Z M18.7 10a.7 .7 0 1 0 -1.4 0a.7 .7 0 1 0 1.4 0Z"
+            }
+            Self::SignOut => "M10 3H5Q3 3 3 5V19Q3 21 5 21H10 M9 12H21 M16 7L21 12L16 17",
             Self::Read => "M12 6Q8 3 2 5V19Q7 17 12 20Q17 17 22 19V5Q16 3 12 6V20",
             Self::Listen => {
                 "M3 14V12A9 9 0 0 1 21 12V14 M3 14Q3 12 5 12H8V21H6Q3 21 3 18Z M21 14Q21 12 19 12H16V21H18Q21 21 21 18Z"
@@ -928,7 +934,7 @@ fn settings(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
                 @if devices>0{details{summary{"Other sessions ("(devices)")"}p{"Signing out other sessions stops playback on those devices."}
                     form method="post" action="/web/change"{(field("csrf",key))button name="op" value="revoke"{"Sign out other sessions"}}
                 }}@else if q.notice=="revoked"{p role="status"{"Other sessions signed out."}}
-                @if !tools::embedded(u){form method="post" action="/web/sign-out"{(field("csrf",key))button{"Sign out"}}}
+                @if !tools::embedded(u){form method="post" action="/web/sign-out"{(field("csrf",key))button{(Icon::SignOut.svg(20)) "Sign out"}}}
                 p{a.muted href="/privacy"{"Privacy policy"}}
             }
             (settings::appearance(c,u,key)?)
@@ -1140,10 +1146,7 @@ pub(super) fn shell(
                 }
                 div.personal{
                     a href="/settings#theme" data-look="theme" aria-controls="theme-picker" title="Theme" aria-label="Theme" aria-haspopup="dialog"{
-                        svg width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.65" fill="none" aria-hidden="true"{
-                            path d="M12 2a10 10 0 1 0 0 20c4 0-1-4 2-6 2-1 8 1 8-5 0-5-5-9-10-9Z"{}
-                            @for (x,y) in [(6,12),(9,7),(14,6),(18,10)]{circle cx=(x) cy=(y) r="1" fill="currentColor"{}}
-                        }
+                        (Icon::Appearance.svg(22))
                     }
                     a href="/settings#mode" data-look="mode" aria-controls="mode-picker" title="Style" aria-label="Style" aria-haspopup="dialog"{
                         svg width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.65" fill="none" aria-hidden="true"{

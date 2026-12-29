@@ -1396,6 +1396,27 @@ async fn personal_settings_are_separate_from_server_tools_and_admin() {
         assert!(main.contains("Reading and listening"));
         assert!(main.contains("Appearance"));
         assert!(header.contains("id=\"theme-picker\""));
+        let theme = header
+            .split_once(r#"data-look="theme""#)
+            .unwrap()
+            .1
+            .split_once("</a>")
+            .unwrap()
+            .0;
+        assert!(theme.contains(r#"aria-label="Theme""#));
+        let logout = main
+            .split_once(r#"method="post" action="/web/sign-out""#)
+            .unwrap()
+            .1
+            .split_once("</form>")
+            .unwrap()
+            .0;
+        assert!(logout.contains(r#"name="csrf""#));
+        assert!(logout.contains("Sign out</button>"));
+        for action in [theme, logout] {
+            assert!(action.contains(r#"<svg class="format""#));
+            assert!(action.contains(r#"aria-hidden="true" stroke="currentColor""#));
+        }
         for entry in [
             "href=\"/admin",
             "href=\"/server-tools",
