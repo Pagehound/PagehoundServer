@@ -15,6 +15,8 @@ RUN tar -xjf /tmp/sherpa.tar.bz2 -C /opt
 # Never specialize a distributed binary for the build runner's CPU.
 ENV SHERPA_ONNX_LIB_DIR=/opt/sherpa-onnx-v2.0.4-linux-x64-shared-lib/lib GGML_NATIVE=OFF
 
+COPY PRIVACY.md ./
+
 FROM native AS checks
 RUN rustup component add rustfmt clippy && rustup target add wasm32-unknown-unknown
 COPY --from=browser /src/Cargo.toml /src/Cargo.lock ./

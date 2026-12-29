@@ -45,6 +45,7 @@ pub(super) fn routes(server: App) -> Router<App> {
         .route("/web/tools", get(tools::open))
         .route("/web/appearance", post(appearance::refresh))
         .route("/web/output/{id}", get(jobs::artifact))
+        .route("/privacy", get(privacy))
         .route("/activity", get(page))
         .route("/convert/{item}", get(page))
         .route("/along/{item}", get(page))
@@ -423,6 +424,28 @@ async fn sign_out(State(s): State<App>, h: HeaderMap, Form(f): Form<Exit>) -> Ap
 async fn signin_page(_s: &App, h: &HeaderMap, status: Code, msg: &str) -> Api<Response> {
     Ok(welcome(h, status, msg))
 }
+// Keep the public policy readable before login and on installations without internet.
+// PRIVACY.md uses only headings and paragraphs. Maud escapes every line as text.
+async fn privacy() -> Html<String> {
+    let policy = include_str!("../../../../PRIVACY.md");
+    let body = html! {main.panel{
+        a.back href="/"{"Pagehound"}
+        @for line in policy.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            @if let Some(title) = line.strip_prefix("# ") { h1{(title)} }
+            @else if let Some(heading) = line.strip_prefix("## ") { h2{(heading)} }
+            @else { p{(line)} }
+        }
+    }};
+    Html(appearance::markup(
+        "Privacy policy",
+        body,
+        false,
+        "",
+        "",
+        "",
+    ))
+}
+
 fn welcome(h: &HeaderMap, status: Code, msg: &str) -> Response {
     let old = cookie(h);
     let raw = old.clone().unwrap_or_else(token);
@@ -439,7 +462,10 @@ fn welcome(h: &HeaderMap, status: Code, msg: &str) -> Response {
                 @if !msg.is_empty(){p.error role="alert"{(msg)}}
                 button.primary type="submit"{"Sign in"}
             }
-            a.muted href="/connect"{"Connect app"}
+            div.row{
+                a.muted href="/connect"{"Connect app"}
+                a.muted href="/privacy"{"Privacy policy"}
+            }
         }
     }};
     let response = (

@@ -618,7 +618,7 @@ fn click(ev: Event) {
                 && !url.starts_with("//")
                 && !link.has_attribute("download")
                 && !url.starts_with("/web/")
-                && url != "/connect"
+                && !matches!(url.as_str(), "/connect" | "/privacy")
             {
                 m.prevent_default();
                 // Read along can open between position saves. Locate the text at the

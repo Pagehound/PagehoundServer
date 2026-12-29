@@ -1017,6 +1017,17 @@ async fn old_browser_cookies_do_not_block_the_public_connection_page() {
     let content = to_bytes(page.into_body(), 65536).await.unwrap();
     let html = std::str::from_utf8(&content).unwrap();
     assert!(html.contains("Sign in"));
+    assert!(html.contains(r#"<div class="row"><a class="muted" href="/connect">Connect app</a>"#));
+    assert!(html.contains(r#"href="/privacy">Privacy policy</a>"#));
+    let privacy = request("GET", "/privacy").await;
+    assert_eq!(privacy.status(), 200);
+    assert!(!privacy.headers().contains_key("set-cookie"));
+    let policy = to_bytes(privacy.into_body(), 65536).await.unwrap();
+    let policy = std::str::from_utf8(&policy).unwrap();
+    assert!(policy.contains("<h1>Pagehound Server privacy policy</h1>"));
+    assert!(policy.contains("<h2>Your choices and deletion</h2>"));
+    assert!(policy.contains("contact@noli.codes"));
+    assert!(!policy.contains("<script"));
     let guide = request("GET", "/connect").await;
     let guide = to_bytes(guide.into_body(), 65536).await.unwrap();
     let guide = std::str::from_utf8(&guide).unwrap();

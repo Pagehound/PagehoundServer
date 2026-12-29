@@ -178,6 +178,7 @@ async fn one_browser_per_device_with_ordinary_form_protection() {
     let key = csrf(&cookie);
     let settings = p.browser("/settings", &cookie, "", 200).await.1;
     assert!(settings.contains("Other sessions (1)"));
+    assert!(settings.contains(r#"href="/privacy">Privacy policy</a>"#));
     p.browser("/web/change", &cookie, "csrf=bad&op=revoke", 403)
         .await;
     p.browser(

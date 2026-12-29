@@ -8,7 +8,7 @@ An EPUB and its audiobook share one entry. Pagehound matches the narration to th
 
 [![Continue reading or listening to Alice’s Adventures in Wonderland above a shelf of recent additions.](docs/screenshots/home.jpg)](docs/screenshots/home.jpg)
 
-[More screenshots](#read-and-listen) · [Server guide](docs/SERVER.md)
+[More screenshots](#read-and-listen) · [Server guide](docs/SERVER.md) · [Privacy policy](PRIVACY.md)
 
 ## Run it with Docker Compose
 

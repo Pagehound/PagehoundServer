@@ -866,6 +866,7 @@ fn settings(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
                     form method="post" action="/web/change"{(field("csrf",key))button name="op" value="revoke"{"Sign out other sessions"}}
                 }}@else if q.notice=="revoked"{p role="status"{"Other sessions signed out."}}
                 @if !tools::embedded(u){form method="post" action="/web/sign-out"{(field("csrf",key))button{"Sign out"}}}
+                p{a.muted href="/privacy"{"Privacy policy"}}
             }
             (settings::appearance(c,u,key)?)
         }
