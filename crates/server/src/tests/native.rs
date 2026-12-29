@@ -1673,6 +1673,42 @@ async fn web_genre_shelf_preserves_filters_and_pages() {
 }
 
 #[tokio::test]
+async fn web_highlight_and_native_positions_share_exact_gap_boundaries() {
+    let mut p = Pair::new().await;
+    p.mapped().await;
+    let c = p.store.connect().unwrap();
+    c.execute_batch(
+        "DELETE FROM native_cues;
+        INSERT INTO native_cues VALUES ('map-one',1000,1,0,1),('map-one',6000,13,0,1),
+        ('map-one',6200,26,0,1),('map-one',11201,27,0,1),('map-one',11400,28,0,2);",
+    )
+    .unwrap();
+    let doc = get(&p.app, "/v1/maps/map-one", &p.token, 200).await;
+    assert_eq!(doc["gaps"][1], json!([6001, 6200]));
+    assert_eq!(doc["gaps"][2], json!([6201, 11201]));
+    assert_eq!(doc["gaps"][3][0], 11401);
+    p.mode("together").await;
+    let cookie = p.open_browser().await;
+    let url = format!("/along/{}", p.e["id"].as_str().unwrap());
+    let page = p.browser(&url, &cookie, "", 200).await.1;
+    assert!(page.contains(
+        r#"data-match="[[1000,6000,1,1],[6200,6200,1,1],[11201,11399,1,1],[11400,11400,1,2]]""#
+    ));
+    for (ms, ok) in [
+        (5999, true),
+        (6001, false),
+        (6200, true),
+        (6201, false),
+        (11399, true),
+        (11401, false),
+    ] {
+        let action = p.movement(true, json!({"seconds":ms as f64 / 1000.,"consent":true}));
+        assert_eq!(p.send(&action, 200).await["tied"], ok, "at {ms}");
+        p.refresh().await;
+    }
+}
+
+#[tokio::test]
 async fn web_read_along_observes_pair_overrides_holds_exact_tie_and_boundary() {
     let mut p = Pair::new().await;
     p.mapped().await;

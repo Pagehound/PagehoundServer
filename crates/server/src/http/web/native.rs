@@ -9,6 +9,7 @@ mod maps;
 mod positions;
 pub(crate) mod profiles;
 pub(super) use catalog::{follow, map_id};
+pub(super) use maps::web_ranges;
 pub(super) use positions::{blocked, resolve, tied, web_cue, web_page};
 pub(in crate::http) use positions::{external, hold};
 pub(in crate::http) fn routes() -> Router<App> {

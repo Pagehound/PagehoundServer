@@ -159,20 +159,7 @@ pub(super) fn along(c: &Connection, u: &User, e: &Book, key: &str, q: &Options) 
     let highlight = c
         .prepare("SELECT 1 FROM preferences WHERE user=? AND highlight=1")?
         .exists([&u.id])?;
-    let mut st = c.prepare("SELECT ms,spine,para FROM cues WHERE job=? ORDER BY ms")?;
-    let mut ranges: Vec<[i64; 4]> = vec![];
-    for row in st.query_map([&id], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?)))? {
-        let (ms, s, p) = row?;
-        if let Some(prev) = ranges.last_mut()
-            && prev[2] == s
-            && prev[3] == p
-            && ms - prev[1] <= 5000
-        {
-            prev[1] = ms
-        } else {
-            ranges.push([ms, ms, s, p]);
-        }
-    }
+    let ranges = native::web_ranges(c, e, &id)?;
     let reader = Options {
         spine: Some(part),
         paragraph: Some(para),

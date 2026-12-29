@@ -66,14 +66,14 @@ pub(super) fn tick() {
     if f.has_attribute("data-away") || f.has_attribute("data-turn") {
         return;
     }
-    let ms = (at * 1000.) as i64;
+    let ms = (at * 1000.).round() as i64;
     let point = RANGES.with(|r| {
         let ranges = r.borrow();
         let idx = ranges.partition_point(|v| v[0] <= ms);
         idx.checked_sub(1)
             .and_then(|i| ranges.get(i))
             .copied()
-            .filter(|v| ms <= v[1] + 5000)
+            .filter(|v| ms <= v[1])
     });
     let Some([_, _, part, para]) = point else {
         if let Some(e) = get("gap") {

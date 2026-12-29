@@ -16,6 +16,37 @@ struct Map {
 }
 
 const MAX_MAP: usize = 32 * 1024 * 1024;
+
+fn connected(prev: [i64; 4], next: [i64; 4]) -> bool {
+    next[0] - prev[0] <= 5000 && next[1] - prev[1] <= 12
+}
+
+// Use exactly the same anchors as a downloaded map. The last anchor before
+// an omission covers its own millisecond only, even within one paragraph.
+pub(in crate::http::web) fn web_ranges(c: &Connection, e: &Book, id: &str) -> Api<Vec<[i64; 4]>> {
+    let order = profiles::order(c, e)?;
+    let mut q = c.prepare("SELECT ms,word,spine,para FROM native_cues WHERE job=? ORDER BY ms")?;
+    let mut ranges: Vec<[i64; 4]> = Vec::new();
+    let mut prev = [0; 4];
+    for row in q.query_map([id], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))? {
+        let cue = row?;
+        let [ms, _, part, para] = cue;
+        let raw = *order.get(part as usize).ok_or(CONFLICT)? as i64;
+        if let Some(last) = ranges.last_mut()
+            && connected(prev, cue)
+        {
+            if last[2] == raw && last[3] == para {
+                last[1] = ms;
+                prev = cue;
+                continue;
+            }
+            last[1] = ms - 1;
+        }
+        ranges.push([ms, ms, raw, para]);
+        prev = cue;
+    }
+    Ok(ranges)
+}
 pub(super) async fn get_map(
     State(s): State<App>,
     h: HeaderMap,
@@ -91,7 +122,7 @@ fn export(c: &Connection, u: &User, key: String) -> Api<Vec<u8>> {
             if ms > 0 {
                 gaps.push([0, ms]);
             }
-        } else if (ms - prev[0] > 5000 || word - prev[1] > 12) && ms > prev[0] + 1 {
+        } else if !connected(prev, cue) && ms > prev[0] + 1 {
             gaps.push([prev[0] + 1, ms]);
         }
         anchors.push(cue);
