@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(any(feature = "speech", test))]
+mod adaptation;
 #[cfg(not(feature = "speech"))]
 pub(super) fn run(_: &Job) -> Result<&'static str> {
     anyhow::bail!("Model support disabled")
@@ -22,45 +24,57 @@ mod matching {
             }
             Self { phrases }
         }
-        // Only use unique, ordered phrases. Repeated refrains, omissions and
-        // unsupported words contribute no interpolated reading positions.
-        pub fn matches(&self, transcript: &[Word], after: usize) -> Vec<(usize, u32)> {
+        // Preserve all globally unique hits. A plausible cluster must not hide
+        // conflicting evidence when evaluating a possible omission.
+        pub fn hits(&self, transcript: &[Word]) -> Vec<(usize, usize)> {
             let tokens: Vec<_> = transcript.iter().map(|w| w.s.clone()).collect();
-            let mut hits = Vec::new();
-            for (i, phrase) in tokens.windows(5).enumerate() {
-                if let Some(&Some(pos)) = self.phrases.get(phrase)
-                    && pos >= after
-                {
-                    hits.push((i, pos));
-                }
-            }
-            let Some(&(_, center)) = hits
-                .iter()
-                .max_by_key(|(_, p)| hits.iter().filter(|(_, q)| p.abs_diff(*q) < 180).count())
-            else {
-                return vec![];
-            };
-            let mut result = vec![];
-            let mut next = 0;
-            for (i, pos) in hits {
-                if pos.abs_diff(center) >= 180 {
-                    continue;
-                }
-                for k in 0..5 {
-                    if i + k >= next && result.last().is_none_or(|&(old, _)| pos + k > old) {
-                        result.push((pos + k, transcript[i + k].ms));
-                        next = i + k + 1;
-                    }
-                }
-            }
-            if result.windows(2).any(|w| w[1].0 - w[0].0 > 24)
-                || result.len() < 6
-                || result.len() * 100 < tokens.len() * 45
-            {
-                result.clear()
-            }
-            result
+            tokens
+                .windows(5)
+                .enumerate()
+                .filter_map(|(i, phrase)| self.phrases.get(phrase)?.map(|pos| (i, pos)))
+                .collect()
         }
+        #[cfg(test)]
+        fn matches(&self, transcript: &[Word], after: usize) -> Vec<(usize, u32)> {
+            strict(&self.hits(transcript), transcript, after)
+        }
+    }
+    pub(super) fn strict(
+        all: &[(usize, usize)],
+        transcript: &[Word],
+        after: usize,
+    ) -> Vec<(usize, u32)> {
+        let hits: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|&(_, pos)| pos >= after)
+            .collect();
+        let Some(&(_, center)) = hits
+            .iter()
+            .max_by_key(|(_, p)| hits.iter().filter(|(_, q)| p.abs_diff(*q) < 180).count())
+        else {
+            return vec![];
+        };
+        let mut result = vec![];
+        let mut next = 0;
+        for (i, pos) in hits {
+            if pos.abs_diff(center) >= 180 {
+                continue;
+            }
+            for k in 0..5 {
+                if i + k >= next && result.last().is_none_or(|&(old, _)| pos + k > old) {
+                    result.push((pos + k, transcript[i + k].ms));
+                    next = i + k + 1;
+                }
+            }
+        }
+        if result.windows(2).any(|w| w[1].0 - w[0].0 > 24)
+            || result.len() < 6
+            || result.len() * 100 < transcript.len() * 45
+        {
+            result.clear()
+        }
+        result
     }
     #[test]
     fn requires_unique_ordered_support() {
@@ -269,6 +283,18 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
         |r| r.get(0),
     )?;
     let index = matching::Index::new(&words);
+    let rules = adaptation::Rules::load(
+        j.c,
+        &j.key,
+        j.cursor,
+        &media::chapters(&j.book),
+        j.book.duration(),
+    )?;
+    let bonus = rules.as_ref().and_then(|r| r.bonus);
+    let resume_neighbor = j.cursor > 0
+        && j.c
+            .prepare("SELECT 1 FROM windows WHERE job=? AND seq=? AND first_word IS NOT NULL")?
+            .exists(params![j.key, j.cursor])?;
     let mut last = j.c.query_row(
         "SELECT coalesce(max(last_word)+1,0) FROM windows WHERE job=?",
         [&j.key],
@@ -282,9 +308,14 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
     let mut seq = 0;
     for (i, t) in j.book.tracks.iter().enumerate() {
         let mut start = 0.;
+        let mut pending: Option<adaptation::Window> = None;
+        let mut left = false;
         while start < t.secs {
             let seconds = (t.secs - start).min(26.);
             seq += 1;
+            if seq == j.cursor {
+                left = resume_neighbor;
+            }
             if seq > j.cursor {
                 j.check()?;
                 let mut cmd = ffmpeg();
@@ -326,6 +357,15 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
                     .collect::<Vec<_>>();
                 let voice = samples.iter().filter(|n| n.abs() > 0.008).count() > 640;
                 let mut marks = vec![];
+                let mut candidate = None;
+                let mut unchanged = true;
+                let mut veto = false;
+                let end_ms = ((offset + start + seconds) * 1000.).round() as i64;
+                let can_hold = rules.is_some()
+                    && left
+                    && seconds == 26.
+                    && start + seconds < t.secs
+                    && pending.is_none();
                 if voice {
                     if retry_gpu && checked.elapsed() >= Duration::from_secs(90) {
                         checked = Instant::now();
@@ -355,7 +395,7 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
                     }
                     let expected = words.len() as f64 * (offset + start) / j.book.duration();
                     let tolerance = (words.len() as f64 * 0.18).max(180.);
-                    let validated = |mut spoken: Vec<pagehound_trial::Word>| {
+                    let mut validated = |mut spoken: Vec<pagehound_trial::Word>| {
                         if legacy && spoken.iter().any(|w| !w.s.is_ascii()) {
                             spoken = spoken
                                 .into_iter()
@@ -366,7 +406,26 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
                                 })
                                 .collect()
                         }
-                        nearby(index.matches(&spoken, last), expected, tolerance)
+                        let hits = index.hits(&spoken);
+                        veto |= bonus.is_some_and(|b| b.continues(end_ms, &hits, last));
+                        let strict = |from| {
+                            nearby(matching::strict(&hits, &spoken, from), expected, tolerance)
+                        };
+                        let result = strict(last);
+                        if let Some((pos, _)) = pending.as_ref().and_then(|w| w.marks.last()) {
+                            unchanged &= strict(pos + 1) == result;
+                        }
+                        if can_hold && result.is_empty() {
+                            candidate = adaptation::omission(
+                                &hits,
+                                &spoken,
+                                last,
+                                words.len(),
+                                expected,
+                                tolerance,
+                            );
+                        }
+                        result
                     };
                     marks = validated(transcript.context(InferenceFailed)?);
                     // Preserve the same matching thresholds on lighter models. Retry
@@ -385,42 +444,61 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
                     }
                 }
                 let ms = ((offset + start) * 1000.) as i64;
+                left = !marks.is_empty();
+                if marks.is_empty()
+                    && let Some(marks) = candidate
+                {
+                    pending = Some(adaptation::Window {
+                        seq,
+                        ms,
+                        voice,
+                        marks,
+                        veto,
+                    });
+                    start += seconds;
+                    continue;
+                }
+                let current = adaptation::Window {
+                    seq,
+                    ms,
+                    voice,
+                    marks,
+                    veto,
+                };
+                if let Some(held) = pending.as_mut() {
+                    held.confirm(&current, unchanged);
+                }
+                // A pause or crash before this transaction replays the held
+                // window. No cursor ever points at a provisional match.
                 let tx = rusqlite::Transaction::new_unchecked(j.c, TransactionBehavior::Immediate)?;
                 j.checkpoint(
                     ((offset + start + seconds) / j.book.duration() * 100.) as i64,
                     seq,
                 )?;
-                tx.execute(
-                    "INSERT INTO windows VALUES(?,?,?,?,?,?)",
-                    params![
-                        j.key,
-                        seq,
-                        ms,
-                        voice,
-                        marks.first().map(|v| v.0 as i64),
-                        marks.last().map(|v| v.0 as i64)
-                    ],
-                )?;
-                for (n, at) in marks {
-                    let (part, para) = loc[n];
-                    tx.execute(
-                        "INSERT OR IGNORE INTO cues VALUES(?,?,?,?)",
-                        params![j.key, ms + i64::from(at), part as i64, para as i64],
-                    )?;
-                    let stamp = ms + i64::from(at);
-                    if compatible
-                        && stamp > latest
-                        && stamp < (j.book.duration() * 1000.) as i64
-                        && let Some(word) = mobile.offsets[n]
-                        && let Ok(chapter) = epub.linear.binary_search(&part)
-                    {
+                for window in pending.take().into_iter().chain([current]) {
+                    window.record(&tx, &j.key)?;
+                    let ms = window.ms;
+                    for (n, at) in window.marks {
+                        let (part, para) = loc[n];
                         tx.execute(
-                            "INSERT INTO native_cues VALUES(?,?,?,?,?)",
-                            params![j.key, stamp, word as i64, chapter as i64, para as i64],
+                            "INSERT OR IGNORE INTO cues VALUES(?,?,?,?)",
+                            params![j.key, ms + i64::from(at), part as i64, para as i64],
                         )?;
-                        latest = stamp;
+                        let stamp = ms + i64::from(at);
+                        if compatible
+                            && stamp > latest
+                            && stamp < (j.book.duration() * 1000.) as i64
+                            && let Some(word) = mobile.offsets[n]
+                            && let Ok(chapter) = epub.linear.binary_search(&part)
+                        {
+                            tx.execute(
+                                "INSERT INTO native_cues VALUES(?,?,?,?,?)",
+                                params![j.key, stamp, word as i64, chapter as i64, para as i64],
+                            )?;
+                            latest = stamp;
+                        }
+                        last = n + 1;
                     }
-                    last = n + 1;
                 }
                 tx.commit()?;
             }
@@ -441,11 +519,7 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
 }
 #[cfg(any(feature = "speech", test))]
 fn quality(c: &Connection, key: &str, offset: f64, word_count: usize) -> Result<&'static str> {
-    let (voice, matched) = c.query_row(
-        "SELECT count(*),count(first_word) FROM windows WHERE job=? AND voice",
-        [key],
-        |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
-    )?;
+    let (voice, matched) = adaptation::eligible_voice(c, key, word_count as i64)?;
     let (lo,hi,support)=c.query_row("SELECT coalesce(min(first_word),0),coalesce(max(last_word),0),(SELECT count(*) FROM cues WHERE job=?1) FROM windows WHERE job=?1",[key],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))?;
     let count = word_count as i64;
     if voice == 0
@@ -480,6 +554,7 @@ fn quality(c: &Connection, key: &str, offset: f64, word_count: usize) -> Result<
 fn publication_requires_distributed_matches() {
     let c = Connection::open_in_memory().unwrap();
     c.execute_batch("CREATE TABLE windows(job TEXT,seq INTEGER,ms INTEGER,voice INTEGER,first_word INTEGER,last_word INTEGER);
+    CREATE TABLE alignment_rules(job TEXT,version INTEGER,credits_ms INTEGER,bonus_ms INTEGER,veto INTEGER);
     CREATE TABLE cues(job TEXT, ms INTEGER);").unwrap();
     for n in 0..4 {
         c.execute(

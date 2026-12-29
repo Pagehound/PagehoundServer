@@ -30,6 +30,16 @@ Decode local snapshots with a pinned dynamically linked LGPL-only native FFmpeg 
 
 **Publication.** Publish a complete immutable map only after all windows were attempted successfully and quality checks passed. Require ordered proof plus support in at least 90% of speech-bearing windows for the first trial. Count speech independently of alignment and report silence, no recognition, speech without matches and dropped outliers separately. Calibrate the detector and threshold against hand-labeled fixtures on a separate development set before evaluation. Block publication on insufficient evidence, too little recognized speech or a failed proof. Report coverage even where a book was rejected. Analysis cannot write a user's progress.
 
+### Dramatized recordings
+
+The server checks the usual match first. In a 26-second window that fails, it can accept one cut in the narration if both sides independently match at least six words. It checks every unique five-word phrase against the entire book before filtering. Conflicts, multiple cuts, implausible speech rates and jumps larger than 120 words rule out recovery. The original 45% support requirement still applies.
+
+Both neighboring windows must match normally on the same track. The next match must be identical with or without the proposed recovery. The server commits both windows together, so an interruption leaves no provisional markers. Jobs that already had checkpoints before this change keep their original matching rules.
+
+For recordings with explicit closing credits, a bonus chapter label and final bonus closing credits, the server can exclude whole bonus windows from speech coverage. The story must reach at least 95% of the ebook near the main closing credits. The extra must fit in the last 10% of the recording and account for at most 10% of voiced windows. Evidence that narration continues in the remaining text cancels this exception. Coverage must still reach 90% and the full recording must pass the density, span and distributed passage checks.
+
+Web and device markers stop at the last verified word before a gap of more than five seconds or twelve words. Neither skipped prose nor unmatched bonus material gets an estimated position.
+
 ## The public contract
 
 A public implementation must be able to create and consume the same test file from the written format and synthetic fixtures alone. Freeze byte-level vectors before the client importer. The proposed v1 rules are as follows.

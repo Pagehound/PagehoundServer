@@ -70,6 +70,11 @@ CREATE TABLE IF NOT EXISTS cues(
 CREATE TABLE IF NOT EXISTS windows(job TEXT REFERENCES work ON DELETE CASCADE, seq INTEGER, ms INTEGER NOT NULL, voice INTEGER NOT NULL, first_word INTEGER, last_word INTEGER, PRIMARY KEY(job,seq)) STRICT;
 -- Older interrupted jobs have word offsets in the original ASCII index.
 CREATE TABLE IF NOT EXISTS word_indexes(job TEXT PRIMARY KEY REFERENCES work ON DELETE CASCADE, version INTEGER NOT NULL) STRICT;
+-- Partial jobs without this row keep the original matcher. A veto survives a restart.
+CREATE TABLE IF NOT EXISTS alignment_rules(
+ job TEXT PRIMARY KEY REFERENCES work ON DELETE CASCADE, version INTEGER NOT NULL,
+ credits_ms INTEGER, bonus_ms INTEGER, veto INTEGER NOT NULL DEFAULT 0
+) STRICT;
 CREATE INDEX IF NOT EXISTS alignment_history ON work(item,ebook,updated) WHERE kind='align';
 CREATE INDEX IF NOT EXISTS reverse_cues ON cues(job,spine,para,ms);
 CREATE VIEW IF NOT EXISTS joined_books AS
