@@ -1183,6 +1183,9 @@ pub(super) fn read(
                 }
             }
             div.sticky{
+                a.reader-library href="/library" aria-label="Library" title="Library"{
+                    (Icon::Library.svg(22)) span{"Library"}
+                }
                 (modes)
                 @if q.via=="along"{
                     button #return-voice hidden{"Return to narration"}

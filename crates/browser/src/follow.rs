@@ -92,7 +92,9 @@ pub(super) fn tick() {
         e.set_text_content(None)
     }
     if part.to_string() != attr(&reader, "data-spine") {
-        if get("bookmarks").is_some_and(|el| el.has_attribute("open")) {
+        if !navigation::turning_allowed()
+            || get("bookmarks").is_some_and(|el| el.has_attribute("open"))
+        {
             return;
         }
         set(&f, "data-turn", "");
@@ -100,9 +102,18 @@ pub(super) fn tick() {
             "/along/{}?at={at}&spine={part}&paragraph={para}",
             attr(&reader, "data-book")
         );
+        let trip = Trip::begin(Route::Turn);
         spawn_local(async move {
-            if navigate(&url, false, false, false).await.is_err() {
-                clear(&f, "data-turn");
+            let result = navigate(&url, &trip).await;
+            clear(&f, "data-turn");
+            if let Err(error) = result
+                && trip.current()
+                && f.is_connected()
+            {
+                if error == JsValue::TRUE {
+                    navigation::failed(error, &url, trip.route);
+                    return;
+                }
                 away();
                 if let Some(e) = get("gap") {
                     e.set_text_content(Some("Couldn’t turn the page. Try again."))

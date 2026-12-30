@@ -2503,6 +2503,25 @@ async fn switching_back_after_reading_returns_the_mapped_time_and_revision_for_t
     .await;
 }
 
+fn assert_library_exit(page: &str) {
+    let toolbar = page
+        .split_once(r#"class="sticky">"#)
+        .unwrap()
+        .1
+        .split_once("<article")
+        .unwrap()
+        .0;
+    let link = toolbar
+        .split_once(r#"class="reader-library" href="/library" aria-label="Library""#)
+        .unwrap()
+        .1
+        .split_once("</a>")
+        .unwrap()
+        .0;
+    assert!(link.contains(r#"d="M3 4h4"#));
+    assert!(link.contains("<span>Library</span>"));
+}
+
 #[tokio::test]
 async fn paired_web_modes_stay_in_order_in_the_reader_and_player() {
     let mut p = Pair::new().await;
@@ -2513,6 +2532,11 @@ async fn paired_web_modes_stay_in_order_in_the_reader_and_player() {
     let before = p.browser(&book, &cookie, "", 200).await.1;
     assert!(!before.contains("aria-label=\"Read Along\""));
     assert!(before.contains(r#"d="M12 3V15 M7 10L12 15L17 10"#));
+    let single = p
+        .browser(&format!("/read/{e}?spine=1"), &cookie, "", 200)
+        .await
+        .1;
+    assert_library_exit(&single);
     let activity = before
         .split_once(r#"href="/activity" aria-label="Activity""#)
         .unwrap()
@@ -2568,6 +2592,7 @@ async fn paired_web_modes_stay_in_order_in_the_reader_and_player() {
                     .contains(r#"id="saved-marks""#)
             );
             if active != "Listen" {
+                assert_library_exit(&page);
                 let contents = page
                     .split_once(">Contents</summary>")
                     .unwrap()

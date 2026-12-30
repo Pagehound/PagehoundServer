@@ -3,6 +3,8 @@
 mod appearance;
 mod dialogs;
 mod follow;
+mod navigation;
+use navigation::{Route, Trip};
 mod progress;
 mod ratings;
 mod typography;
@@ -380,6 +382,7 @@ fn configure() {
         }
         ratings::prompt(&book);
     }
+    navigation::remember_page();
     appearance::update();
     follow::configure();
     upload::resume();
@@ -436,6 +439,9 @@ async fn load_view(
     let response: Response = JsFuture::from(win().fetch_with_str_and_init(url, &init))
         .await?
         .dyn_into()?;
+    if matches!(response.status(), 401 | 403) {
+        return Err(JsValue::TRUE);
+    }
     if !response.ok() {
         return Err(JsValue::NULL);
     }
@@ -445,9 +451,12 @@ async fn load_view(
         .ok_or(JsValue::NULL)?;
     let next =
         web_sys::DomParser::new()?.parse_from_string(&text, web_sys::SupportedType::TextHtml)?;
+    if next.query_selector(".signin")?.is_some() {
+        return Err(JsValue::TRUE);
+    }
     let view = next.get_element_by_id("view").ok_or(JsValue::NULL)?;
     if attr(&view, "data-csrf") != attr(old, "data-csrf") {
-        return Err(JsValue::NULL);
+        return Err(JsValue::TRUE);
     }
     Ok((next, view))
 }
@@ -465,9 +474,30 @@ fn without_clock(url: &str) -> &str {
     }
 }
 
-async fn navigate(url: &str, push: bool, navigation: bool, play: bool) -> Result<(), JsValue> {
+fn newer_place(player: &Element, live: &Element) -> bool {
+    !live.has_attribute("data-saving")
+        && !live.has_attribute("data-draining")
+        && !live.has_attribute("data-conflict")
+        && matches!((attr(player,"data-base").parse::<u64>(), attr(live,"data-base").parse::<u64>()),
+            (Ok(next),Ok(old)) if next > old)
+}
+
+async fn navigate(url: &str, trip: &Trip) -> Result<(), JsValue> {
+    let navigation = trip.route != Route::Turn;
+    let history = trip.route == Route::History;
+    let play = trip.route == (Route::Link { play: true });
+    let push = matches!(trip.route, Route::Link { .. });
+    if url == "/library"
+        && let Some(reader) = get("reader")
+        && reader.has_attribute("data-saving")
+    {
+        progress::before_library(&reader).await;
+        if !trip.current() {
+            return Ok(());
+        }
+    }
     let old = get("view").ok_or(JsValue::NULL)?;
-    let visible = without_clock(url);
+    let mut visible = without_clock(url).to_owned();
     let source = get("transport");
     let (mut next, mut view) = load_view(url, &old, navigation).await?;
     // A checkpoint can be rejected or the pairing changed during fetch.
@@ -475,21 +505,46 @@ async fn navigate(url: &str, push: bool, navigation: bool, play: bool) -> Result
     // the matching passage and player together from the saved position.
     if visible != url
         && old.is_connected()
-        && !source.is_some_and(|live| {
+        && trip.current()
+        && !source.as_ref().is_some_and(|live| {
             live.is_connected()
                 && !live.has_attribute("data-conflict")
                 && (visible.ends_with("?via=read")
                     || next.get_element_by_id("transport").is_some_and(|incoming| {
-                        attr(&incoming, "data-book") == attr(&live, "data-book")
+                        attr(&incoming, "data-book") == attr(live, "data-book")
+                            // Reading can advance a paused recording in Keep together.
+                            // Load its authoritative time together with its revision.
+                            && !(history && sound().is_some_and(|a|a.paused())
+                                && newer_place(&incoming,live))
                     }))
         })
     {
-        (next, view) = load_view(visible, &old, navigation).await?;
+        (next, view) = load_view(&visible, &old, navigation).await?;
     }
-    if !old.is_connected() {
+    if history
+        && trip.current()
+        && old.is_connected()
+        && let (Some(live), Some(incoming)) =
+            (get("transport"), next.get_element_by_id("transport"))
+        && attr(&incoming, "data-book") != attr(&live, "data-book")
+    {
+        // The previous recording's controls must never drive the current one.
+        visible = format!("/book/{}", attr(&incoming, "data-book"));
+        (next, view) = load_view(&visible, &old, true).await?;
+    }
+    if !trip.current() || !old.is_connected() {
         return Ok(());
     }
-    if !navigation && get("bookmarks").is_some_and(|el| el.has_attribute("open")) {
+    if !navigation
+        && (get("bookmarks").is_some_and(|el| el.has_attribute("open"))
+            || get("follow").is_none_or(|el| el.has_attribute("data-away"))
+            || source.as_ref().is_none_or(|live| {
+                !live.is_connected()
+                    || next
+                        .get_element_by_id("transport")
+                        .is_none_or(|p| attr(&p, "data-book") != attr(live, "data-book"))
+            }))
+    {
         // A Read Along turn started just before the sheet opened. Never
         // replace an in-progress note. The next tick can retry the turn.
         if let Some(f) = get("follow") {
@@ -511,13 +566,8 @@ async fn navigate(url: &str, push: bool, navigation: bool, play: bool) -> Result
             // Adopt its time and revision together, only on a paused return.
             // A follow turn and a live-clock handoff carry a transient time.
             let base = attr(&player, "data-base");
-            let resume = !playing
-                && !live.has_attribute("data-saving")
-                && !live.has_attribute("data-draining")
-                && !live.has_attribute("data-conflict")
-                && !player.has_attribute("data-transient")
-                && matches!((base.parse::<u64>(), attr(&live,"data-base").parse::<u64>()),
-                    (Ok(next),Ok(old)) if next > old);
+            let resume =
+                !playing && !player.has_attribute("data-transient") && newer_place(&player, &live);
             if resume {
                 set(&live, "data-base", &base);
                 clear(&live, "data-last");
@@ -533,7 +583,7 @@ async fn navigate(url: &str, push: bool, navigation: bool, play: bool) -> Result
                     || (player.has_attribute("data-replay")
                         && base == attr(&live, "data-base")
                         && !live.has_attribute("data-saving")));
-            if resume || replay || player.has_attribute("data-seek") {
+            if resume || replay || (!history && player.has_attribute("data-seek")) {
                 // Previewing a mapped passage must not overwrite the last played place.
                 if !playing {
                     clear(&live, "data-played");
@@ -547,7 +597,7 @@ async fn navigate(url: &str, push: bool, navigation: bool, play: bool) -> Result
                 jump(at, playing)
             }
             player.remove()
-        } else if start_audio {
+        } else if !history || get("transport").is_none() {
             // The new transport is inside the incoming view. Keep a different
             // recording mounted until its last position is acknowledged.
             if let (Some(live), Some(audio)) = (get("transport"), sound()) {
@@ -564,7 +614,7 @@ async fn navigate(url: &str, push: bool, navigation: bool, play: bool) -> Result
                 set(&live, "data-draining", "");
                 let saved = progress::drained(&live).await;
                 clear(&live, "data-draining");
-                if !old.is_connected() || !live.is_connected() {
+                if !trip.current() || !old.is_connected() || !live.is_connected() {
                     return Ok(());
                 }
                 // A conflict is a definitive rejection. Keep the other
@@ -582,16 +632,29 @@ async fn navigate(url: &str, push: bool, navigation: bool, play: bool) -> Result
             return Err(JsValue::NULL);
         }
     }
+    let mounting = get("transport").is_none();
     upload::leave();
     old.replace_with_with_node_1(&view)?;
     if push {
         win()
             .history()?
-            .push_state_with_url(&JsValue::NULL, "", Some(visible))?
+            .push_state_with_url(&JsValue::NULL, "", Some(&visible))?
+    } else if history {
+        win()
+            .history()?
+            .replace_state_with_url(&JsValue::NULL, "", Some(&visible))?;
     }
     doc().set_title(&next.title());
     win().scroll_to_with_x_and_y(0., 0.);
     configure();
+    // A new audio element can exhaust its sources in the inert parser
+    // document while we await the previous book's final checkpoint.
+    if mounting && let Some(audio) = sound() {
+        audio.load();
+    }
+    if history && get("follow").is_some() && sound().is_some_and(|a| a.ready_state() > 0) {
+        follow::tick();
+    }
     if start_audio
         && let (Some(e), Some(audio)) = (get("transport"), sound())
         && audio.paused()
@@ -620,6 +683,11 @@ fn visit(url: String, push: bool) {
     visit_link(url, push, false)
 }
 fn visit_link(url: String, push: bool, play: bool) {
+    let trip = Trip::begin(if push {
+        Route::Link { play }
+    } else {
+        Route::History
+    });
     mark_read();
     if let Some(player) = get("transport") {
         clear(&player, "data-destination");
@@ -650,13 +718,11 @@ fn visit_link(url: String, push: bool, play: bool) {
             return;
         }
     }
-    if push && !play && sound().is_none() {
-        let _ = win().location().assign(without_clock(&url));
-        return;
-    }
     spawn_local(async move {
-        if navigate(&url, push, true, play).await.is_err() {
-            let _ = win().location().assign(without_clock(&url));
+        if let Err(error) = navigate(&url, &trip).await
+            && trip.current()
+        {
+            navigation::failed(error, &url, trip.route);
         }
     })
 }
@@ -666,6 +732,18 @@ fn click(ev: Event) {
         return;
     };
     if m.button() != 0 || m.alt_key() || m.meta_key() || m.shift_key() || m.ctrl_key() {
+        return;
+    }
+    if t.id() == "nav-dismiss" {
+        navigation::dismiss();
+        return;
+    }
+    if t.id() == "nav-retry" {
+        visit_link(
+            attr(&t, "data-url"),
+            !t.has_attribute("data-history"),
+            t.has_attribute("data-play"),
+        );
         return;
     }
     if dialogs::click(&t, &m) || ratings::click(&t, &m) || typography::step(&t) {
@@ -754,8 +832,8 @@ fn click(ev: Event) {
         return;
     }
     if sound().is_none()
-        && let Ok(Some(link)) =
-            t.closest(".readerlinks a[href], #reader > a.back, a[data-start-voice]")
+        && let Ok(Some(link)) = t.closest("a[href]")
+        && navigation::internal(&link)
     {
         m.prevent_default();
         visit_link(
@@ -782,12 +860,7 @@ fn click(ev: Event) {
                 jump(num(&link, "data-jump"), true);
                 return;
             }
-            if url.starts_with('/')
-                && !url.starts_with("//")
-                && !link.has_attribute("download")
-                && !url.starts_with("/web/")
-                && !matches!(url.as_str(), "/connect" | "/privacy")
-            {
+            if navigation::internal(&link) {
                 m.prevent_default();
                 // Read along can open between position saves. Locate the text at the
                 // live clock without making the incoming page seek the active player.
@@ -1005,7 +1078,7 @@ pub fn start() {
         if upload::back() {
             return;
         }
-        if let Ok(url) = win().location().href() {
+        if let Some(url) = navigation::history_url() {
             visit(url, false)
         }
     });

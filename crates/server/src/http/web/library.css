@@ -348,8 +348,17 @@ input.seek{min-height:1.25rem;accent-color:var(--link);padding:0;margin:0;cursor
 #handoff .modes{width:min(32rem,55vw)}
 @media(max-height:860px){.nowplaying .jacket{width:min(62%,26vh);margin-bottom:1rem}}
 @media(max-width:540px){#handoff{grid-template-columns:auto minmax(0,1fr) auto;gap:.5rem}#handoff .modes{width:100%;max-width:14rem;justify-self:center;gap:.5rem}#handoff .modes>*{min-height:2.75rem;border-radius:.75rem}}
-.sticky .modes{width:min(100%,14rem);gap:.5rem;margin-right:auto}
-@media(min-width:65rem){.sticky .modes{width:30rem}}
+.reader-library{display:inline-flex;align-items:center;justify-content:center;gap:.45rem;min-width:2.75rem;min-height:2.75rem;font-weight:550;color:var(--link)}
+.reader-library span,.sticky #read-note:empty{display:none}
+.sticky .modes{width:min(100% - 7rem,14rem);gap:.5rem}
+.sticky .mark-ribbon{margin-left:auto}
+@media(max-width:72rem){
+.sticky:has(#return-voice:not([hidden]),#from-here:not([hidden]),#gap:not(:empty),#read-note:not(:empty))::after{content:"";order:1;flex-basis:100%;height:0;margin-top:-.7rem}
+.sticky :is(#return-voice,#from-here,#gap,#read-note){order:2}
+}
+@media(min-width:65rem){.sticky .modes{width:30rem}.reader-library span{display:inline}.reader-library{margin-right:.8rem}}
+#nav-error{position:fixed;top:1rem;left:50%;transform:translateX(-50%);z-index:20;background:var(--paper);padding:.4rem .6rem .4rem 1rem;border:1px solid var(--line);border-radius:.8rem;display:flex;align-items:center;width:max-content;max-width:95vw}
+#nav-error button{margin-left:.5rem;min-width:2.75rem;min-height:2.75rem;padding:.45rem .65rem}#nav-dismiss{background:none;color:var(--link);font-size:1.4rem}
 .sticky .modes>*{min-height:2.75rem;border-radius:.75rem}
 .sticky #gap:empty{display:none}
 .sticky #gap{font-size:.9rem;color:var(--hint)}
@@ -359,6 +368,7 @@ input.seek{min-height:1.25rem;accent-color:var(--link);padding:0;margin:0;cursor
 #full-note:empty{display:none}
 #follow .sticky .row{margin:0}
 #reader .sticky button{background:none;color:var(--link);padding-left:0}
+@media(max-width:72rem){#reader .sticky :is(#return-voice,#from-here){padding-inline:0}#from-here{margin-left:.5rem}}
 #follow .reader,#reader{max-width:72rem}
 #follow .prose{margin-top:1rem}
 #follow .tools{margin-left:1rem}

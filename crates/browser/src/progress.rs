@@ -98,6 +98,23 @@ pub(super) fn start_save(owner: &Element, save: impl AsyncFnOnce(Element) -> boo
     let _ = js_sys::Reflect::set(owner, &SAVE.into(), &done);
 }
 
+// Give a final keepalive write time to reach the library view, without
+// trapping the reader on a slow or disconnected network.
+pub(super) async fn before_library(reader: &Element) {
+    let Ok(done) = js_sys::Reflect::get(reader, &SAVE.into()) else {
+        return;
+    };
+    let limit = js_sys::Promise::new(&mut |resolve, _| {
+        if win()
+            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 350)
+            .is_err()
+        {
+            let _ = resolve.call0(&JsValue::NULL);
+        }
+    });
+    let _ = JsFuture::from(js_sys::Promise::race(&js_sys::Array::of2(&done, &limit))).await;
+}
+
 pub(super) async fn drained(el: &Element) -> bool {
     // The second queue may have completed (or failed) while waiting for
     // the first. Check the result even if data-saving was already cleared.
