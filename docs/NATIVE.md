@@ -323,6 +323,39 @@ Use `cause` for decisions. The optional explanation in `note` contains only know
 
 A failed replacement leaves the previous compatible map available. The `again` action creates a new job from the beginning.
 
+## Drawing a waveform
+
+The server measures the loudness of every audiobook in the background, including recordings without an ebook. An audio edition's `waveform` is null until that finishes, then holds an authenticated path such as `/v1/waveforms/{id}`. The change arrives as an ordinary catalog delta. Ebooks always have null. Older servers omit the field. Show a plain seek bar in all of these cases, never an invented shape. Recordings of 100 hours or longer stay null.
+
+When an app first adds waveform support, discard its saved `snapshot` once and fetch the full catalog. Waveforms that finished before that update are not repeated in later deltas.
+
+`GET /v1/waveforms/{id}` needs a normal session and access to the edition. Download permission is not required. It returns 404 when there is no waveform.
+
+```json
+{
+  "version": 1,
+  "item": "edition-id",
+  "generation": "edition-generation",
+  "seconds": 36000.0,
+  "bucketMs": 500,
+  "floorDb": -60.0,
+  "count": 72000,
+  "levels": "base64"
+}
+```
+
+- `levels` is standard padded base64 of `count` bytes. Byte `i` covers the half-open interval from `i * bucketMs` to `(i + 1) * bucketMs` on the same absolute timeline as `place.seconds`, chapters and track offsets. The last bucket can extend past `seconds`.
+- A level is the RMS loudness of the mono mix on a linear decibel scale. 255 is full scale and 0 is `floorDb` or quieter. Convert with `floorDb * (1 - level / 255)`.
+- Ten hours take 72 kB before base64. Within the account's storage, cache the response by `generation`. The same generation and version always has the same levels. Reject an unknown version, a different generation or a `count` that is zero or does not match the decoded length, and fall back to a plain seek bar.
+
+Use this reduction so a book has the same shape in every app. It works for the whole recording, a chapter or a zoomed window. For a window from `start` to `end` seconds, first take the levels from `floor(start * 1000 / bucketMs)` up to but excluding `ceil(end * 1000 / bucketMs)`, limited to `count`. An empty window has no bars.
+
+1. For `n` bars over `m` levels, bar `i` (from 0 to `n - 1`) is the arithmetic mean of levels from `floor(i * m / n)` up to but excluding `floor((i + 1) * m / n)`. If that range is empty, use the single level at its start. Do not use the maximum. Narration peaks are nearly constant, so the result would be a solid block.
+2. Let `high` be the largest mean. Sort the means in ascending order and take the one at index `floor(n / 20)`. Let `low` be the smaller of that value and `high - 25.5`, which is 6 dB.
+3. The height is `0.2 + 0.8 * clamp((mean - low) / (high - low), 0, 1)`. If `high` is 0 the selection is silent and every height is 0.
+
+With levels `[90, 90, 180, 180]`, four bars are `[0.2, 0.2, 1, 1]`. A waveform is only a picture. Never use it to infer chapters, silence to skip or a place in the text.
+
 ## Installing Read Along results
 
 A completed job can have paragraph cues only. Request re-analysis to create a word map. A prior usable map remains available during re-analysis. `GET /v1/maps/{mapId}` requires current download permission and access to both editions. Validate the ID, version, edition IDs and generations, ordered tracks, spine hashes and word bounds before switching maps. The maximum response is 32 MiB.

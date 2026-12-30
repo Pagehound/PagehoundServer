@@ -100,6 +100,10 @@ Pagehound prefers the recording’s language, then ebook metadata and finally th
 
 The first analysis downloads the required weights from fixed Hugging Face revisions into `models/` in the state directory. Downloads are checksum verified before use. The previous `ggml-large-v3-turbo.bin` in the state directory and `PAGEHOUND_MODEL` are still supported for Turbo. To run offline, prepopulate the model cache and set `PAGEHOUND_OFFLINE=1` to disable model downloads. Audio and recognized text stay local. Automatic analysis starts off.
 
+### Audiobook waveforms
+
+Pagehound decodes each audiobook once to draw its seek bar. This needs neither an ebook nor a speech model, so it runs even when automatic analysis is off. It uses the CPU for about a minute per ten hours of audio and handles one book at a time, starting with books in analysis and recent listening. After an upgrade the existing library fills in gradually. **Run automatic analysis** also sets the hours for this work. A file that cannot be decoded keeps a plain seek bar and is tried again after a day. Recordings of 100 hours or longer always keep a plain seek bar.
+
 ## What to expect
 
 - By default the server scans at startup and every 15 minutes. Administrators can override the interval or request a scan from Library settings. Set `serve --rescan-seconds` to a value from 30 to 86400. Use `scan --preview` to inspect counts without publishing changes. A nonzero exit with skipped or unchanged entries means a scan was incomplete. Check the mount, file permissions, format and tags before trying again.

@@ -232,18 +232,18 @@ fn state(b: &Book, p: &Place) -> Markup {
         @else{"Ebook"}
     }
 }
-fn progress(b: &Book, p: &Place) -> Markup {
-    html! {@if b.kind=="epub" && p.revision>0 && !p.finished{
+fn progress(c: &Connection, b: &Book, p: &Place) -> Api<Markup> {
+    Ok(html! {@if b.kind=="epub" && p.revision>0 && !p.finished{
         @if let Ok(section)=media::section(b,p.spine){
             @let pct=(p.spine as f64 + p.paragraph as f64 / section.text.len().max(1) as f64) / section.toc.len().max(1) as f64;
             progress aria-label="Approximate reading progress by section" max="1" value=(pct.min(1.)){}
         }
     }@else if b.kind=="audio" && p.revision>0 && !p.finished{
-        (activity::wave((p.seconds/b.duration().max(0.01)*100.).clamp(0.,100.),true))
-    }}
+        (activity::sound(&activity::shape(c,b)?,(p.seconds/b.duration().max(0.01)*100.).clamp(0.,100.)))
+    }})
 }
-fn cards(tiles: &[Tile], list: bool) -> Markup {
-    html! {div.books.list[list]{@for t in tiles{
+fn cards(c: &Connection, tiles: &[Tile], list: bool) -> Api<Markup> {
+    Ok(html! {div.books.list[list]{@for t in tiles{
         @let b=&t.book;
         a.tile href=(format!("/book/{}",b.id)){
             div.stage{(cover(jacket(b,t.mate.as_ref()),false))}
@@ -257,10 +257,10 @@ fn cards(tiles: &[Tile], list: bool) -> Markup {
                         @if t.edition_state==1{(state(b,&t.place))}@else{"In progress"}
                     }@else{(b.author)}
                 }
-                @if t.work_state==1 && t.edition_state==1{(progress(b,&t.place))}
+                @if t.work_state==1 && t.edition_state==1{(progress(c,b,&t.place)?)}
             }
         }
-    }}}
+    }}})
 }
 fn groups(c: &Connection, u: &User) -> Api<Vec<(String, String, i64)>> {
     let mut st=c.prepare("SELECT x.id,x.name,COUNT(i.id) FROM collections x LEFT JOIN membership m ON x.id=m.collection
@@ -555,7 +555,7 @@ fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
                             h2{a href=(format!("/book/{}",b.id)){(b.title)}}
                             (author(&b))
                             @if !chapter.is_empty(){p.chaptername{(chapter)}}
-                            (progress(&b,&p))
+                            (progress(c,&b,&p)?)
                             p.remaining{(state(&b,&p))}
                             div.row.actions{
                                 @if !tools::embedded(u){
@@ -571,13 +571,13 @@ fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
                     @if !current.is_empty(){
                         aside{
                             div.row.between{h2{"In progress"}@if current.len()>3{a href="/library?state=current&sort=recent"{"See all"}}}
-                            (cards(&current[..current.len().min(3)],true))
+                            (cards(c,&current[..current.len().min(3)],true)?)
                         }
                     }
                 }
                 @if !recent.is_empty(){
                     div.row.between{h2{"Recently added"}a href="/library?sort=added"{"See all"}}
-                    (cards(&recent[..recent.len().min(6)],false))
+                    (cards(c,&recent[..recent.len().min(6)],false)?)
                 }
             });
         }
@@ -592,7 +592,7 @@ fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
         return Ok(html! {
             div.row.between.first{h1{"Recently added"}a href="/library"{"Browse library"}}
             @if recent.is_empty(){p{"No books here yet."}}
-            @else{(cards(&recent[..recent.len().min(12)],false))}
+            @else{(cards(c,&recent[..recent.len().min(12)],false)?)}
         });
     }
     let (list, total) = tiles(c, u, q)?;
@@ -661,7 +661,7 @@ fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
             @else if !q.state.is_empty()|| !q.format.is_empty()|| q.page>0{p{"No books match. Try different filters."}}
             @else if !q.collection.is_empty(){p{"Open a book and choose this collection to add it."}a href=(scoped("/library",q.link_scope())){"Browse books"}}
             @else {p{"No books here yet."}}
-        }@else{(cards(&list,q.view=="list"))}
+        }@else{(cards(c,&list,q.view=="list")?)}
         @if total>24 || q.page>0{nav.paging aria-label="Library pages"{
             @if q.page>0{a href=(url(q.page-1)){"Previous"}}
             span{"Page "(u64::from(q.page)+1)" of "((total+23)/24)}
@@ -872,7 +872,7 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
                 (ratings::form(b,key,stars))
                 @if mate.is_none(){
                     @if p.revision>0||b.kind=="audio"{p.byline{(state(b,p)) @if b.kind=="audio"&&p.revision>0{" of "(length(b.duration()))}}}
-                    (progress(b,p))
+                    (progress(c,b,p)?)
                 }
                 div.row.actions{
                     (buttons(c,u,b,p,mate.as_ref())?)
@@ -969,7 +969,14 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
     }})
 }
 
-pub(super) fn listen(b: &Book, p: &Place, key: &str, q: &Options, links: Markup) -> Api<Markup> {
+pub(super) fn listen(
+    c: &Connection,
+    b: &Book,
+    p: &Place,
+    key: &str,
+    q: &Options,
+    links: Markup,
+) -> Api<Markup> {
     if b.kind != "audio" {
         return Err(MISSING);
     }
@@ -994,12 +1001,13 @@ pub(super) fn listen(b: &Book, p: &Place, key: &str, q: &Options, links: Markup)
             svg width="25" height="25" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"{path d="M6 3v18l15-9z"{}}
         }}
     };
+    let shape = activity::shape(c, b)?;
     let seek = || {
         html! {
             div.seektrack{
                 div.bars aria-hidden="true"{
-                    (activity::wave(0.,true))
-                    div.played{(activity::wave(100.,true))}
+                    (activity::sound(&shape,0.))
+                    div.played{(activity::sound(&shape,100.))}
                 }
                 input.seek type="range" min="0" max=(b.duration()) step="0.1" value=(start) aria-label="Listening position";
             }
@@ -1349,7 +1357,7 @@ pub(super) fn render(
                         @if metadata::can_edit(c,u,a["libraryId"].as_str().unwrap_or_default())?{a href=(format!("/portraits/{id}")){(if a["imagePath"].is_null(){"Find portrait"}else{"Change portrait"})}}}
                     }
                     div.row{h2{"Books"}(q.scope_label())}
-                    (cards(&list,q.view=="list"))
+                    (cards(c,&list,q.view=="list")?)
                     @if total>24{a.line href=(q.library_url(&[],0)){"All books"}}
                 },
             )

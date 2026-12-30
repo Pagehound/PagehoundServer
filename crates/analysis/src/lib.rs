@@ -2,6 +2,7 @@
 #[cfg(any(feature = "zipformer", feature = "whisper"))]
 pub mod engine;
 pub mod text;
+pub mod waveform;
 pub const RATE: usize = 16_000;
 pub struct Word {
     pub s: String,

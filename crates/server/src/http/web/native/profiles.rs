@@ -21,13 +21,25 @@ fn profile(package: &mut media::Package) -> Result<String> {
     Ok(json!({"version":1,"spine":spine}).to_string())
 }
 
-pub(crate) fn index_next(c: &Connection) -> Result<bool> {
-    let b=c.query_row("SELECT i.id,i.library,i.title,i.author,i.kind,i.tracks,i.added,
+// Background indexing reads every active edition, with the same media root
+// that readers get. It never depends on one account's grants.
+pub(in crate::http::web) const EDITIONS: &str = "SELECT i.id,i.library,i.title,i.author,i.kind,i.tracks,i.added,
         coalesce((SELECT root FROM reading_copies WHERE item=i.id),(SELECT root FROM uploaded_books WHERE item=i.id),
             (SELECT root FROM pinned_media WHERE item=i.id),l.root),'{}'
-        FROM items i JOIN libraries l ON i.library=l.id WHERE i.active=1 AND i.kind='epub'
-        AND (NOT EXISTS(SELECT 1 FROM native_text WHERE item=i.id)
-            OR EXISTS(SELECT 1 FROM native_profile_retry WHERE item=i.id)) LIMIT 1",[],Book::from_row).optional()?;
+        FROM items i JOIN libraries l ON i.library=l.id WHERE i.active=1";
+
+pub(crate) fn index_next(c: &Connection) -> Result<bool> {
+    let b = c
+        .query_row(
+            &format!(
+                "{EDITIONS} AND i.kind='epub'
+                AND (NOT EXISTS(SELECT 1 FROM native_text WHERE item=i.id)
+                OR EXISTS(SELECT 1 FROM native_profile_retry WHERE item=i.id)) LIMIT 1"
+            ),
+            [],
+            Book::from_row,
+        )
+        .optional()?;
     let Some(b) = b else { return Ok(false) };
     let (order, data, description) = match media::Package::open(&b) {
         Ok(mut package) => (

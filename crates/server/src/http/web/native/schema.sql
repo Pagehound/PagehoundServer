@@ -287,3 +287,12 @@ CREATE TABLE IF NOT EXISTS native_text(
  item TEXT PRIMARY KEY REFERENCES items ON DELETE CASCADE, generation TEXT NOT NULL,
  reading_order TEXT NOT NULL, profile TEXT, description TEXT NOT NULL
 ) STRICT;
+-- One loudness byte per half second of a recording. A null means the last
+-- attempt failed. Only a finished waveform is visible to readers.
+CREATE TABLE IF NOT EXISTS native_waveforms(
+ item TEXT PRIMARY KEY REFERENCES items ON DELETE CASCADE, generation TEXT NOT NULL,
+ tried INTEGER NOT NULL, levels BLOB
+) STRICT;
+CREATE INDEX IF NOT EXISTS native_waveform_copies ON native_waveforms(generation);
+-- Recent listening decides which recording is measured next.
+CREATE INDEX IF NOT EXISTS place_activity ON places(item,updated);

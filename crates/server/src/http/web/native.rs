@@ -8,6 +8,7 @@ mod change;
 mod maps;
 mod positions;
 pub(crate) mod profiles;
+pub(super) mod waveforms;
 pub(super) use catalog::{follow, map_id};
 pub(super) use maps::web_ranges;
 pub(super) use positions::{blocked, progress, resolve, tied, web_cue, web_page};
@@ -16,6 +17,7 @@ pub(in crate::http) fn routes() -> Router<App> {
     Router::new()
         .route("/v1/info", get(info))
         .route("/v1/maps/{id}", get(maps::get_map))
+        .route("/v1/waveforms/{item}", get(waveforms::get))
         .route("/v1/change", post(change::apply))
         .route("/v1/catalog", get(catalog::list))
         .route("/v1/changes", get(catalog::list))
@@ -124,6 +126,7 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
         ("native_held", "held", "$.user", "$.item"),
         ("work", "analysis", "''", "$.item|$.ebook"),
         ("native_text", "profile", "''", "$.item"),
+        ("native_waveforms", "waveform", "''", "$.item"),
         ("metadata", "metadata", "''", "$.item"),
         ("edition_aliases", "alias", "''", "$.item"),
         ("items", "edition", "''", "$.id"),
@@ -173,7 +176,7 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
                         AND NOT EXISTS(SELECT 1 FROM items i JOIN private_libraries pr USING(library) WHERE i.id IN (j.ebook,j.audio))".to_owned(),
                     "work"=>format!("SELECT user FROM reader_analysis WHERE id={row}.id"),
                     "items"|"profiles"|"portrait_edits"=>format!("SELECT user FROM library_access WHERE library={row}.library"),
-                    "metadata"|"native_text"|"edition_aliases"=>format!("SELECT g.user FROM library_access g JOIN items i USING(library) WHERE i.id={key}"),
+                    "metadata"|"native_text"|"native_waveforms"|"edition_aliases"=>format!("SELECT g.user FROM library_access g JOIN items i USING(library) WHERE i.id={key}"),
                     _=>format!("SELECT {user} AS user")
                 };
                 body+=&format!("INSERT INTO native_versions SELECT '{kind}',aud.user,{key},1,seq FROM native_identity,({audience}) aud WHERE {key} IS NOT NULL AND aud.user IS NOT NULL
@@ -182,6 +185,12 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
             let condition = match (table, op) {
                 ("work", "UPDATE") => {
                     "WHEN NEW.kind='align' AND (NEW.state<>OLD.state OR NEW.progress<>OLD.progress OR NEW.cursor<>OLD.cursor OR NEW.note<>OLD.note)"
+                }
+                // A failed attempt changes nothing that a reader can see.
+                ("native_waveforms", "INSERT") => "WHEN NEW.levels IS NOT NULL",
+                ("native_waveforms", "DELETE") => "WHEN OLD.levels IS NOT NULL",
+                ("native_waveforms", "UPDATE") => {
+                    "WHEN NEW.levels IS NOT NULL AND OLD.levels IS NULL"
                 }
                 ("work", "INSERT") => "WHEN NEW.kind='align'",
                 ("work", "DELETE") => "WHEN OLD.kind='align'",

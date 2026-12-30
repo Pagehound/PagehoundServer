@@ -28,7 +28,7 @@ Your server and any proxy in front of it receive network requests. Hosting and p
 
 ## Read Along and conversion
 
-The server processes ebook text and recorded narration locally to match passages, generate timing data and convert files. It keeps job status and results on the server. If it needs a speech model, it can download the model from Hugging Face. The model host receives a request for the model, without your book or recording.
+The server processes ebook text and recorded narration locally to match passages, generate timing data, draw waveforms and convert files. It keeps job status and results on the server. If it needs a speech model, it can download the model from Hugging Face. The model host receives a request for the model, without your book or recording.
 
 ## Optional external services
 

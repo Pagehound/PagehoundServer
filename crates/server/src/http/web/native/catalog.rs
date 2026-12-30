@@ -209,7 +209,8 @@ fn describe(c: &Connection, u: &User, b: &Book, opening: Option<&Opening>) -> Ap
         "tracks":tracks,"chapters":chapters,"place":current(c,u,b)?,"held":held,"progressActionsV1":true,
         "pair":null,"previous":null,"tied":false,"pairRevision":editions::pair_rev(c,&u.id,&b.id)?,"mapId":null,"analysis":null,
         "rating":ratings::get(c,u,b)?.unwrap_or_default(),"ratingRevision":rev(c,"rating",&u.id,&b.id)?,
-        "bookmarks":marks(c,u,b,mr)?,"bookmarksRevision":mr,"follow":"ask","followRevision":0
+        "bookmarks":marks(c,u,b,mr)?,"bookmarksRevision":mr,"follow":"ask","followRevision":0,
+        "waveform":waveforms::path(c,b)?
     });
     if libraries::capable(c, u)? {
         result["visibility"] = json!(if libraries::private(c, &b.library)? {
@@ -477,6 +478,9 @@ impl Opening {
                 // Only the first background INSERT can be deferred. A new
                 // edition, correction or removal still expires the cursor.
                 "profile" if r.get::<_, i64>(2)? == 1 && self.unindexed.contains(&item) => continue,
+                // Waveforms finish one by one after a scan. Each belongs to the
+                // next delta and must not restart a walk through the catalog.
+                "waveform" if r.get::<_, i64>(2)? == 1 => continue,
                 "analysis" => (),
                 _ => return Err(EXPIRED),
             }
@@ -556,7 +560,7 @@ fn page(c: &Connection, u: &User, q: Page, cache: &Catalogs) -> Reply {
     let mut list = c.prepare(
         "WITH changed(item) AS MATERIALIZED (
         SELECT DISTINCT item FROM native_versions WHERE ?3>=0 AND user IN ('',?1) AND seq>?3
-        AND (kind<>'profile' OR seq<=?5)
+        AND (kind NOT IN ('profile','waveform') OR seq<=?5)
         AND (kind<>'analysis' OR item NOT IN (SELECT value FROM json_each(?4)))
     ), affected(item) AS (
         SELECT item FROM changed
