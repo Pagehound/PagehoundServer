@@ -1051,7 +1051,10 @@ pub(super) fn listen(
                     h1{(b.title)}(author(b))
                     div.enhanced{
                         p #chapter-title{(chapters.iter().rev().find(|v|v.0<=start).map(|v|v.1.as_str()).unwrap_or(""))}
-                        (seek())
+                        div.timeline{
+                            (activity::chapter_marks(&chapters.iter().map(|v|v.0).collect::<Vec<_>>(),b.duration()))
+                            (seek())
+                        }
                         (activity::sound_note(c,&state))
                         div.row{time.grow.elapsed{(clock(start))}time.left{"−"(clock(b.duration()-start))}}
                         div.transport{
