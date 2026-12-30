@@ -601,6 +601,28 @@ html[data-custom] .swatch.default{color:var(--text)}
 .seektrack .bars:after{content:"";position:absolute;top:0;bottom:0;left:var(--played,0%);width:2px;background:var(--link);border-radius:2px;transform:translateX(-50%)}
 .seektrack input.seek{position:relative;opacity:0;width:100%;height:100%;max-width:none}
 .seektrack:has(:focus-visible){outline:2px solid var(--link);outline-offset:4px;border-radius:.25rem}
+#wave-note{color:var(--hint);font-size:.95rem;margin:.2rem 0 .5rem}
+.waveforms{max-width:52rem;margin:0 auto;padding-bottom:1.5rem;border-bottom:1px solid var(--line)}
+.waveforms .meter-label span{color:var(--hint)}
+.waveforms .wave.compact{height:1.75rem;margin-bottom:.6rem}
+.waveforms p{margin:0;color:var(--hint)}
+.job.failures{display:block}
+.failures details{border:0;padding:0;margin-top:1rem}
+.wave-ready{color:var(--hint);margin:1.1rem 0 0}
+.task+.task{margin-top:1.1rem}
+.task p{margin:.35rem 0}
+.task form{margin-top:.6rem}
+/* The server marks the saved place for the first paint. The player then moves its own layer. */
+[data-ready] .seektrack .bars>.wave path{stroke:color-mix(in srgb,var(--text) 19%,var(--bg))}
+html:not([data-ready]) .seektrack .bars:after{display:none}
+/* Show the player while its code loads. If that fails, the plain controls take over. */
+@media(scripting:enabled){
+  html:not([data-ready]) .nowplaying .enhanced{display:block;animation:player-failed 1ms 15s step-start forwards}
+  html:not([data-ready]) :is(#transport,#audio-mark,#page-mark,#bookmarks:not([open])){animation:player-loading 1ms 15s step-start backwards}
+}
+html:not([data-ready]) .nowplaying .enhanced :is(button,select,input){cursor:progress}
+@keyframes player-loading{from{visibility:hidden;position:absolute;max-height:0;max-width:0;margin:0;padding:0;border:0;overflow:hidden}}
+@keyframes player-failed{to{visibility:hidden;max-height:0;overflow:hidden}}
 body:has([data-reading]) #dock .bars{display:none}
 body:has([data-reading]) #dock .seek{opacity:1;height:auto}
 @media(forced-colors:active){.seektrack .bars{display:none}.seektrack input.seek{opacity:1}}

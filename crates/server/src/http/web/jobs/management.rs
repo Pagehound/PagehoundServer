@@ -7,6 +7,20 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Comman
             ("convert", "" | "start") => conversion(c, u, &f),
             ("convert", "discard") => control(c, u, &f),
             ("activity", "") => list(c, u),
+            ("activity", "retry-waveforms") => {
+                f.only(&["item"])?;
+                // One book, or every failed recording when there is no item.
+                let item = f.get("item");
+                if !item.is_empty() {
+                    book(c, &u.id, item)?;
+                }
+                native::waveforms::retry(c, u, item)?;
+                Ok(manage::changed(if item.is_empty() {
+                    "Those books are next in line."
+                } else {
+                    "That book is next in line."
+                }))
+            }
             ("activity", "pause" | "resume" | "cancel" | "discard") => control(c, u, &f),
             _ => Err(BAD),
         }
@@ -203,9 +217,12 @@ fn list(c: &Connection, u: &User) -> Reply {
     let convert = access.convert && u.download;
     let mut st = activity::visible_jobs(c)?;
     let mut rows = st.query(params![u.id, "", convert])?;
+    let waves = native::waveforms::status(c, u)?;
+    let mut listed = vec![];
     let mut sections = vec![];
     while let Some(r) = rows.next()? {
         let key = r.get::<_, String>("id")?;
+        let item = r.get::<_, String>("item")?;
         let kind = r.get::<_, String>("kind")?;
         let analysis = kind == "align";
         let can_manage = if analysis { access.analyze } else { convert };
@@ -241,6 +258,12 @@ fn list(c: &Connection, u: &User) -> Reply {
                 " · Expires in {}",
                 view::length((until - at) as f64 / 1000.)
             );
+        }
+        if !listed.contains(&item) {
+            if let Some(state) = waves.states.get(&item) {
+                detail += &format!("\nWaveform · {}", state.label());
+            }
+            listed.push(item.clone());
         }
         let mut actions = vec![];
         if can_manage || (analysis && r.get::<_, String>("owner")? == u.id) {
@@ -299,13 +322,44 @@ fn list(c: &Connection, u: &User) -> Reply {
         if ready {
             actions.push(discard_action(r)?);
         }
-        let mut section =
-            json!({"title":r.get::<_,String>("title")?,"detail":detail,"actions":actions});
+        let mut section = json!({"title":r.get::<_,String>("title")?,"item":item,"detail":detail,"actions":actions});
         if ready {
             section["output"] = json!(key);
             section["format"] = json!(kind);
         }
         sections.push(section);
+    }
+    // Name a book here only if none of the sections above already does.
+    if waves.total > 0 {
+        let mut detail = format!("{} of {} ready", waves.ready, waves.total);
+        if let Some(left) = waves.left {
+            detail += &format!(" · {} left", activity::time_left(left));
+        }
+        if waves.resting {
+            detail += "\nWaiting for the analysis hours";
+        }
+        if let Some((id, title)) = &waves.current
+            && !listed.contains(id)
+        {
+            detail += &format!("\nDrawing now · {title}");
+        }
+        for (_, title) in waves
+            .failed
+            .iter()
+            .filter(|(id, _)| !listed.contains(id))
+            .take(20)
+        {
+            detail += &format!("\nNeeds attention · {title}");
+        }
+        if waves.failed.len() > 20 {
+            detail += &format!("\n{} books need attention", waves.failed.len());
+        }
+        // Installed apps reject a whole panel that has an action they do not
+        // know. Newer ones offer the retry from /v1/activity instead.
+        sections.insert(
+            0,
+            json!({"title":"Audiobook waveforms","detail":detail,"actions":[]}),
+        );
     }
     if sections.is_empty() {
         sections.push(json!({"title":"No jobs yet","actions":[]}));

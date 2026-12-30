@@ -293,6 +293,12 @@ CREATE TABLE IF NOT EXISTS native_waveforms(
  item TEXT PRIMARY KEY REFERENCES items ON DELETE CASCADE, generation TEXT NOT NULL,
  tried INTEGER NOT NULL, levels BLOB
 ) STRICT;
+-- What the background pass is doing now, and its last measured speed in
+-- seconds of audio per second. Readers see it in Activity.
+CREATE TABLE IF NOT EXISTS waveform_pass(
+ slot INTEGER PRIMARY KEY CHECK(slot=1), item TEXT, started INTEGER NOT NULL, speed REAL NOT NULL
+) STRICT;
+INSERT OR IGNORE INTO waveform_pass VALUES(1,NULL,0,0);
 CREATE INDEX IF NOT EXISTS native_waveform_copies ON native_waveforms(generation);
 -- Recent listening decides which recording is measured next.
 CREATE INDEX IF NOT EXISTS place_activity ON places(item,updated);

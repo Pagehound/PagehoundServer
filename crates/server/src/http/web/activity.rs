@@ -1,4 +1,5 @@
 use super::*;
+use native::waveforms::{Status, Wave};
 use view::{Icon, cover, length};
 
 pub(super) fn defaults(
@@ -112,6 +113,132 @@ pub(super) fn sound(shape: &[f64], value: f64) -> Markup {
     meter(heights, value, true)
 }
 
+// The seek bar explains an even line instead of leaving the reader to guess.
+pub(super) fn sound_note(c: &Connection, state: &Wave) -> Markup {
+    let text = match state {
+        Wave::Ready => return html! {},
+        Wave::Drawing => "Drawing this book’s waveform now.",
+        Wave::Failed(_) => "Couldn’t draw this book’s waveform.",
+        Wave::TooLong => "This recording is too long for a waveform.",
+        Wave::Waiting if !jobs::automatic_hours(c) => {
+            "Waveform waiting for your server’s analysis hours."
+        }
+        Wave::Waiting => "Waveform waiting its turn.",
+    };
+    html! {p #wave-note{span role="status"{(text)}
+        @if !matches!(state,Wave::TooLong){" " a href="/activity"{"See progress"}}
+    }}
+}
+// A mounted player keeps checking until its recording has been drawn.
+pub(super) fn drawing(c: &Connection, state: &Wave) -> bool {
+    matches!(state, Wave::Drawing) || (matches!(state, Wave::Waiting) && jobs::automatic_hours(c))
+}
+
+pub(super) fn time_left(seconds: f64) -> String {
+    if seconds < 60. {
+        "less than a minute".into()
+    } else {
+        format!("about {}", length(seconds))
+    }
+}
+// The whole library in two lines. Titles belong to the books listed below it.
+fn waveforms(s: &Status) -> Markup {
+    let failed = s.failed.len();
+    html! {@if s.total>0{section.waveforms data-live[s.live()]{
+        div data-meter=(format!("waveforms-{}-{failed}-{}",s.live(),s.retrying.len())){
+            div.row.meter-label{
+                strong.grow{"Audiobook waveforms"}
+                span{@if s.ready==s.total{"All "(s.total)" ready"}@else{(s.ready)" of "(s.total)" ready"}}
+            }
+            @if s.ready<s.total{
+                @if s.waiting>0{(wave(s.ready as f64/s.total as f64*100.,true))}
+                p{
+                    @if s.waiting>0{
+                        (s.waiting)" left to draw"
+                        @if s.resting{" during the analysis hours set in Administration"}
+                        @else if let Some(left)=s.left{", "(time_left(left))}
+                    }
+                    @if s.waiting>0&&failed>0{" · "}
+                    @if failed==1{"1 needs attention"}@else if failed>1{(failed)" need attention"}
+                }
+            }
+        }
+    }}}
+}
+fn retry_time(at: i64) -> String {
+    let left = at - now();
+    match (left + HOUR / 2) / HOUR {
+        _ if left < HOUR => "within the hour".into(),
+        1 => "in about an hour".into(),
+        hours => format!("in about {hours} hours"),
+    }
+}
+// One book's waveform, beside its other work.
+fn wave_task(s: &Status, item: &str, key: &str, analyze: bool) -> Markup {
+    let Some(state) = s.states.get(item) else {
+        return html! {};
+    };
+    // Finished is the normal state. One quiet line is enough.
+    if matches!(state, Wave::Ready) {
+        return html! {p.wave-ready data-meter=(format!("wave-{item}-Ready")){"Waveform ready"}};
+    }
+    html! {div.task{
+        small{"Waveform"}
+        div data-meter=(format!("wave-{item}-{}",state.label())){
+            div.row.meter-label{strong.grow{(state.label())}}
+        }
+        @match state{
+            Wave::Failed(at)=>{
+                p{"Couldn’t read the audio. Check that its file is available. Pagehound will queue another try "(retry_time(*at))"."}
+                @if analyze{form method="post" action="/web/waveforms"{(field("csrf",key))(field("item",item))button{"Try again"}}}
+            }
+            Wave::Waiting if s.resting=>p{"It will start during the analysis hours set in Administration."},
+            Wave::TooLong=>p{"This recording is too long for a waveform."},
+            _=>{}
+        }
+    }}
+}
+// A drive that goes offline fails many books at once. Give them one entry.
+const LISTED: usize = 3;
+fn failures(s: &Status, listed: &[Entry], key: &str, analyze: bool) -> Markup {
+    // Books with their own entry below keep their title there.
+    let rest: Vec<_> = s
+        .failed
+        .iter()
+        .filter(|(id, _)| listed.iter().all(|e| &e.item != id))
+        .collect();
+    let all: String = s.failed.iter().map(|(id, _)| id.as_str()).collect();
+    html! {section.job.failures{
+        div.job-body{
+            h2 data-meter=(format!("failures-{}",digest(&all))){(s.failed.len())" books couldn’t be read"}
+            div.task{
+                p{"Pagehound needs their audio to draw a waveform. Check that the files are available. It will queue another try after a day."}
+                @if analyze{form method="post" action="/web/waveforms"{(field("csrf",key))(field("item",""))button{"Try all again"}}}
+                @if !rest.is_empty(){details{summary{"Show books"}
+                    @for (item,title) in &rest{a.line href=(format!("/book/{item}")){(title)}}
+                }}
+            }
+        }
+    }}
+}
+#[derive(Deserialize)]
+pub(super) struct Retry {
+    csrf: String,
+    item: String,
+}
+pub(super) async fn retry_waveforms(
+    State(s): State<App>,
+    h: HeaderMap,
+    Form(f): Form<Retry>,
+) -> Api<Response> {
+    let raw = validate(&s, &h, &f.csrf)?;
+    request(&s, raw, true, move |c, u, _| {
+        native::waveforms::retry(c, u, &f.item)
+    })
+    .await?;
+    Ok(Redirect::to("/activity").into_response())
+}
+
 fn meter(heights: impl ExactSizeIterator<Item = f64>, value: f64, compact: bool) -> Markup {
     use std::fmt::Write;
     let mut paths = [String::new(), String::new()];
@@ -128,7 +255,7 @@ fn meter(heights: impl ExactSizeIterator<Item = f64>, value: f64, compact: bool)
         );
     }
     html! {
-        svg.wave.compact[compact] viewBox=(format!("0 0 {} 72",count*5)) preserveAspectRatio="none" role="progressbar" aria-label="Progress" aria-valuenow=(value) aria-valuemin="0" aria-valuemax="100" stroke-linecap="round" stroke-width="2.9" fill="none"{
+        svg.wave.compact[compact] viewBox=(format!("0 0 {} 72",count*5)) preserveAspectRatio="none" role="progressbar" aria-label="Progress" aria-valuenow=(value.round() as i64) aria-valuemin="0" aria-valuemax="100" stroke-linecap="round" stroke-width="2.9" fill="none"{
             path.rest d=(&paths[0]){}path d=(&paths[1]){}
         }
     }
@@ -279,7 +406,10 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
     let access = rights(c, u)?;
     let mut st = visible_jobs(c)?;
     let mut rows = st.query(params![u.id, q.job, access.convert])?;
-    let mut jobs = vec![];
+    // A book appears once, with all of its work together.
+    let mut books: Vec<Entry> = vec![];
+    let mut focus = html! {};
+    let mut found = false;
     while let Some(r) = rows.next()? {
         let s = |i| r.get::<_, String>(i);
         let (id, item, kind, state, progress) = (s(0)?, s(1)?, s(2)?, s(3)?, r.get::<_, i64>(4)?);
@@ -332,24 +462,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
         };
         let voices = view::narrators(&b);
         let url = format!("/book/{item}");
-        jobs.push(html!{
-            @if detail{a.back href=(&url){"Book"}}
-            section.job.focusjob[detail] data-live[active]{
-                a.job-cover href=(&url) aria-label=(format!("Open {}",b.title)){
-                    div.duo[analysis]{
-                        @if let Some(e)=mate.as_ref(){(cover(e,detail))}
-                        (cover(&b,detail))
-                    }
-                    @if detail{
-                        h2{(b.title)}span{(b.author)}
-                        @if !voices.is_empty(){small{"Read by "(voices)}}
-                    }
-                }
-                div.job-body{
-                    @if detail{h1{(title)}}@else{
-                        small{(title)}
-                        h2{a href=(format!("/activity?job={id}")){(b.title)}}
-                    }
+        let status = html! {
                     div data-meter=(format!("{id}-{state}-{}-{revision}",s(6)?)){div.row.meter-label{strong.grow{(label(&state,&kind))} @if active || checkpoint{span{(percent(value))}}}
                     @if active || checkpoint{
                         (wave(value,!detail))
@@ -372,39 +485,142 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                         @else if u.download{a.primary download href=(format!("/web/output/{id}")){(Icon::Download.svg(17)) "Download "(if kind=="m4b"{"M4B"}else{"ZIP"})}}
                         @if let Some(until)=r.get::<_,Option<i64>>(11)?{small{"Expires in "(length((until-now()) as f64/1000.))}}
                     }
-                    @if !detail{a.job-link href=(format!("/activity?job={id}")){"View details"}}
+                    @if !detail{a.job-link href=(format!("/activity?job={id}")) aria-label=(format!("{title} details for {}",b.title)){"View details"}}
                     }
-                    @if detail{
-                        @if let Some(control)=&choice && can_request && !active && !(manage && state=="failed") && !c.prepare("SELECT 1 FROM reader_analysis WHERE user=? AND item=? AND ebook=? AND state IN ('running','queued','paused','requested','stopping')")?.exists(params![u.id,b.id,s(9)?])?{
-                            (again(key,&b.id,&s(9)?,control,manage))
+        };
+        let art = html! {div.duo[analysis]{
+            @if let Some(e)=mate.as_ref(){(cover(e,detail))}
+            (cover(&b,detail))
+        }};
+        if !detail {
+            let task = html! {div.task{small{(title)}(status)}};
+            if let Some(entry) = books.iter_mut().find(|e| e.item == item) {
+                entry.tasks.push(task);
+                entry.active |= active;
+                // Show the pair even when a conversion is the newest work.
+                if analysis {
+                    entry.art = art;
+                }
+            } else {
+                books.push(Entry {
+                    item,
+                    title: b.title,
+                    art,
+                    tasks: vec![task],
+                    active,
+                });
+            }
+            continue;
+        }
+        found = true;
+        focus = html! {
+            a.back href=(&url){"Book"}
+            section.job.focusjob data-live[active]{
+                a.job-cover href=(&url) aria-label=(format!("Open {}",b.title)){
+                    (art)
+                    h2{(b.title)}span{(b.author)}
+                    @if !voices.is_empty(){small{"Read by "(voices)}}
+                }
+                div.job-body{
+                    h1{(title)}
+                    (status)
+                    @if let Some(control)=&choice && can_request && !active && !(manage && state=="failed") && !c.prepare("SELECT 1 FROM reader_analysis WHERE user=? AND item=? AND ebook=? AND state IN ('running','queued','paused','requested','stopping')")?.exists(params![u.id,b.id,s(9)?])?{
+                        (again(key,&b.id,&s(9)?,control,manage))
+                    }
+                    @if (!analysis || choice.is_some()) && ((manage && (analysis||u.download) && (active || state=="failed")) || (own && active)){
+                        form.row.job-actions method="post" action="/web/work"{
+                            (field("csrf",key))(field("item",&item))(field("key",&id))
+                            @if let Some(control)=&choice{(analysis_fields(control))}
+                            @if manage && matches!(state.as_str(),"paused"|"requested"|"failed"){
+                                button.primary name="op" value="resume"{(match state.as_str(){"requested"=>"Approve","failed"=>"Retry",_=>"Resume"})}
+                            }@else if manage {button.primary name="op" value="pause"{svg width="14" height="16" aria-hidden="true" fill="currentColor"{path d="M2 1h3v14H2zM9 1h3v14H9z"{}}"Pause"}}
+                            @if active{details{summary{(if !analysis{"Cancel conversion"}else if state=="requested"{"Cancel request"}else{"Cancel analysis"})}
+                                @if !analysis{p{"This stops the conversion for everyone."}}
+                                button name="op" value="cancel"{"Confirm cancellation"}}}
                         }
-                        @if (!analysis || choice.is_some()) && ((manage && (analysis||u.download) && (active || state=="failed")) || (own && active)){
-                            form.row.job-actions method="post" action="/web/work"{
-                                (field("csrf",key))(field("item",&item))(field("key",&id))
-                                @if let Some(control)=&choice{(analysis_fields(control))}
-                                @if manage && matches!(state.as_str(),"paused"|"requested"|"failed"){
-                                    button.primary name="op" value="resume"{(match state.as_str(){"requested"=>"Approve","failed"=>"Retry",_=>"Resume"})}
-                                }@else if manage {button.primary name="op" value="pause"{svg width="14" height="16" aria-hidden="true" fill="currentColor"{path d="M2 1h3v14H2zM9 1h3v14H9z"{}}"Pause"}}
-                                @if active{details{summary{(if !analysis{"Cancel conversion"}else if state=="requested"{"Cancel request"}else{"Cancel analysis"})}
-                                    @if !analysis{p{"This stops the conversion for everyone."}}
-                                    button name="op" value="cancel"{"Confirm cancellation"}}}
-                            }
-                            @if !analysis && active{small{"Resuming a conversion restarts the encoder."}}
-                        }
-                        details.technical{summary{"Technical details"}
-                            @if analysis{p{(s(6)?)}p data-meter=(format!("{id}-windows")){(cursor)" windows processed"}}
-                            @else{p{(jobs::rate_label(r.get::<_,i64>(8)?))" · "(b.tracks.len())" source tracks"}}
-                        }
+                        @if !analysis && active{small{"Resuming a conversion restarts the encoder."}}
+                    }
+                    details.technical{summary{"Technical details"}
+                        @if analysis{p{(s(6)?)}p data-meter=(format!("{id}-windows")){(cursor)" windows processed"}}
+                        @else{p{(jobs::rate_label(r.get::<_,i64>(8)?))" · "(b.tracks.len())" source tracks"}}
                     }
                 }
             }
+        };
+    }
+    if !q.job.is_empty() {
+        return Ok(html! {section.activity-page #activity{
+        @if found{(focus)}@else{p{"No jobs here yet. Open a book to analyze its editions or convert audio."}}}});
+    }
+    let waves = native::waveforms::status(c, u)?;
+    // The recording being drawn leads the list, then what needs attention and
+    // what someone asked to try again. The rest of the queue is only a count.
+    let many = waves.failed.len() > LISTED;
+    let mut named: Vec<&String> = waves.current.iter().map(|(id, _)| id).collect();
+    if !many {
+        named.extend(waves.failed.iter().map(|(id, _)| id));
+    }
+    if waves.retrying.len() <= LISTED {
+        named.extend(waves.retrying.iter().map(|(id, _)| id));
+    }
+    for id in &named {
+        if books.iter().any(|e| &e.item == *id) {
+            continue;
+        }
+        let b = book(c, &u.id, id)?;
+        books.push(Entry {
+            item: b.id.clone(),
+            art: html! {div{(cover(&b,false))}},
+            title: b.title,
+            tasks: vec![],
+            active: false,
         });
     }
+    // Stable, so books without waveform news keep the order of their jobs.
+    books.sort_by_key(|e| {
+        named
+            .iter()
+            .position(|id| **id == e.item)
+            .unwrap_or(named.len())
+    });
+    for entry in &mut books {
+        // One retry covers them all when they share an entry.
+        let task = wave_task(&waves, &entry.item, key, access.analyze && !many);
+        // Lead with the reason that the book is near the top.
+        if named.contains(&&entry.item) {
+            entry.tasks.insert(0, task);
+        } else {
+            entry.tasks.push(task);
+        }
+    }
+    let drawing = usize::from(waves.current.is_some());
     Ok(html! {section.activity-page #activity{
-        @if q.job.is_empty(){h1{"Activity"}}
-        @if jobs.is_empty(){p{"No jobs here yet. Open a book to analyze its editions or convert audio."}}
-        @for job in jobs{(job)}
+        h1{"Activity"}
+        (waveforms(&waves))
+        @if books.is_empty() && !many && waves.waiting==0{
+            @if waves.total>0{p{"Nothing else is running."}}
+            @else{p{"No jobs here yet. Open a book to analyze its editions or convert audio."}}
+        }
+        @if many && drawing==0{(failures(&waves,&books,key,access.analyze))}
+        @for (i,e) in books.iter().enumerate(){
+            @let url=format!("/book/{}",e.item);
+            section.job data-live[e.active]{
+                a.job-cover href=(&url) aria-label=(format!("Open {}",e.title)){(e.art)}
+                div.job-body{
+                    h2{a href=(&url){(e.title)}}
+                    @for task in &e.tasks{(task)}
+                }
+            }
+            @if many && i+1==drawing{(failures(&waves,&books,key,access.analyze))}
+        }
     }})
+}
+struct Entry {
+    item: String,
+    title: String,
+    art: Markup,
+    tasks: Vec<Markup>,
+    active: bool,
 }
 #[test]
 fn progress_keeps_partial_first_percent() {

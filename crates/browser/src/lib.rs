@@ -596,6 +596,7 @@ async fn navigate(url: &str, trip: &Trip) -> Result<(), JsValue> {
                 };
                 jump(at, playing)
             }
+            show_wave(&live, &player);
             player.remove()
         } else if !history || get("transport").is_none() {
             // The new transport is inside the incoming view. Keep a different
@@ -1018,6 +1019,7 @@ pub fn start() {
     }
     let mut last = js_sys::Date::now();
     let mut refresh = 0.;
+    let mut waves = last;
     let timer = Closure::<dyn FnMut()>::new(move || {
         let time = js_sys::Date::now();
         if time - last > 30000. {
@@ -1044,6 +1046,15 @@ pub fn start() {
                     let _ = refresh_panel(&url, "activity").await;
                 });
             }
+        }
+        if time - waves > 10000.
+            && !doc().hidden()
+            && get("transport").is_some_and(|e| e.has_attribute("data-drawing"))
+        {
+            waves = time;
+            spawn_local(async {
+                let _ = refresh_wave().await;
+            });
         }
         if let Some(e) = get("reader")
             && js_sys::Date::now() - num(&e, "data-when") > 900.
@@ -1082,6 +1093,91 @@ pub fn start() {
             visit(url, false)
         }
     });
+}
+// A mounted player outlives the page that drew it. Give its seek bar the
+// waveform from a newer copy, without touching playback or the position.
+fn show_wave(live: &Element, fresh: &Element) {
+    if fresh.has_attribute("data-drawing") {
+        set(live, "data-drawing", "");
+    } else {
+        clear(live, "data-drawing");
+    }
+    if let (Ok(Some(old)), Ok(Some(new))) = (
+        live.query_selector(".seektrack .bars"),
+        fresh.query_selector(".seektrack .bars"),
+    ) && let Ok(copy) = new.clone_node_with_deep(true)
+    {
+        let _ = old.replace_with_with_node_1(&copy);
+    }
+}
+async fn refresh_wave() -> Result<(), JsValue> {
+    let player = get("transport").ok_or(JsValue::NULL)?;
+    let view = get("view").ok_or(JsValue::NULL)?;
+    let url = format!("/listen/{}", attr(&player, "data-book"));
+    let (next, _) = load_view(&url, &view, false).await?;
+    let fresh = next.get_element_by_id("transport").ok_or(JsValue::NULL)?;
+    if !player.is_connected() {
+        return Ok(());
+    }
+    let note = next.get_element_by_id("wave-note");
+    if note.is_none() || !fresh.has_attribute("data-drawing") {
+        show_wave(&player, &fresh);
+    }
+    let Some(old) = get("wave-note").filter(|_| view.is_connected()) else {
+        return Ok(());
+    };
+    if let Some(note) = note {
+        // Keep the link, which can have focus. Announce only a real change.
+        if let (Some(text), Some(new)) = (
+            old.query_selector("[role=status]")?,
+            note.query_selector("[role=status]")?,
+        ) && text.text_content() != new.text_content()
+        {
+            text.set_text_content(new.text_content().as_deref());
+        }
+        return Ok(());
+    }
+    let full = doc().query_selector(".nowplaying .seektrack")?;
+    if let Some(track) = &full
+        && let (Some(bars), Some(new)) = (
+            track.query_selector(".bars")?,
+            fresh.query_selector(".seektrack .bars")?,
+        )
+    {
+        bars.replace_with_with_node_1(&new.clone_node_with_deep(true)?)?;
+    }
+    if old.query_selector(":focus")?.is_some()
+        && let Some(seek) = full.and_then(|t| t.query_selector(".seek").ok().flatten())
+    {
+        dialogs::focus(&seek);
+    }
+    old.remove();
+    Ok(())
+}
+// Enough to find the same control again after its panel is replaced.
+fn control_key(e: &Element) -> String {
+    let form = e.closest("form").ok().flatten();
+    let hidden = |name: &str| {
+        form.as_ref()
+            .and_then(|f| {
+                f.query_selector(&format!("input[name={name}]"))
+                    .ok()
+                    .flatten()
+            })
+            .map(|i| attr(&i, "value"))
+            .unwrap_or_default()
+    };
+    format!(
+        "{} {} {} {} {} {} {}",
+        e.tag_name(),
+        // A cover and a title can link to the same book.
+        attr(e, "aria-label"),
+        attr(e, "href"),
+        attr(e, "value"),
+        form.as_ref().map(|f| attr(f, "action")).unwrap_or_default(),
+        hidden("item"),
+        hidden("key")
+    )
 }
 async fn refresh_panel(url: &str, id: &str) -> Result<(), JsValue> {
     let old = get(id).ok_or(JsValue::NULL)?;
@@ -1137,8 +1233,24 @@ fn replace_panel(old: &Element, text: &str) -> Result<(), JsValue> {
             }
             return Ok(());
         }
-        if old.query_selector(":focus")?.is_some() {
+        // The panel itself has focus after a chosen control disappeared.
+        if old.matches(":focus")? {
             old.replace_with_with_node_1(&el)?;
+            set(&el, "tabindex", "-1");
+            dialogs::focus(&el);
+            return Ok(());
+        }
+        if let Some(focused) = old.query_selector(":focus")? {
+            let key = control_key(&focused);
+            old.replace_with_with_node_1(&el)?;
+            let controls = el.query_selector_all("a[href],button,summary")?;
+            for i in 0..controls.length() {
+                let control = controls.item(i).unwrap().unchecked_into::<Element>();
+                if control_key(&control) == key {
+                    dialogs::focus(&control);
+                    return Ok(());
+                }
+            }
             set(&el, "tabindex", "-1");
             dialogs::focus(&el);
             return Ok(());

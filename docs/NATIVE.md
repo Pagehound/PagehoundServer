@@ -128,7 +128,7 @@ Send `POST /v1/manage` with JSON up to 512 KiB. Start with just the area and any
 | covers, portraits | Edition or author | search, save, restore |
 | convert | Audiobook | start, discard |
 | epub | | search, preview, read, add, discard |
-| activity | | pause, resume, cancel, discard |
+| activity | | pause, resume, cancel, discard, retry-waveforms |
 
 A query or preview returns `changed: false`, a title, an optional opaque string revision, and sections. Each section has a title, optional detail and actions. Render the text using native controls. Treat all labels and values as plain text. Ignore unknown actions and disable an action if it requires an unsupported field.
 
@@ -355,6 +355,35 @@ Use this reduction so a book has the same shape in every app. It works for the w
 3. The height is `0.2 + 0.8 * clamp((mean - low) / (high - low), 0, 1)`. If `high` is 0 the selection is silent and every height is 0.
 
 With levels `[90, 90, 180, 180]`, four bars are `[0.2, 0.2, 1, 1]`. A waveform is only a picture. Never use it to infer chapters, silence to skip or a place in the text.
+
+### Waveform progress
+
+`GET /v1/activity` also returns `waveforms`, the background pass as this account sees it. Older servers omit it. Show no waveform status then.
+
+```json
+{
+  "ready": 13, "total": 47, "waiting": 33, "current": "audio-item-1",
+  "secondsLeft": 1140, "resting": false,
+  "failed": [{"item": "audio-item-2", "retryAt": 1798740000000}],
+  "retrying": ["audio-item-3"], "unavailable": ["audio-item-4"]
+}
+```
+
+- `total` is `ready`, `waiting` and `failed` together. It counts only audiobooks this account can open. `waiting` includes `current`, the recording being measured now. `current` is null between recordings and while the server works on a book this account cannot open.
+- `secondsLeft` is an integer estimate for the waiting recordings, not for failed ones. It is null when nothing is waiting, while `resting` is true and before the server knows its speed. Books that this account cannot open can delay it.
+- `resting` means that recordings are waiting for the administrator's analysis hours. Do not poll while it is true and `current` is null.
+- `failed` recordings could not be read. From `retryAt`, in Unix milliseconds, the server may try again. Its queue and the analysis hours can delay the attempt.
+- `retrying` lists waiting recordings that someone asked to try again.
+- `unavailable` recordings are too long for a waveform. They are not failures, and there is nothing to do about them.
+- Work out one book's state in this order: Ready when the edition has a `waveform`, Not available (`unavailable`), Drawing now (`current`), Needs attention (`failed`), otherwise Waiting to start.
+
+**In Activity,** show each book once. Group `jobs` by `item`, so its Read Along analysis, conversions and waveform share one title. Sections from `/v1/manage` are one per job and carry the same `item`. Put the whole library in a summary without titles, such as "13 of 47 ready", then "33 left to draw, about 19 min" and "1 needs attention". The estimate belongs to what is left to draw. When everything is done, say "All 47 ready".
+
+Order books by waveform news first: `current`, `failed`, `retrying`, then the usual order of jobs. This applies to books that already have jobs too, and within such a book the waveform comes first. When a listed book's waveform is ready, one quiet line such as "Waveform ready" is enough. List a book without jobs only for one of those three reasons. With more than three `failed`, show one entry for all of them, such as "12 books couldn't be read", with one retry. The shared entry then stands in for `failed` in the order. A failed book that also has jobs keeps its own entry in its usual place among the jobs, marked Needs attention, so that many failures cannot push running work down. Do not repeat its title or its retry in the shared one. With more than three `retrying`, leave them to the count. Never say that there is no activity while `waiting` is above zero.
+
+**In the player,** put a short reason under an even line: "Drawing this book's waveform now.", "Waveform waiting its turn.", "Waveform waiting for your server's analysis hours.", "Couldn't draw this book's waveform." or "This recording is too long for a waveform." Link to Activity except in the last case. Draw a waveform that finishes while the player is open, including in a mini-player. Poll only while the screen is visible, every 5 to 10 seconds. A refresh must not move focus or interrupt a screen reader when nothing changed.
+
+With analysis permission, `POST /v1/manage` with `{"area":"activity","action":"retry-waveforms"}` puts all failed recordings next in line. Add `"values": {"item": "audio-item-id"}` to try one book, and use that for a button that belongs to one book. An item this account cannot open returns 404. They still wait for the recording in progress and for the analysis hours, so label the buttons "Try again" and "Try all again", never "now". The Activity panel from `/v1/manage` does not offer this action, because earlier apps reject a panel with an action they do not know. Offer it from `failed` and the `analyze` permission.
 
 ## Installing Read Along results
 
