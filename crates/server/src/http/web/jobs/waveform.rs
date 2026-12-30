@@ -7,7 +7,9 @@ use pagehound_trial::waveform::{Levels, RATE};
 use std::io::{BufReader, Read};
 
 // A damaged file or a missing mount must not hold up the rest of the library.
-const RETRY: i64 = 24 * 3_600_000;
+pub(in crate::http::web) const RETRY: i64 = 24 * 3_600_000;
+// Longer recordings are never tried. Readers are told why.
+pub(in crate::http::web) const LONGEST: f64 = 360_000.;
 
 pub(super) fn index_next(c: &Connection) -> Result<bool> {
     if !automatic_hours(c) {
@@ -40,7 +42,21 @@ pub(super) fn index_next(c: &Connection) -> Result<bool> {
         .optional()?;
     let levels = match copy {
         Some(levels) => Some(levels),
-        None => decode(&b).ok(),
+        None => {
+            c.execute(
+                "UPDATE waveform_pass SET item=?,started=?",
+                params![b.id, now()],
+            )?;
+            let since = Instant::now();
+            let levels = decode(&b).ok();
+            if levels.is_some() {
+                c.execute(
+                    "UPDATE waveform_pass SET speed=?",
+                    [b.duration() / since.elapsed().as_secs_f64().max(0.001)],
+                )?;
+            }
+            levels
+        }
     };
     // A scan can retire this item while it decodes. Its row would be unused.
     c.execute(
@@ -50,12 +66,13 @@ pub(super) fn index_next(c: &Connection) -> Result<bool> {
             levels=excluded.levels,tried=excluded.tried",
         params![generation, levels, now(), b.id],
     )?;
+    c.execute("UPDATE waveform_pass SET item=NULL", [])?;
     Ok(true)
 }
 
 fn decode(b: &Book) -> Result<Vec<u8>> {
     ensure!(
-        b.duration() > 0. && b.duration() < 360000.,
+        b.duration() > 0. && b.duration() < LONGEST,
         "Invalid recording"
     );
     let mut levels = Levels::new(b.duration());

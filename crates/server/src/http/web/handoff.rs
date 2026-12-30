@@ -231,7 +231,7 @@ pub(super) fn along(c: &Connection, u: &User, e: &Book, key: &str, q: &Options) 
     Ok(html! {
         div #follow data-away[q.spine.is_some()&&q.at.is_none()] data-match=(json!(ranges)) data-highlight[highlight]{
             (view::read(c,u,e,&ep,key,&reader,modes_at(e,&a,Mode::Along,Some((part,para))))?)
-            (view::listen(c,&a,&ap,key,&Options{at:q.at,spine:q.spine,via:"along".into(),seek,..Default::default()},html!{})?)
+            (view::listen(c,u,&a,&ap,key,&Options{at:q.at,spine:q.spine,via:"along".into(),seek,..Default::default()},html!{})?)
         }
         (view::bookmarks(c,u,e,key)?)
     })
@@ -250,7 +250,7 @@ pub(super) fn player(
         html! {}
     };
     Ok(html! {
-        (view::listen(c,b,p,key,q,links)?)
+        (view::listen(c,u,b,p,key,q,links)?)
         (view::bookmarks(c,u,b,key)?)
     })
 }

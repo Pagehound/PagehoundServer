@@ -149,3 +149,121 @@ async fn web_player_draws_the_recording_and_never_a_made_up_shape() {
     assert_eq!(page.matches("M477 3v66").count(), 4);
     assert!(!page.contains("M2 34v4"));
 }
+
+#[tokio::test]
+async fn activity_lists_each_book_once_with_its_waveform() {
+    let mut p = Pair::new().await;
+    p.join().await;
+    let c = p.store.connect().unwrap();
+    let id = p.a["id"].as_str().unwrap().to_owned();
+    for (item, title) in [("busy", "Now Drawing"), ("broken", "Unreadable")] {
+        c.execute(
+            "INSERT INTO items SELECT ?,library,?,1,added,?,author,kind,tracks FROM items WHERE id=?",
+            params![item, item, title, id],
+        )
+        .unwrap();
+    }
+    for (job, kind, ebook) in [
+        ("match", "align", p.e["id"].as_str()),
+        ("copy", "m4b", None),
+    ] {
+        c.execute(
+            "INSERT INTO work(id,owner,item,ebook,kind,state,bitrate,channels,updated)
+             SELECT ?,id,?,?,?,'ready',0,2,1 FROM users WHERE username='manager'",
+            params![job, id, ebook, kind],
+        )
+        .unwrap();
+    }
+    store(&p, &id, &p.a["generation"], Some(vec![9; 40]));
+    c.execute(
+        "INSERT INTO native_waveforms(item,generation,tried,levels) VALUES('broken','x',?,NULL)",
+        [storage::now()],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE waveform_pass SET item='busy',started=?,speed=1",
+        [storage::now()],
+    )
+    .unwrap();
+
+    let cookie = p.open_browser().await;
+    let page = p.browser("/activity", &cookie, "", 200).await.1;
+    let main = page.split_once("id=\"activity\"").unwrap().1;
+    assert!(main.contains("1 of 3 ready"));
+    // Read Along, a conversion and the waveform share one entry and one title.
+    assert_eq!(main.matches("<section class=\"job\"").count(), 3);
+    let link = format!("<h2><a href=\"/book/{id}\">");
+    assert_eq!(main.matches(&link).count(), 1);
+    let entry = main.split_once(&link).unwrap().1;
+    let entry = entry.split_once("</section>").unwrap().0;
+    for part in ["Read Along analysis", "Convert to M4B", "Waveform"] {
+        assert_eq!(entry.matches(&format!("<small>{part}</small>")).count(), 1);
+    }
+    let at = |text: &str| main.find(text).unwrap();
+    assert!(at("Now Drawing") < at("Unreadable") && at("Unreadable") < at(&link));
+    assert!(main.contains("Drawing now") && main.contains("Needs attention"));
+
+    let v = get(&p.app, "/v1/activity", &p.token, 200).await;
+    let waves = &v["waveforms"];
+    assert_eq!(waves["ready"], 1);
+    assert_eq!(waves["total"], 3);
+    assert_eq!(waves["waiting"], 1);
+    assert_eq!(waves["current"], "busy");
+    assert_eq!(waves["failed"][0]["item"], "broken");
+    assert!(waves["failed"][0]["retryAt"].as_i64().unwrap() > storage::now());
+    assert!(waves["secondsLeft"].as_f64().unwrap() > 0.);
+    let manage = json!({"area":"activity"});
+    let native = call(&p.app, "POST", "/v1/manage", &p.token, manage, 200).await;
+    let text = native["sections"].to_string();
+    assert_eq!(text.matches("Now Drawing").count(), 1);
+    assert_eq!(text.matches("Waveform · Ready").count(), 1);
+
+    // Only someone who can start analysis may ask for another try.
+    let retry = json!({"area":"activity","action":"retry-waveforms","values":{}});
+    call(&p.app, "POST", "/v1/manage", &p.reader, retry.clone(), 403).await;
+    let csrf = page.split_once("data-csrf=\"").unwrap().1;
+    let csrf = csrf.split_once('"').unwrap().0;
+    let form = format!("csrf={csrf}&item=broken");
+    p.browser("/web/waveforms", &cookie, &form, 303).await;
+    let v = get(&p.app, "/v1/activity", &p.token, 200).await;
+    assert_eq!(v["waveforms"]["failed"], json!([]));
+    assert_eq!(v["waveforms"]["waiting"], 2);
+    call(&p.app, "POST", "/v1/manage", &p.token, retry, 200).await;
+}
+
+#[tokio::test]
+async fn waveform_status_counts_only_books_the_reader_can_open() {
+    let p = Pair::new().await;
+    let c = p.store.connect().unwrap();
+    c.execute(
+        "INSERT INTO libraries VALUES('hidden','Hidden','/hidden')",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO items SELECT 'secret','hidden','secret',1,added,'Secret Title',author,kind,tracks
+         FROM items WHERE id=?",
+        [p.a["id"].as_str().unwrap()],
+    )
+    .unwrap();
+    c.execute("UPDATE waveform_pass SET item='secret'", [])
+        .unwrap();
+    let v = get(&p.app, "/v1/activity", &p.token, 200).await;
+    assert_eq!(v["waveforms"]["total"], 1);
+    assert_eq!(v["waveforms"]["current"], Value::Null);
+    let cookie = p.open_browser().await;
+    let page = p.browser("/activity", &cookie, "", 200).await.1;
+    assert!(!page.contains("Secret Title"));
+    // The player says why its line is even, and stops once there is a shape.
+    let listen = format!("/listen/{}", p.a["id"].as_str().unwrap());
+    let page = p.browser(&listen, &cookie, "", 200).await.1;
+    assert!(page.contains("Waveform waiting its turn."));
+    store(
+        &p,
+        p.a["id"].as_str().unwrap(),
+        &p.a["generation"],
+        Some(vec![9; 40]),
+    );
+    let page = p.browser(&listen, &cookie, "", 200).await.1;
+    assert!(!page.contains("wave-note"));
+}

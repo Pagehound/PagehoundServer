@@ -1,4 +1,5 @@
 use super::*;
+use native::waveforms::Status;
 use view::{Icon, cover, length};
 
 pub(super) fn defaults(
@@ -110,6 +111,94 @@ pub(super) fn shape(c: &Connection, b: &Book) -> Api<Vec<f64>> {
 pub(super) fn sound(shape: &[f64], value: f64) -> Markup {
     let heights = (0..96).map(|i| (shape.get(i).unwrap_or(&0.) * 33.).max(2.));
     meter(heights, value, true)
+}
+
+// The seek bar explains an even line instead of leaving the reader to guess.
+pub(super) fn sound_note(c: &Connection, u: &User, b: &Book, shape: &[f64]) -> Api<Markup> {
+    if !shape.is_empty() {
+        return Ok(html! {});
+    }
+    let s = native::waveforms::status(c, u)?;
+    let failure = s.failed.iter().find(|f| f.item == b.id);
+    let text = if s.current.is_some_and(|(id, _)| id == b.id) {
+        "Drawing this book’s waveform now."
+    } else if failure.is_some_and(|f| f.retry.is_none()) {
+        "This recording is too long for a waveform."
+    } else if failure.is_some() {
+        "Couldn’t draw this book’s waveform."
+    } else if s.resting {
+        "Waveform waiting for your server’s analysis hours."
+    } else {
+        "Waveform waiting its turn."
+    };
+    Ok(
+        html! {p #wave-note data-live[failure.is_none()]{(text) " " a href="/activity"{"See progress"}}},
+    )
+}
+
+// The whole library in one line. Titles belong to the books listed below it.
+fn waveforms(s: &Status) -> Markup {
+    let waiting = s.waiting();
+    html! {@if s.total>0{section.waveforms data-live[waiting>0]{
+        div data-meter=(format!("waveforms-{}-{}",s.ready,s.failed.len())){
+            div.row.meter-label{
+                strong.grow{"Audiobook waveforms"}
+                span{(s.ready)" of "(s.total)" ready"
+                    @if let Some(left)=s.left{" · about "(length(left.max(60.)))" left"}}
+            }
+            @if waiting>0{
+                (wave(s.ready as f64/s.total as f64*100.,true))
+                @if s.resting{p{"The rest will continue during the analysis hours set in Administration."}}
+            }
+        }
+    }}}
+}
+pub(super) fn wave_label(s: &Status, item: &str, ready: bool) -> &'static str {
+    if ready {
+        "Ready"
+    } else if s.current.as_ref().is_some_and(|(id, _)| id == item) {
+        "Drawing now"
+    } else if s.failed.iter().any(|f| f.item == item) {
+        "Needs attention"
+    } else {
+        "Waiting to start"
+    }
+}
+// One book's waveform, beside its other work.
+fn wave_task(s: &Status, item: &str, ready: bool, key: &str, analyze: bool) -> Markup {
+    let failure = s.failed.iter().find(|f| f.item == item);
+    let drawing = s.current.as_ref().is_some_and(|(id, _)| id == item);
+    html! {div.task{
+        small{"Waveform"}
+        div data-meter=(format!("wave-{item}-{ready}-{drawing}-{}",failure.is_some())){
+            div.row.meter-label{strong.grow{(wave_label(s,item,ready))}}
+        }
+        @if let Some(f)=failure{
+            @if let Some(at)=f.retry{
+                p{"Couldn’t read the audio. Pagehound will try again "
+                    @let hours=(at-now()+HOUR/2)/HOUR;
+                    @if hours<2{"within the hour."}@else{"in about "(hours)" hours."}}
+                @if analyze{form method="post" action="/web/waveforms"{(field("csrf",key))(field("item",item))button{"Try again now"}}}
+            }@else{p{"This recording is too long for a waveform."}}
+        }
+    }}
+}
+#[derive(Deserialize)]
+pub(super) struct Retry {
+    csrf: String,
+    item: String,
+}
+pub(super) async fn retry_waveforms(
+    State(s): State<App>,
+    h: HeaderMap,
+    Form(f): Form<Retry>,
+) -> Api<Response> {
+    let raw = validate(&s, &h, &f.csrf)?;
+    request(&s, raw, true, move |c, u, _| {
+        native::waveforms::retry(c, u, &f.item)
+    })
+    .await?;
+    Ok(Redirect::to("/activity").into_response())
 }
 
 fn meter(heights: impl ExactSizeIterator<Item = f64>, value: f64, compact: bool) -> Markup {
@@ -279,7 +368,10 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
     let access = rights(c, u)?;
     let mut st = visible_jobs(c)?;
     let mut rows = st.query(params![u.id, q.job, access.convert])?;
-    let mut jobs = vec![];
+    // A book appears once, with all of its work together.
+    let mut books: Vec<Entry> = vec![];
+    let mut focus = html! {};
+    let mut found = false;
     while let Some(r) = rows.next()? {
         let s = |i| r.get::<_, String>(i);
         let (id, item, kind, state, progress) = (s(0)?, s(1)?, s(2)?, s(3)?, r.get::<_, i64>(4)?);
@@ -332,24 +424,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
         };
         let voices = view::narrators(&b);
         let url = format!("/book/{item}");
-        jobs.push(html!{
-            @if detail{a.back href=(&url){"Book"}}
-            section.job.focusjob[detail] data-live[active]{
-                a.job-cover href=(&url) aria-label=(format!("Open {}",b.title)){
-                    div.duo[analysis]{
-                        @if let Some(e)=mate.as_ref(){(cover(e,detail))}
-                        (cover(&b,detail))
-                    }
-                    @if detail{
-                        h2{(b.title)}span{(b.author)}
-                        @if !voices.is_empty(){small{"Read by "(voices)}}
-                    }
-                }
-                div.job-body{
-                    @if detail{h1{(title)}}@else{
-                        small{(title)}
-                        h2{a href=(format!("/activity?job={id}")){(b.title)}}
-                    }
+        let status = html! {
                     div data-meter=(format!("{id}-{state}-{}-{revision}",s(6)?)){div.row.meter-label{strong.grow{(label(&state,&kind))} @if active || checkpoint{span{(percent(value))}}}
                     @if active || checkpoint{
                         (wave(value,!detail))
@@ -372,39 +447,123 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                         @else if u.download{a.primary download href=(format!("/web/output/{id}")){(Icon::Download.svg(17)) "Download "(if kind=="m4b"{"M4B"}else{"ZIP"})}}
                         @if let Some(until)=r.get::<_,Option<i64>>(11)?{small{"Expires in "(length((until-now()) as f64/1000.))}}
                     }
-                    @if !detail{a.job-link href=(format!("/activity?job={id}")){"View details"}}
+                    @if !detail{a.job-link href=(format!("/activity?job={id}")) aria-label=(format!("{title} details for {}",b.title)){"View details"}}
                     }
-                    @if detail{
-                        @if let Some(control)=&choice && can_request && !active && !(manage && state=="failed") && !c.prepare("SELECT 1 FROM reader_analysis WHERE user=? AND item=? AND ebook=? AND state IN ('running','queued','paused','requested','stopping')")?.exists(params![u.id,b.id,s(9)?])?{
-                            (again(key,&b.id,&s(9)?,control,manage))
+        };
+        let art = html! {div.duo[analysis]{
+            @if let Some(e)=mate.as_ref(){(cover(e,detail))}
+            (cover(&b,detail))
+        }};
+        if !detail {
+            let task = html! {div.task{small{(title)}(status)}};
+            if let Some(entry) = books.iter_mut().find(|e| e.item == item) {
+                entry.tasks.push(task);
+                entry.active |= active;
+                // Show the pair even when a conversion is the newest work.
+                if analysis {
+                    entry.art = art;
+                }
+            } else {
+                books.push(Entry {
+                    item,
+                    title: b.title,
+                    art,
+                    tasks: vec![task],
+                    active,
+                });
+            }
+            continue;
+        }
+        found = true;
+        focus = html! {
+            a.back href=(&url){"Book"}
+            section.job.focusjob data-live[active]{
+                a.job-cover href=(&url) aria-label=(format!("Open {}",b.title)){
+                    (art)
+                    h2{(b.title)}span{(b.author)}
+                    @if !voices.is_empty(){small{"Read by "(voices)}}
+                }
+                div.job-body{
+                    h1{(title)}
+                    (status)
+                    @if let Some(control)=&choice && can_request && !active && !(manage && state=="failed") && !c.prepare("SELECT 1 FROM reader_analysis WHERE user=? AND item=? AND ebook=? AND state IN ('running','queued','paused','requested','stopping')")?.exists(params![u.id,b.id,s(9)?])?{
+                        (again(key,&b.id,&s(9)?,control,manage))
+                    }
+                    @if (!analysis || choice.is_some()) && ((manage && (analysis||u.download) && (active || state=="failed")) || (own && active)){
+                        form.row.job-actions method="post" action="/web/work"{
+                            (field("csrf",key))(field("item",&item))(field("key",&id))
+                            @if let Some(control)=&choice{(analysis_fields(control))}
+                            @if manage && matches!(state.as_str(),"paused"|"requested"|"failed"){
+                                button.primary name="op" value="resume"{(match state.as_str(){"requested"=>"Approve","failed"=>"Retry",_=>"Resume"})}
+                            }@else if manage {button.primary name="op" value="pause"{svg width="14" height="16" aria-hidden="true" fill="currentColor"{path d="M2 1h3v14H2zM9 1h3v14H9z"{}}"Pause"}}
+                            @if active{details{summary{(if !analysis{"Cancel conversion"}else if state=="requested"{"Cancel request"}else{"Cancel analysis"})}
+                                @if !analysis{p{"This stops the conversion for everyone."}}
+                                button name="op" value="cancel"{"Confirm cancellation"}}}
                         }
-                        @if (!analysis || choice.is_some()) && ((manage && (analysis||u.download) && (active || state=="failed")) || (own && active)){
-                            form.row.job-actions method="post" action="/web/work"{
-                                (field("csrf",key))(field("item",&item))(field("key",&id))
-                                @if let Some(control)=&choice{(analysis_fields(control))}
-                                @if manage && matches!(state.as_str(),"paused"|"requested"|"failed"){
-                                    button.primary name="op" value="resume"{(match state.as_str(){"requested"=>"Approve","failed"=>"Retry",_=>"Resume"})}
-                                }@else if manage {button.primary name="op" value="pause"{svg width="14" height="16" aria-hidden="true" fill="currentColor"{path d="M2 1h3v14H2zM9 1h3v14H9z"{}}"Pause"}}
-                                @if active{details{summary{(if !analysis{"Cancel conversion"}else if state=="requested"{"Cancel request"}else{"Cancel analysis"})}
-                                    @if !analysis{p{"This stops the conversion for everyone."}}
-                                    button name="op" value="cancel"{"Confirm cancellation"}}}
-                            }
-                            @if !analysis && active{small{"Resuming a conversion restarts the encoder."}}
-                        }
-                        details.technical{summary{"Technical details"}
-                            @if analysis{p{(s(6)?)}p data-meter=(format!("{id}-windows")){(cursor)" windows processed"}}
-                            @else{p{(jobs::rate_label(r.get::<_,i64>(8)?))" · "(b.tracks.len())" source tracks"}}
-                        }
+                        @if !analysis && active{small{"Resuming a conversion restarts the encoder."}}
+                    }
+                    details.technical{summary{"Technical details"}
+                        @if analysis{p{(s(6)?)}p data-meter=(format!("{id}-windows")){(cursor)" windows processed"}}
+                        @else{p{(jobs::rate_label(r.get::<_,i64>(8)?))" · "(b.tracks.len())" source tracks"}}
                     }
                 }
             }
-        });
+        };
+    }
+    if !q.job.is_empty() {
+        return Ok(html! {section.activity-page #activity{
+        @if found{(focus)}@else{p{"No jobs here yet. Open a book to analyze its editions or convert audio."}}}});
+    }
+    let waves = native::waveforms::status(c, u)?;
+    // The recording being drawn leads the list. Books that need attention
+    // follow it. The rest of the queue is only a count.
+    let mut position = 0;
+    let named = waves.current.iter().map(|(id, _)| id);
+    for id in named.chain(waves.failed.iter().map(|f| &f.item)) {
+        if books.iter().any(|e| &e.item == id) {
+            continue;
+        }
+        let b = book(c, &u.id, id)?;
+        books.insert(
+            position,
+            Entry {
+                item: b.id.clone(),
+                art: html! {div{(cover(&b,false))}},
+                title: b.title,
+                tasks: vec![],
+                active: false,
+            },
+        );
+        position += 1;
+    }
+    for entry in &mut books {
+        let ready = native::waveforms::path(c, &book(c, &u.id, &entry.item)?)?.is_some();
+        entry
+            .tasks
+            .push(wave_task(&waves, &entry.item, ready, key, access.analyze));
     }
     Ok(html! {section.activity-page #activity{
-        @if q.job.is_empty(){h1{"Activity"}}
-        @if jobs.is_empty(){p{"No jobs here yet. Open a book to analyze its editions or convert audio."}}
-        @for job in jobs{(job)}
+        h1{"Activity"}
+        (waveforms(&waves))
+        @if books.is_empty(){p{"No jobs here yet. Open a book to analyze its editions or convert audio."}}
+        @for e in books{
+            @let url=format!("/book/{}",e.item);
+            section.job data-live[e.active]{
+                a.job-cover href=(&url) aria-label=(format!("Open {}",e.title)){(e.art)}
+                div.job-body{
+                    h2{a href=(&url){(e.title)}}
+                    @for task in &e.tasks{(task)}
+                }
+            }
+        }
     }})
+}
+struct Entry {
+    item: String,
+    title: String,
+    art: Markup,
+    tasks: Vec<Markup>,
+    active: bool,
 }
 #[test]
 fn progress_keeps_partial_first_percent() {

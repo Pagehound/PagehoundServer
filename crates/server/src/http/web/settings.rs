@@ -307,7 +307,9 @@ pub(super) fn admin_page(c: &Connection, u: &User, key: &str, q: &Options) -> Ap
             @if page=="users"{(members::list(c,u,key,q)?)}@else{
             @if page=="library"{(shared::panel(c,u,key)?)}@else{h1{(if page=="analysis"{"Read Along analysis"}else{title})}}
             @if page=="conversion" && u.download{a.line href="/epub"{"Convert a DRM-free ebook to EPUB"}}
-            @if page=="analysis"{p{"These defaults apply to new analysis jobs."}}
+            @if page=="analysis"{p{"These defaults apply to new analysis jobs."}
+                @let waves=native::waveforms::status(c,u)?;
+                a.line href="/activity"{span.grow{"Audiobook waveforms"}(waves.ready)" of "(waves.total)" ready"}}
             @if page=="permissions"{p{"Reader defaults include guests. Change individual permissions in " a href="/admin?view=users"{"Users"}"."}
                 p{"Contributors can upload and share books. Managers of a shared library can join editions and withdraw uploads. Both need access to that library."}
             }

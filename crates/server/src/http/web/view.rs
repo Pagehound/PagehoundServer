@@ -971,6 +971,7 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
 
 pub(super) fn listen(
     c: &Connection,
+    u: &User,
     b: &Book,
     p: &Place,
     key: &str,
@@ -1006,7 +1007,7 @@ pub(super) fn listen(
         html! {
             div.seektrack{
                 div.bars aria-hidden="true"{
-                    (activity::sound(&shape,0.))
+                    (activity::sound(&shape,start/b.duration().max(0.01)*100.))
                     div.played{(activity::sound(&shape,100.))}
                 }
                 input.seek type="range" min="0" max=(b.duration()) step="0.1" value=(start) aria-label="Listening position";
@@ -1050,6 +1051,7 @@ pub(super) fn listen(
                     div.enhanced{
                         p #chapter-title{(chapters.iter().rev().find(|v|v.0<=start).map(|v|v.1.as_str()).unwrap_or(""))}
                         (seek())
+                        (activity::sound_note(c,u,b,&shape)?)
                         div.row{time.grow.elapsed{(clock(start))}time.left{"−"(clock(b.duration()-start))}}
                         div.transport{
                             (speed())

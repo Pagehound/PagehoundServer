@@ -1018,6 +1018,7 @@ pub fn start() {
     }
     let mut last = js_sys::Date::now();
     let mut refresh = 0.;
+    let mut waves = last;
     let timer = Closure::<dyn FnMut()>::new(move || {
         let time = js_sys::Date::now();
         if time - last > 30000. {
@@ -1044,6 +1045,15 @@ pub fn start() {
                     let _ = refresh_panel(&url, "activity").await;
                 });
             }
+        }
+        if time - waves > 10000.
+            && !doc().hidden()
+            && get("wave-note").is_some_and(|n| n.has_attribute("data-live"))
+        {
+            waves = time;
+            spawn_local(async {
+                let _ = refresh_wave().await;
+            });
         }
         if let Some(e) = get("reader")
             && js_sys::Date::now() - num(&e, "data-when") > 900.
@@ -1082,6 +1092,33 @@ pub fn start() {
             visit(url, false)
         }
     });
+}
+// Draw a waveform that finishes while its player is open, in both seek bars,
+// without touching playback or the position.
+async fn refresh_wave() -> Result<(), JsValue> {
+    let (old, player) = (
+        get("wave-note").ok_or(JsValue::NULL)?,
+        get("transport").ok_or(JsValue::NULL)?,
+    );
+    let view = get("view").ok_or(JsValue::NULL)?;
+    let url = format!("/listen/{}", attr(&player, "data-book"));
+    let (next, _) = load_view(&url, &view, false).await?;
+    if !old.is_connected() || !player.is_connected() {
+        return Ok(());
+    }
+    if let Some(note) = next.get_element_by_id("wave-note") {
+        return old.replace_with_with_node_1(&note);
+    }
+    let fresh = next
+        .query_selector(".seektrack .bars")?
+        .ok_or(JsValue::NULL)?;
+    each(".seektrack .bars", |bars| {
+        if let Ok(copy) = fresh.clone_node_with_deep(true) {
+            let _ = bars.replace_with_with_node_1(&copy);
+        }
+    });
+    old.remove();
+    Ok(())
 }
 async fn refresh_panel(url: &str, id: &str) -> Result<(), JsValue> {
     let old = get(id).ok_or(JsValue::NULL)?;

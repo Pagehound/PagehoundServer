@@ -102,7 +102,7 @@ The first analysis downloads the required weights from fixed Hugging Face revisi
 
 ### Audiobook waveforms
 
-Pagehound decodes each audiobook once to draw its seek bar. This needs neither an ebook nor a speech model, so it runs even when automatic analysis is off. It uses the CPU for about a minute per ten hours of audio and handles one book at a time, starting with books in analysis and recent listening. After an upgrade the existing library fills in gradually. **Run automatic analysis** also sets the hours for this work. A file that cannot be decoded keeps a plain seek bar and is tried again after a day. Recordings of 100 hours or longer always keep a plain seek bar.
+Pagehound decodes each audiobook once to draw its seek bar. This needs neither an ebook nor a speech model, so it runs even when automatic analysis is off. It uses the CPU for about a minute per ten hours of audio and handles one book at a time, starting with books in analysis and recent listening. After an upgrade the existing library fills in gradually. **Run automatic analysis** also sets the hours for this work. **Activity** shows how many are ready, the time left and any book that needs attention. A file that cannot be decoded keeps a plain seek bar and is tried again after a day, or when you choose **Try again now**. Recordings of 100 hours or longer always keep a plain seek bar.
 
 ## What to expect
 

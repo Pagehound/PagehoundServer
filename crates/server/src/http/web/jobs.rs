@@ -13,7 +13,7 @@ mod convert;
 mod language;
 mod management;
 mod timing;
-mod waveform;
+pub(super) mod waveform;
 pub(super) use management::{native, native_artifact};
 pub(super) use timing::{bind_cached, map_id};
 #[cfg(feature = "speech")]
@@ -311,6 +311,8 @@ pub(crate) fn start(store: Store) -> Result<()> {
             });
         }
     });
+    // A restart can interrupt a recording. The next pass picks it again.
+    c.execute("UPDATE waveform_pass SET item=NULL", [])?;
     // Every recording gets a waveform, with or without an ebook to match.
     let waves = store.clone();
     thread::spawn(move || {
@@ -587,7 +589,7 @@ impl std::fmt::Display for InferenceFailed {
 }
 
 // The administrator's hours for work that nobody is waiting on.
-fn automatic_hours(c: &Connection) -> bool {
+pub(super) fn automatic_hours(c: &Connection) -> bool {
     let hour = (now() / 3600000) % 24;
     match config(c, "hours", "any").as_str() {
         "night" => !(6..22).contains(&hour),

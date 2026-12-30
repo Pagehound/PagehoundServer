@@ -51,7 +51,9 @@ pub(super) async fn activity(State(s): State<App>, h: HeaderMap) -> Reply {
             }
             jobs.push(entry);
         }
-        Ok(Json(json!({"jobs":jobs})))
+        Ok(Json(
+            json!({"jobs":jobs,"waveforms":waveforms::summary(c, u)?}),
+        ))
     })
     .await
 }

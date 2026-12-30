@@ -7,6 +7,11 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Comman
             ("convert", "" | "start") => conversion(c, u, &f),
             ("convert", "discard") => control(c, u, &f),
             ("activity", "") => list(c, u),
+            ("activity", "retry-waveforms") => {
+                f.only(&[])?;
+                native::waveforms::retry(c, u, "")?;
+                Ok(manage::changed("Trying those books again."))
+            }
             ("activity", "pause" | "resume" | "cancel" | "discard") => control(c, u, &f),
             _ => Err(BAD),
         }
@@ -203,9 +208,12 @@ fn list(c: &Connection, u: &User) -> Reply {
     let convert = access.convert && u.download;
     let mut st = activity::visible_jobs(c)?;
     let mut rows = st.query(params![u.id, "", convert])?;
+    let waves = native::waveforms::status(c, u)?;
+    let mut listed = vec![];
     let mut sections = vec![];
     while let Some(r) = rows.next()? {
         let key = r.get::<_, String>("id")?;
+        let item = r.get::<_, String>("item")?;
         let kind = r.get::<_, String>("kind")?;
         let analysis = kind == "align";
         let can_manage = if analysis { access.analyze } else { convert };
@@ -241,6 +249,14 @@ fn list(c: &Connection, u: &User) -> Reply {
                 " · Expires in {}",
                 view::length((until - at) as f64 / 1000.)
             );
+        }
+        if !listed.contains(&item) {
+            let ready = native::waveforms::path(c, &book(c, &u.id, &item)?)?.is_some();
+            detail += &format!(
+                "\nWaveform · {}",
+                activity::wave_label(&waves, &item, ready)
+            );
+            listed.push(item);
         }
         let mut actions = vec![];
         if can_manage || (analysis && r.get::<_, String>("owner")? == u.id) {
@@ -306,6 +322,23 @@ fn list(c: &Connection, u: &User) -> Reply {
             section["format"] = json!(kind);
         }
         sections.push(section);
+    }
+    // Name a book here only if none of the sections above already does.
+    if waves.total > 0 {
+        let mut detail = format!("{} of {} ready", waves.ready, waves.total);
+        if let Some((id, title)) = &waves.current
+            && !listed.contains(id)
+        {
+            detail += &format!("\nDrawing now · {title}");
+        }
+        for f in waves.failed.iter().filter(|f| !listed.contains(&f.item)) {
+            detail += &format!("\nNeeds attention · {}", f.title);
+        }
+        let mut actions = vec![];
+        if access.analyze && waves.failed.iter().any(|f| f.retry.is_some()) {
+            actions.push(json!({"id":"retry-waveforms","label":"Try again now","values":{}}));
+        }
+        sections.push(json!({"title":"Audiobook waveforms","detail":detail,"actions":actions}));
     }
     if sections.is_empty() {
         sections.push(json!({"title":"No jobs yet","actions":[]}));
