@@ -328,6 +328,9 @@ async fn waveform_news_leads_activity_even_for_books_with_older_jobs() {
     let page = p.browser("/activity", &cookie, "", 200).await.1;
     let at = |text: &str| activity(&page).find(text).unwrap();
     assert!(at("Old Convert") < at("Old Failure") && at("Old Failure") < at("Newest Job"));
+    // Within the entry, the failure comes before the finished conversion.
+    let entry = activity(&page).split_once("Old Failure</a>").unwrap().1;
+    assert!(entry.find("Needs attention").unwrap() < entry.find("Convert to M4B").unwrap());
 }
 
 #[tokio::test]

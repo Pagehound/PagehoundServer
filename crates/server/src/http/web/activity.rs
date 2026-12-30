@@ -577,9 +577,13 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
             .unwrap_or(named.len())
     });
     for entry in &mut books {
-        entry
-            .tasks
-            .push(wave_task(&waves, &entry.item, key, access.analyze));
+        let task = wave_task(&waves, &entry.item, key, access.analyze);
+        // Lead with the reason that the book is near the top.
+        if named.contains(&&entry.item) {
+            entry.tasks.insert(0, task);
+        } else {
+            entry.tasks.push(task);
+        }
     }
     let drawing = usize::from(waves.current.is_some());
     Ok(html! {section.activity-page #activity{
