@@ -60,6 +60,7 @@ The books folder is mounted read-only. The `state` volume holds accounts, progre
 </p>
 
 - **Add books.** Point Pagehound at EPUB, M4B, M4A or MP3 files, or choose **Library → Upload book**. Keep numbered MP3 tracks together in one folder per audiobook.
+- **Keep a book private.** When [private libraries](docs/SERVER.md#private-and-shared-libraries) are enabled, choose who can open each upload. A private ebook can use a shared audiobook for Read Along. Everyone else still sees just the audiobook.
 - **Pair editions.** Pagehound joins clear matches automatically. To pair two editions yourself, open a book and choose **More options → Join editions**.
 - **Prepare Read Along.** Choose **Analyze editions** on a paired book. The first analysis downloads the speech model. Audio and text stay on the server. You can keep reading or listening while it runs and check progress in **Activity**.
 - **Connect a listening app.** Choose Audiobookshelf in the app and enter the same HTTPS address and credentials. Pagehound implements the [listener features listed here](docs/SERVER.md#what-to-expect). Some clients and offline workflows still need testing.

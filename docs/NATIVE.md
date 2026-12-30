@@ -12,6 +12,41 @@ Use HTTPS and JSON. Send the access token as `Authorization: Bearer …` on each
 
 The same responses include effective `admin`, `invite`, `upload`, `convert` and `install` flags. Only show Add reader to a non-admin with `invite`. Admins use Administration. Check the rights of the current user whenever the catalog changes. Missing optional flags on older servers mean the feature is unavailable.
 
+### Private libraries v1
+
+When `GET /v1/info` advertises `privateLibrariesV1: true`, include `"capabilities":["privateLibrariesV1"]` in `POST /v1/session`. For an existing app login or a preview, POST `{"capabilities":["privateLibrariesV1"]}` to `/v1/session/capabilities` with the bearer token. The result is an account. Negotiation applies to this login through activation and token refresh. It grants no additional permissions. Close old tool sessions and discard their tickets when upgrading.
+
+Check the account response before showing private controls. The example below omits unrelated account fields.
+
+```json
+{
+  "privateLibrariesV1": true,
+  "upload": true,
+  "libraries": [
+    {"id":"s1","name":"Household","visibility":"shared"},
+    {"id":"p9","name":"Private","visibility":"private"}
+  ],
+  "uploadOptions": {
+    "enabled": true,
+    "defaultPrivate": false,
+    "usedBytes": 12345,
+    "quotaBytes": null,
+    "destinations": [
+      {"id":"s1","name":"Household","visibility":"shared"},
+      {"id":"p9","name":"Private","visibility":"private"}
+    ]
+  }
+}
+```
+
+`enabled` includes paused installations. Display only current `destinations` as upload choices. A null quota means unlimited. A missing destination, an unavailable private default or a stale selection requires a new choice. Never turn it into a shared upload. An explicit choice wins. An upload started from Private defaults to Private. Otherwise use `defaultPrivate`, then the current eligible shared branch or the sole shared destination. Ask when there are several possibilities. Use IDs and visibility for decisions. Names are for display.
+
+Every negotiated edition carries `libraryId`, `visibility` and an integer `audienceRevision`. Active sessions may also receive `sharingActions`. Apply **All books**, **Shared** or **Private** before grouping works, counting, searching, selecting covers or computing missing formats. Include only shared branches in any extra branch picker. Keep private and shared references separate when their ordered file hashes and byte lengths agree. Show a single work in All books. Pairing and Read Along still require a server-confirmed companion and authorized timing data.
+
+Partition saved catalogs, pages, artwork and temporary files by origin, instance, generation, account and negotiated scope. On a scope transition discard staged pages and refresh the entire catalog. A previous cursor or snapshot may return 410. Preserve eligible queued changes for the original account. Reconcile before exposing cached data after an account switch. Stop presenting and fetching withdrawn editions, drop inaccessible managed copies and hold stale cross-format edits for review. A new audience may still contain the same edition and pair. Keep their places and valid downloads in that case.
+
+An older server with no capability uses the original shared upload flow. A newer server keeps unnegotiated logins shared-only. After activation they cannot upload, including an in-flight draft. A hidden companion does not participate in finish, reset, migration or following on those clients. Audiobookshelf-compatible routes stay shared-only even with a negotiated bearer.
+
 ### Reporting activity
 
 Send `POST /v1/session/activity` with bearer authorization and a **zero-byte body** on foreground entry and deliberate use, including reading downloaded books. Success returns `200 {"ok":true}`. Coalesce bursts and include the final interaction. Refresh once on 401 as usual. A preview cannot report activity. Older servers may return 404 or 405, which clients can ignore.
@@ -86,7 +121,7 @@ Send `POST /v1/manage` with JSON up to 512 KiB. Start with just the area and any
 | Area | Target | Supported actions |
 | --- | --- | --- |
 | settings | | preferences, revoke |
-| admin | | general, library, scan, analysis, conversion, permissions, default-theme, remove-theme, create-user, edit-user, disable-user, enable-user, reset-password, revoke-user |
+| admin | | general, library, private-libraries, scan, analysis, conversion, permissions, default-theme, remove-theme, create-user, edit-user, disable-user, enable-user, reset-password, revoke-user |
 | add-reader | | invite |
 | themes | | search, preview, install, remove |
 | edit | Edition | search, match, save, restore |
@@ -104,6 +139,10 @@ A query or preview returns `changed: false`, a title, an optional opaque string 
 
 ### Artwork, themes and converted files
 
+For negotiated clients, the admin action `private-libraries` accepts the returned `policyRevision`, `enabled` (0 off, 1 on, 2 paused), `destination` (shared or private) and `quota` (blank or a size such as `2 GB`). Use the offered states. After activation only 1 and 2 are valid. The permission keys `private_upload`, `upload` and `manage_shared` are independent. An account quota may be blank to inherit or `unlimited` to override the default.
+
+For metadata changes include the edition's `audienceRevision`. For join, separate and analysis send that field plus `otherAudienceRevision` for the other edition. Use the companion in the current pair for analysis. Even if the job and pair revisions are unchanged, either audience can have changed since the last read. On a conflict refresh both editions and review again. For cover or portrait file previews pass the current management panel's opaque revision as `X-Pagehound-Revision`.
+
 For local previews, send multipart POST to `/v1/preview/covers/{id}`, `/v1/preview/portraits/{id}` or `/v1/preview/themes`. Send the named file first under `file` (8 MiB maximum, 9 MiB total request). For a theme, require the user to confirm permission to install it, then include `licensed=on` after the file.
 
 The response has the same shape as a management query. An action's `image` identifies a private JPEG at `GET /v1/art/image/{nonce}`. Theme previews provide six RGB colors, in background, text and accent order for light and then dark. Submit the resulting action through `/v1/manage` only after review.
@@ -114,8 +153,60 @@ Ready audio copies appear in Activity and Convert. Use the section's `output` ID
 
 1. Send `POST /v1/uploads` with a manifest such as `{"library":"id","files":[{"name":"Example.epub","size":12345}]}` (512 KiB maximum). The reply contains the draft `id`. Upload a single EPUB (up to 128 MiB), M4B, M4A or MP3, or up to 512 MP3 tracks. The total limit is 8 GiB.
 2. In manifest order, POST the raw bytes to `/v1/uploads/{id}/chunk/{offset}`. The offset starts at zero and counts bytes across all files. Each chunk is exactly 8 MiB or the remaining bytes of the current file, whichever is smaller. Wait for HTTP 204 before advancing.
-3. POST to `/v1/uploads/{id}/check` and show the returned files, title and author. After confirmation POST the edited title and author plus the returned `restoring` boolean to `/v1/uploads/{id}/publish`. The reply identifies the published `item`.
-4. POST to `/v1/uploads/{id}/cancel` to discard a draft. A draft belongs to the current login and survives token rotation. It expires after 30 minutes idle. After an interruption, cancel and start over. If publication was uncertain, refresh the library first.
+3. POST to `/v1/uploads/{id}/check` and show the returned files, title and author. For a legacy shared-only upload, confirm those fields and send the edited title, author and returned `restoring` boolean to `/v1/uploads/{id}/publish`. For a negotiated session use the review below, including before activation.
+4. POST to `/v1/uploads/{id}/cancel` to discard an unfinished draft. It is tied to this login, survives token rotation and expires after 30 minutes idle. A server restart drops unfinished drafts. If the final response was lost, first resolve the original operation.
+
+#### Review a destination
+
+Send the edited metadata and chosen destination to `POST /v1/uploads/{id}/review`. Review again on a destination or metadata change. No new transfer is needed.
+
+```json
+{"library":"p9","title":"River","author":"Mara Moss","restoring":false}
+```
+
+An example response for a complementary audiobook follows. The reverse direction uses `kind: "epub"`.
+
+```json
+{
+  "decisionId":"review-id","library":"p9","title":"River","author":"Mara Moss",
+  "restoring":false,"existing":null,"analysis":true,"files":["River.epub"],
+  "destination":{"id":"p9","name":"Private","visibility":"private"},
+  "match":{"item":"a7","library":"s1","name":"Household","kind":"audio",
+           "title":"River","author":"Mara Moss","duplicate":false}
+}
+```
+
+Show `destination` and `files` from this review. Only show a promise of automatic Read Along analysis when `analysis` is true. A readable shared duplicate does not require contribution permission to open. A complementary suggestion requires it.
+
+If `existing` names an exact edition at the destination, offer to open it and cancel the draft. If `restoring` changes, show the server's restored metadata and require confirmation again. Otherwise show the reviewed destination. For a private upload with a match, focus **Keep private** and offer **Share with Household** or, for `duplicate: true`, **Open shared edition**. Back returns to review. No match is a normal result.
+
+POST the reviewed values to `/v1/uploads/{id}/publish`. Keep the original reviewed library ID even when sharing with the suggested library. Use `keep_private` for Private, `publish` for a direct shared upload, `share` for the offered complement or `open_shared` for an offered duplicate. Only an explicit action may change the audience. The reply is `{"item":"edition-id"}`.
+
+```json
+{"decisionId":"review-id","operationId":"9d3b240a-1549-412e-9df2-a5d3e027f802","library":"p9","action":"keep_private","title":"River","author":"Mara Moss","restoring":false}
+```
+
+#### Share, move, withdraw or delete
+
+Use an activated login online. `GET /v1/sharing/{item}` returns an `actions` array. Show only those actions. Mounted originals have no sharing actions. Request a preview with `POST /v1/sharing/preview` and one of these JSON bodies.
+
+```json
+{"action":"share","item":"e2","library":"s1"}
+```
+
+For sharing, replace `item` with `items` (an array of edition IDs) or `series` (a series ID) to review a selection. For `move_back`, `withdraw` and `delete_private`, send just `action` and `item`. A move back may be blocked by quota or an existing edition. Offer withdrawal separately if allowed.
+
+The preview includes `decisionId`, `action`, `library`, `name`, `message`, `canConfirm` and `editions`. Show the affected audience, consequences and reviewed editions including title, author, kind, bytes, metadata and authenticated `cover`. A shared preview uses original artwork. Only `ready` editions move. For `duplicate` offer to open `existing`. A `missing` edition needs a separate restore. Do not include companions implicitly. Series decisions cover only the reviewed selection.
+
+If `canConfirm` and the reader confirms, echo the returned library and action to `POST /v1/sharing/confirm` within 15 minutes.
+
+```json
+{"decisionId":"sharing-review-id","operationId":"cc47686b-0067-4d7a-add6-02d79202e96c","action":"share","library":"s1"}
+```
+
+Refresh the catalog on success. The result contains `action`, `library`, `items` (changed IDs) and `skipped` (unchanged IDs).
+
+For both publication and sharing, persist the exact confirmed request with a fresh UUID per operation before sending. If the outcome is unknown, retry that identical request under the same account and server generation. Never substitute another destination, action or operation ID. A completed receipt can survive a new login with the same access. An unused decision belongs only to the original login. Refresh options on 403, check availability on 404, review again on 409 or 410 and check storage limits on 413. HTTP 426 requires a compatible client.
 
 ## Browser tools for older clients
 
@@ -153,7 +244,7 @@ Use the current edition generation for all edition writes. Include the companion
 
 | Kind | Base | Fields |
 | --- | --- | --- |
-| rating | ratingRevision | stars from 1 to 5, or 0 to clear. Include pairRevision and the companion rating revision as otherBase. |
+| rating | ratingRevision | stars from 1 to 5, or 0 to clear. Include pairRevision. For a pair, include the companion rating revision as otherBase. |
 | bookmark | bookmarksRevision | seconds for audio or spine and paragraph for EPUB, optional anchor and label. The operation UUID is the bookmark ID. |
 | unbookmark | bookmarksRevision | bookmark ID in bookmark |
 | bookmarkNote | bookmarksRevision | bookmark ID in bookmark and label (up to 300 UTF-8 bytes, empty clears it) |
@@ -161,13 +252,15 @@ Use the current edition generation for all edition writes. Include the companion
 | restoreBookmark | bookmarksRevision | bookmark ID in bookmark, using the removal receipt's revision within 60 seconds |
 | metadata | metadataRevision | title, author, description, genres, series and number. Requires edit permission. |
 | collection | collection revision | item is the collection ID, a fresh UUID on create. Send action create, rename, add, remove or delete. Include name or member as appropriate. Use the instance generation as a decimal string. Shared collections are read-only. |
-| join, separate | pairRevision | other is the companion ID, otherBase its pair revision. Requires management permission. |
+| join, separate | pairRevision | other is the companion ID, otherBase its pair revision. Readers can change their personal matches. Changing the shared match requires management permission. |
 | analysis | analysis.revision | action start, pause, resume, retry, cancel, again or approve. Include pairRevision and the current job ID in job when present. The receipt includes job. |
 | follow | followRevision | mode ask, apart or together and pairRevision. Standalone editions support apart and ask. |
 | finishPreference | finishRevision | item is the authenticated user ID. Send markRead as a boolean. |
 | place | place.revision | Direct coordinates and finished. For a pair include pairRevision, otherBase for the companion place, mapId and followRevision. |
 | resolve | place.revision | held is the candidate ID. Send heldRevision from the candidate and choice keep or accept. |
 | import | place.revision | Direct coordinates and pairRevision. See migration below. |
+
+When the catalog shows no companion, omit `otherBase`, `otherGeneration` and pair consent from a new place or rating. A zero revision still identifies a paired write. This distinction lets readers save progress while another edition is temporarily unavailable. Keep any older paired operation intact for review if the pair changes.
 
 Use zero-based reading order, excluding non-linear EPUB entries. An anchor may contain the generation, a version 1 global word, a bounded Readium locator, chapter fraction and context. A web place outside the linear spine has a null spine and needs review. Audio uses absolute seconds. If a track is supplied, its zero-based index, digest and offset must agree with the timestamp. Anchors have a 16 KiB limit.
 
