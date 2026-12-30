@@ -57,7 +57,7 @@ fn available(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<Option<String>
     if !u.download || native::blocked(c, u, e, a)? || native::follow(c, u, e, a)?.0 == "apart" {
         return Ok(None);
     }
-    native::map_id(c, e, a)
+    native::map_id(c, u, e, a)
 }
 pub(super) fn summary(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<Markup> {
     let Some(id) = available(c, u, e, a)? else {

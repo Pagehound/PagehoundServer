@@ -49,7 +49,7 @@ pub(super) fn profiles(
     offset: i64,
 ) -> Api<Vec<Value>> {
     let mut stmt=c.prepare("SELECT b.library,b.name,count(DISTINCT b.id),min(b.added),max(max(b.updated),coalesce(e.updated,0)),p.biography,p.asin,coalesce(e.photo,p.photo) IS NOT NULL
-        FROM bylines b JOIN grants g ON g.library=b.library LEFT JOIN profiles p ON p.library=b.library AND p.name=b.name
+        FROM bylines b JOIN library_access g ON g.library=b.library LEFT JOIN profiles p ON p.library=b.library AND p.name=b.name
         LEFT JOIN portrait_edits e ON e.library=b.library AND e.name=b.name
         WHERE g.user=?1 AND (?2='' OR b.library=?2)
         GROUP BY b.library,b.name ORDER BY b.name COLLATE NOCASE,b.name,b.library LIMIT ?3 OFFSET ?4")?;
@@ -70,7 +70,7 @@ pub(super) async fn authors(
     Path(lib): Path<String>,
     Query(q): Query<Paging>,
 ) -> Reply {
-    s.request(&h, false, move |c, u| {
+    s.listener(&h, false, move |c, u| {
         shelf(c, u, &lib)?;
         let lib = canonical(&lib);
         if q.limit.is_some() && q.page.is_some() {
@@ -121,10 +121,10 @@ pub(super) async fn photo(
 ) -> Api<Response> {
     let h = compat::media_headers(h, &uri)?;
     let _slot = s.image_slot().await?;
-    s.request(&h, false, move |c, u| portrait(c, u, &id)).await
+    s.listener(&h, false, move |c, u| portrait(c, u, &id)).await
 }
 pub(super) async fn profile(State(s): State<App>, h: HeaderMap, Path(id): Path<String>) -> Reply {
-    s.request(&h,false,move|c,u|{
+    s.listener(&h,false,move|c,u|{
         let mut row=lookup(c,u,&id)?;
         let mut stmt=c.prepare(&format!("{SELECT} AND i.library=?2 AND i.id IN(SELECT id FROM bylines WHERE name=?3) ORDER BY i.title"))?;
         let books=stmt.query_map(params![u.id,row["libraryId"].as_str(),row["name"].as_str()],Book::from_row)?
@@ -137,14 +137,14 @@ pub(super) async fn profile(State(s): State<App>, h: HeaderMap, Path(id): Path<S
 pub(super) fn lists(c: &Connection, u: &User, lib: &str, series: bool) -> Api<Vec<Value>> {
     let source = if series {
         "SELECT x.value->>'id',x.value->>'name',x.value->>'description',min(b.added),b.library,max(b.updated)
-        FROM editions b JOIN grants g ON b.library=g.library,json_each(b.data,'$.series') x
+        FROM editions b JOIN library_access g ON b.library=g.library,json_each(b.data,'$.series') x
         WHERE b.active=1 AND g.user=?1 AND (?2='' OR b.library=?2)
         GROUP BY b.library,x.value->>'id' ORDER BY 2 COLLATE NOCASE,1"
     } else {
-        "SELECT s.id,s.name,s.description,s.added,s.library,s.added FROM shelves s JOIN grants g ON s.library=g.library
+        "SELECT s.id,s.name,s.description,s.added,s.library,s.added FROM shelves s JOIN library_access g ON s.library=g.library
         WHERE g.user=?1 AND (?2='' OR s.library=?2)
         UNION ALL SELECT x.id,x.name,'',min(m.added),b.library,max(m.added)
-        FROM collections x JOIN membership m ON x.id=m.collection JOIN editions b ON m.item=b.id JOIN grants g ON b.library=g.library
+        FROM collections x JOIN membership m ON x.id=m.collection JOIN editions b ON m.item=b.id JOIN library_access g ON b.library=g.library
         WHERE g.user=?1 AND x.user=?1 AND b.active=1 AND (?2='' OR b.library=?2) GROUP BY x.id,b.library ORDER BY 2 COLLATE NOCASE,1"
     };
     let mut stmt = c.prepare(source)?;
@@ -278,7 +278,7 @@ pub(super) async fn groups(
     Query(q): Query<Paging>,
     uri: axum::extract::OriginalUri,
 ) -> Reply {
-    s.request(&h, false, move |c, u| {
+    s.listener(&h, false, move |c, u| {
         shelf(c, u, &lib)?;
         let series = uri.path().ends_with("/series");
         let rows = lists(c, u, &canonical(&lib), series)?;
@@ -295,7 +295,7 @@ pub(super) async fn groups(
     .await
 }
 pub(super) async fn all(State(s): State<App>, h: HeaderMap) -> Reply {
-    s.request(&h, false, move |c, u| {
+    s.listener(&h, false, move |c, u| {
         let rows = lists(c, u, "", false)?
             .into_iter()
             .map(|v| expand(c, u, v, false))
@@ -310,7 +310,7 @@ pub(super) async fn one(
     Path(id): Path<String>,
     uri: axum::extract::OriginalUri,
 ) -> Reply {
-    s.request(&h, false, move |c, u| {
+    s.listener(&h, false, move |c, u| {
         let series = uri.path().starts_with("/api/series/");
         let row = lists(c, u, "", series)?
             .into_iter()
@@ -325,7 +325,7 @@ pub(super) async fn series(
     h: HeaderMap,
     Path((lib, id)): Path<(String, String)>,
 ) -> Reply {
-    s.request(&h, false, move |c, u| {
+    s.listener(&h, false, move |c, u| {
         shelf(c, u, &lib)?;
         let row = lists(c, u, &canonical(&lib), true)?
             .into_iter()
@@ -338,7 +338,7 @@ pub(super) async fn series(
 
 pub(super) fn marks(c: &Connection, u: &User, item: &str) -> Api<Vec<Value>> {
     let mut st=c.prepare("SELECT m.item,m.seconds,m.label,m.added FROM marks m JOIN items i ON i.id=m.item
-       JOIN grants g ON g.library=i.library WHERE i.active=1 AND i.kind='audio' AND m.user=?1 AND g.user=?1
+       JOIN library_access g ON g.library=i.library WHERE i.active=1 AND i.kind='audio' AND m.user=?1 AND g.user=?1
        AND m.id NOT IN (SELECT id FROM removed_marks) AND (?2='' OR m.item=?2) ORDER BY m.added")?;
     let rows = st.query_map(params![u.id, item], |r| {
         Ok(
@@ -354,7 +354,7 @@ pub(super) async fn bookmarks(
     id: Option<Path<String>>,
 ) -> Reply {
     let key = id.map(|v| v.0).unwrap_or_default();
-    s.request(&h, false, move |c, u| {
+    s.listener(&h, false, move |c, u| {
         if !key.is_empty() {
             book(c, &u.id, &key)?;
         }
@@ -374,7 +374,7 @@ pub(super) async fn bookmark(
     method: axum::http::Method,
     Json(mark): Json<Mark>,
 ) -> Reply {
-    s.request(&h,true,move|c,u|{
+    s.listener(&h,true,move|c,u|{
         let b=book(c,&u.id,&key)?;
         if b.kind!="audio"||mark.title.len()>512||!(0.0..=b.duration()).contains(&mark.time){return Err(BAD)}
         let existing=c.query_row("SELECT id,added FROM marks WHERE user=? AND item=? AND seconds=? ORDER BY added LIMIT 1",params![u.id,key,mark.time],
@@ -398,7 +398,7 @@ pub(super) async fn unmark(
     h: HeaderMap,
     Path((key, time)): Path<(String, f64)>,
 ) -> Reply {
-    s.request(&h,true,move|c,u|{
+    s.listener(&h,true,move|c,u|{
         if book(c,&u.id,&key)?.kind!="audio"{return Err(MISSING)}
         if c.execute("DELETE FROM marks WHERE id=(SELECT id FROM marks WHERE user=? AND item=? AND seconds=? ORDER BY added LIMIT 1)",params![u.id,key,time])?==0{return Err(MISSING)}
         sessions::record(c,&u.login)?;

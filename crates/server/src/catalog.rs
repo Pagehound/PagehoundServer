@@ -35,6 +35,10 @@ pub struct Track {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapters: Option<Vec<(f64, String)>>,
     stamp: String,
+    // This exists only on inspected drafts. Persist object identity separately
+    // from the track and never send it to a reader.
+    #[serde(skip)]
+    staging_hash: Option<String>,
     pub(crate) album: String,
     pub(crate) author: String,
 }
@@ -123,6 +127,7 @@ impl Track {
             mime: mime.into(),
             bytes: meta.len(),
             stamp: stamp(&meta),
+            staging_hash: None,
             secs: 0.,
             title: String::new(),
             number: None,
@@ -135,10 +140,58 @@ impl Track {
         })
     }
     pub fn matches(&self, m: &Metadata) -> bool {
-        self.stamp == stamp(m)
+        if self.stamp.starts_with("sealed:") {
+            Self::sealed_stamp(m).is_ok_and(|s| s == self.stamp)
+        } else {
+            self.stamp == stamp(m)
+        }
+    }
+    // Creating or dropping another hard link changes ctime, even during
+    // playback. Only server-owned read-only objects may use this stamp.
+    pub(crate) fn sealed_stamp(m: &Metadata) -> Result<String> {
+        ensure!(
+            m.is_file() && m.mode() & 0o7777 == 0o400,
+            "Mutable managed file"
+        );
+        Ok(format!(
+            "sealed:{}:{}:{}:{}:{}",
+            m.dev(),
+            m.ino(),
+            m.size(),
+            m.mtime(),
+            m.mtime_nsec()
+        ))
+    }
+    pub(crate) fn seal(&mut self, m: &Metadata) -> Result<()> {
+        ensure!(self.bytes == m.len(), "Managed size changed");
+        self.stamp = Self::sealed_stamp(m)?;
+        self.staging_hash = None;
+        Ok(())
+    }
+    pub(crate) fn verified_hash(&self, root: &Path) -> Result<String> {
+        let mut f = open(root, &self.rel)?;
+        let m = f.metadata()?;
+        ensure!(m.len() == self.bytes, "Managed size changed");
+        if let Some(hash) = &self.staging_hash
+            && self.matches(&m)
+        {
+            return Ok(hash.clone());
+        }
+        // A previous attempt can have linked this draft and rolled back.
+        // Recheck both identities before accepting a changed stamp.
+        let mut hash = Sha256::new();
+        ensure!(
+            track_hashes(&mut f, self.bytes, Some(&mut hash))? == self.digest
+                && stamp(&m) == stamp(&f.metadata()?),
+            "Changed upload"
+        );
+        Ok(format!("{:x}", hash.finalize()))
     }
     pub fn file(&self, root: &str) -> Result<File> {
         let f = open(Path::new(root), &self.rel)?;
+        if self.stamp.starts_with("sealed:") {
+            f.lock_shared()?;
+        }
         ensure!(self.matches(&f.metadata()?), "recording changed");
         Ok(f)
     }
@@ -214,6 +267,18 @@ pub(crate) fn inspect(
     ext: &str,
     cache: &HashMap<String, Track>,
 ) -> Result<Track> {
+    inspect_file(root, rel, ext, cache, false)
+}
+pub(crate) fn inspect_upload(root: &Path, rel: String, ext: &str) -> Result<Track> {
+    inspect_file(root, rel, ext, &HashMap::new(), true)
+}
+fn inspect_file(
+    root: &Path,
+    rel: String,
+    ext: &str,
+    cache: &HashMap<String, Track>,
+    staging: bool,
+) -> Result<Track> {
     let mut f = open(root, &rel)?;
     let m = f.metadata()?;
     if let Some(t) = cache.get(&rel).filter(|t| t.matches(&m)) {
@@ -229,6 +294,7 @@ pub(crate) fn inspect(
         bytes: m.len(),
         secs: 0.,
         stamp: stamp(&m),
+        staging_hash: None,
         mime: String::new(),
         title: String::new(),
         author: String::new(),
@@ -289,12 +355,21 @@ pub(crate) fn inspect(
         "oversized metadata"
     );
     f.rewind()?;
-    t.digest = track_digest(&mut f, t.bytes)?;
+    if staging {
+        let mut hash = Sha256::new();
+        t.digest = track_hashes(&mut f, t.bytes, Some(&mut hash))?;
+        t.staging_hash = Some(format!("{:x}", hash.finalize()));
+    } else {
+        t.digest = track_digest(&mut f, t.bytes)?;
+    }
     ensure!(t.matches(&f.metadata()?), "media changed during read");
     Ok(t)
 }
 
 fn track_digest(f: &mut impl Read, len: u64) -> Result<String> {
+    track_hashes(f, len, None)
+}
+fn track_hashes(f: &mut impl Read, len: u64, mut exact: Option<&mut Sha256>) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(format!("{}:", len));
     let mut remaining = len;
@@ -302,6 +377,9 @@ fn track_digest(f: &mut impl Read, len: u64) -> Result<String> {
     while remaining > 0 {
         let n = remaining.min(block.len() as u64) as usize;
         f.read_exact(&mut block[..n])?;
+        if let Some(h) = &mut exact {
+            h.update(&block[..n]);
+        }
         hash.update(format!("{:x}", Sha256::digest(&block[..n])));
         remaining -= n as u64;
     }
@@ -432,7 +510,7 @@ impl Store {
         lock.try_lock().context("scan already in progress")?;
         let mut c = self.connect()?;
         let libraries = c
-            .prepare("SELECT id,root FROM libraries")?
+            .prepare("SELECT id,root FROM shared_libraries")?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut report = Report::default();
@@ -612,7 +690,7 @@ fn scan_root(
     for (digest, title, author, kind, tracks) in found {
         // Check again inside the writer transaction. A managed copy may have
         // taken over an unavailable mount while the scan was reading tags.
-        if tx.prepare_cached("SELECT 1 FROM items WHERE library=?1 AND active=1 AND
+        if tx.prepare_cached("SELECT 1 FROM items WHERE library=?1 AND active IN (1,2) AND
             (digest='copy:upload:'||?2 OR (json_array_length(?3)=1 AND digest='copy:'||json_extract(?3,'$[0].digest')))")?
             .exists(params![lib,digest,tracks])? {
             existing.remove(&digest);
@@ -667,6 +745,7 @@ mod tests {
             digest: String::new(),
             chapters: None,
             stamp: String::new(),
+            staging_hash: None,
             album: String::new(),
             author: String::new(),
         };

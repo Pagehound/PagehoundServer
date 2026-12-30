@@ -125,6 +125,13 @@ impl Job<'_> {
             )? == 1,
             "Interrupted"
         );
+        if self.kind == "timing" {
+            self.c.execute(
+                "UPDATE work SET processor=? WHERE kind='align' AND claim=? AND state='running'
+                AND id IN (SELECT id FROM authorized_work WHERE task=?)",
+                params![label, self.claim, self.key],
+            )?;
+        }
         Ok(())
     }
 }
@@ -249,18 +256,6 @@ fn cached(
     file.persist(&dest).context("Could not save model")?;
     Ok(())
 }
-pub(super) fn language(audio: &Book, ebook: &Book, opf: Option<&str>) -> &'static str {
-    [
-        audio.info["language"].as_str(),
-        ebook.info["language"].as_str(),
-        opf,
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(language_code)
-    .unwrap_or("auto")
-}
-
 pub(super) fn gpu_available() -> bool {
     cfg!(feature = "cuda") && Path::new("/dev/nvidiactl").exists()
 }
@@ -337,6 +332,7 @@ fn admission_is_exclusive_and_requires_confirmed_pressure() {
 
 #[test]
 fn select_language_and_model() {
+    use super::language::language_code;
     for tag in ["en-US", "eng", "English", "EN_gb"] {
         assert_eq!(language_code(tag), Some("en"))
     }
@@ -347,112 +343,4 @@ fn select_language_and_model() {
     assert_eq!(Model::cpu("en"), Model::Zip);
     assert_eq!(Model::cpu("auto"), Model::Base);
     assert_eq!(Model::cpu("fr"), Model::Base);
-}
-
-// ISO 639 language aliases for the local recognizer. Ignore a BCP 47 region.
-pub(super) fn language_code(raw: &str) -> Option<&'static str> {
-    let tag = raw.trim().to_lowercase();
-    Some(match tag.split(['-', '_']).next()? {
-        "en" | "english" | "eng" | "english (us)" | "english (uk)" => "en",
-        "zh" | "chinese" | "zho" | "chi" | "mandarin" | "cmn" => "zh",
-        "de" | "german" | "deu" | "ger" => "de",
-        "es" | "spanish" | "spa" => "es",
-        "ru" | "russian" | "rus" => "ru",
-        "ko" | "korean" | "kor" => "ko",
-        "fr" | "french" | "fra" | "fre" => "fr",
-        "ja" | "japanese" | "jpn" => "ja",
-        "pt" | "portuguese" | "por" => "pt",
-        "tr" | "turkish" | "tur" => "tr",
-        "pl" | "polish" | "pol" => "pl",
-        "ca" | "catalan" | "cat" => "ca",
-        "nl" | "dutch" | "nld" | "dut" => "nl",
-        "ar" | "arabic" | "ara" => "ar",
-        "sv" | "swedish" | "swe" => "sv",
-        "it" | "italian" | "ita" => "it",
-        "id" | "indonesian" | "ind" => "id",
-        "hi" | "hindi" | "hin" => "hi",
-        "fi" | "finnish" | "fin" => "fi",
-        "vi" | "vietnamese" | "vie" => "vi",
-        "he" | "hebrew" | "heb" => "he",
-        "uk" | "ukrainian" | "ukr" => "uk",
-        "el" | "greek" | "ell" | "gre" => "el",
-        "ms" | "malay" | "msa" | "may" => "ms",
-        "cs" | "czech" | "ces" | "cze" => "cs",
-        "ro" | "romanian" | "ron" | "rum" => "ro",
-        "da" | "danish" | "dan" => "da",
-        "hu" | "hungarian" | "hun" => "hu",
-        "ta" | "tamil" | "tam" => "ta",
-        "no" | "norwegian" | "nor" => "no",
-        "th" | "thai" | "tha" => "th",
-        "ur" | "urdu" | "urd" => "ur",
-        "hr" | "croatian" | "hrv" => "hr",
-        "bg" | "bulgarian" | "bul" => "bg",
-        "lt" | "lithuanian" | "lit" => "lt",
-        "la" | "latin" | "lat" => "la",
-        "mi" | "maori" | "mri" | "mao" => "mi",
-        "ml" | "malayalam" | "mal" => "ml",
-        "cy" | "welsh" | "cym" | "wel" => "cy",
-        "sk" | "slovak" | "slk" | "slo" => "sk",
-        "te" | "telugu" | "tel" => "te",
-        "fa" | "persian" | "fas" | "per" => "fa",
-        "lv" | "latvian" | "lav" => "lv",
-        "bn" | "bengali" | "ben" => "bn",
-        "sr" | "serbian" | "srp" => "sr",
-        "az" | "azerbaijani" | "aze" => "az",
-        "sl" | "slovenian" | "slv" => "sl",
-        "kn" | "kannada" | "kan" => "kn",
-        "et" | "estonian" | "est" => "et",
-        "mk" | "macedonian" | "mkd" | "mac" => "mk",
-        "br" | "breton" | "bre" => "br",
-        "eu" | "basque" | "eus" | "baq" => "eu",
-        "is" | "icelandic" | "isl" | "ice" => "is",
-        "hy" | "armenian" | "hye" | "arm" => "hy",
-        "ne" | "nepali" | "nep" => "ne",
-        "mn" | "mongolian" | "mon" => "mn",
-        "bs" | "bosnian" | "bos" => "bs",
-        "kk" | "kazakh" | "kaz" => "kk",
-        "sq" | "albanian" | "sqi" | "alb" => "sq",
-        "sw" | "swahili" | "swa" => "sw",
-        "gl" | "galician" | "glg" => "gl",
-        "mr" | "marathi" | "mar" => "mr",
-        "pa" | "punjabi" | "pan" => "pa",
-        "si" | "sinhala" | "sin" => "si",
-        "km" | "khmer" | "khm" => "km",
-        "sn" | "shona" | "sna" => "sn",
-        "yo" | "yoruba" | "yor" => "yo",
-        "so" | "somali" | "som" => "so",
-        "af" | "afrikaans" | "afr" => "af",
-        "oc" | "occitan" | "oci" => "oc",
-        "ka" | "georgian" | "kat" | "geo" => "ka",
-        "be" | "belarusian" | "bel" => "be",
-        "tg" | "tajik" | "tgk" => "tg",
-        "sd" | "sindhi" | "snd" => "sd",
-        "gu" | "gujarati" | "guj" => "gu",
-        "am" | "amharic" | "amh" => "am",
-        "yi" | "yiddish" | "yid" => "yi",
-        "lo" | "lao" => "lo",
-        "uz" | "uzbek" | "uzb" => "uz",
-        "fo" | "faroese" | "fao" => "fo",
-        "ht" | "haitian creole" | "hat" => "ht",
-        "ps" | "pashto" | "pus" => "ps",
-        "tk" | "turkmen" | "tuk" => "tk",
-        "nn" | "nynorsk" | "nno" => "nn",
-        "mt" | "maltese" | "mlt" => "mt",
-        "sa" | "sanskrit" | "san" => "sa",
-        "lb" | "luxembourgish" | "ltz" => "lb",
-        "my" | "myanmar" | "mya" | "bur" => "my",
-        "bo" | "tibetan" | "bod" | "tib" => "bo",
-        "tl" | "tagalog" | "tgl" => "tl",
-        "mg" | "malagasy" | "mlg" => "mg",
-        "as" | "assamese" | "asm" => "as",
-        "tt" | "tatar" | "tat" => "tt",
-        "haw" | "hawaiian" => "haw",
-        "ln" | "lingala" | "lin" => "ln",
-        "ha" | "hausa" | "hau" => "ha",
-        "ba" | "bashkir" | "bak" => "ba",
-        "jw" | "javanese" => "jw",
-        "su" | "sundanese" | "sun" => "su",
-        "yue" | "cantonese" => "yue",
-        _ => return None,
-    })
 }

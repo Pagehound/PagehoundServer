@@ -144,7 +144,15 @@ pub(super) fn bind() {
                 if let Ok(Some(d)) = form.closest("dialog") {
                     d.unchecked_into::<HtmlDialogElement>().close()
                 }
-                visit(format!("/library?q={query}"), true)
+                let mut url = format!("/library?q={query}");
+                if let Ok(Some(scope)) = form.query_selector("input[name=scope]") {
+                    let value = scope.unchecked_into::<HtmlInputElement>().value();
+                    if matches!(value.as_str(), "private" | "shared") {
+                        url.push_str("&scope=");
+                        url.push_str(&value);
+                    }
+                }
+                visit(url, true)
             }
         }
     });

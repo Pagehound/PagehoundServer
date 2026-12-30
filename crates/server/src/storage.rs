@@ -25,7 +25,40 @@ pub fn id() -> String {
 
 #[derive(Clone)]
 pub struct Store(pub PathBuf);
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
+const CORE: &str = include_str!("schema.sql");
+
+fn upgrade(c: &Connection) -> Result<()> {
+    if c.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? != 4 {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? == 4 {
+        ensure!(
+            !tx.prepare(
+                "SELECT 1 FROM libraries WHERE name LIKE '@pagehound/%' OR root LIKE 'private:%'"
+            )?
+            .exists([])?,
+            "reserved private library namespace in use"
+        );
+        let (_, migration) = CORE.split_once("-- Version 5.").expect("v5 migration");
+        let (_, migration) = migration
+            .split_once("BEGIN IMMEDIATE;")
+            .expect("v5 transaction");
+        tx.execute_batch(
+            migration
+                .trim_end()
+                .strip_suffix("COMMIT;")
+                .expect("transaction"),
+        )?;
+        ensure!(
+            !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
+            "invalid migrated references"
+        );
+    }
+    tx.commit()?;
+    Ok(())
+}
 impl Store {
     pub fn new(path: &Path, create: bool) -> Result<Self> {
         if create && !path.exists() {
@@ -53,6 +86,7 @@ impl Store {
         )?;
         c.busy_timeout(Duration::from_secs(4))?;
         c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;")?;
+        upgrade(&c)?;
         ensure!(
             c.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? == SCHEMA_VERSION,
             "unsupported database version"
@@ -64,6 +98,7 @@ impl Store {
     fn install(&self, stage: NamedTempFile) -> Result<()> {
         let c = Connection::open(stage.path())?;
         c.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")?;
+        upgrade(&c)?;
         ensure!(
             c.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? == SCHEMA_VERSION,
             "unsupported backup"
@@ -98,7 +133,7 @@ impl Store {
         }
         stage.persist_noclobber(self.path())?;
         for dir in uploads {
-            let _ = dir.keep();
+            let _ = fs::remove_file(dir.keep().join(".pending"));
         }
         File::open(&self.0)?.sync_all()?;
         Ok(())
@@ -106,14 +141,16 @@ impl Store {
 
     pub fn init(&self) -> Result<()> {
         let stage = NamedTempFile::new_in(&self.0)?;
-        Connection::open(stage.path())?.execute_batch(include_str!("schema.sql"))?;
+        Connection::open(stage.path())?.execute_batch(CORE)?;
         self.install(stage)
     }
 
     pub fn library(&self, name: &str, path: &Path) -> Result<()> {
         let root = path.canonicalize()?;
         ensure!(
-            root.is_dir() && !name.trim().is_empty(),
+            root.is_dir()
+                && !name.trim().is_empty()
+                && !name.to_ascii_lowercase().starts_with("@pagehound/"),
             "invalid media folder or library name"
         );
         ensure!(
@@ -123,7 +160,7 @@ impl Store {
         let mut c = self.connect()?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         {
-            let mut q = tx.prepare("SELECT root FROM libraries")?;
+            let mut q = tx.prepare("SELECT root FROM shared_libraries")?;
             for existing in q.query_map([], |r| r.get::<_, String>(0))? {
                 let other = PathBuf::from(existing?);
                 ensure!(
@@ -148,8 +185,8 @@ impl Store {
         download: bool,
     ) -> Result<()> {
         ensure!(
-            !libraries.is_empty() && !name.trim().is_empty() && name.len() <= 120,
-            "specify a username and at least one library"
+            !name.trim().is_empty() && name.len() <= 120,
+            "specify a username"
         );
         ensure!(
             (12..=1024).contains(&password.len()),
@@ -166,7 +203,7 @@ impl Store {
         for library in libraries {
             ensure!(
                 tx.execute(
-                    "INSERT INTO grants SELECT ?,id FROM libraries WHERE name=?",
+                    "INSERT INTO grants SELECT ?,id FROM libraries WHERE name=? AND id NOT IN (SELECT library FROM private_libraries)",
                     params![user, library]
                 )? == 1,
                 "unknown library"
@@ -317,6 +354,7 @@ impl Store {
         let temp = NamedTempFile::new_in(&self.0)?;
         {
             let mut out = Connection::open(temp.path())?;
+            let _pin = uploads::pin(self)?;
             Backup::new(&src, &mut out)?.run_to_completion(128, Duration::from_millis(10), None)?;
             self.pack_editions(&out)?;
             uploads::pack(self, &out)?;

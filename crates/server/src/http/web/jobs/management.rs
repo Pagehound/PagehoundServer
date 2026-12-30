@@ -45,7 +45,7 @@ fn conversion(c: &Connection, u: &User, f: &manage::Command) -> Reply {
     // Starting a new job invalidates the form even after that job finishes.
     let latest: Option<String> = c
         .query_row(
-            "SELECT id FROM work WHERE item=? AND kind!='align' ORDER BY rowid DESC LIMIT 1",
+            "SELECT id FROM current_work WHERE item=? AND kind!='align' ORDER BY rowid DESC LIMIT 1",
             [&b.id],
             |r| r.get(0),
         )
@@ -53,6 +53,7 @@ fn conversion(c: &Connection, u: &User, f: &manage::Command) -> Reply {
     let revision = digest(
         &json!([
             b.id,
+            audience(c, &b)?,
             crate::catalog::recording(&b.tracks),
             b.title,
             b.author,
@@ -83,6 +84,7 @@ fn conversion(c: &Connection, u: &User, f: &manage::Command) -> Reply {
             u,
             CommandForm {
                 op: "start".into(),
+                audience: audience(c, &b)?,
                 item: b.id,
                 kind: kind.into(),
                 bitrate: f.get("bitrate").to_owned(),
@@ -124,7 +126,7 @@ fn conversion(c: &Connection, u: &User, f: &manage::Command) -> Reply {
     // Activity shows only the latest 80 jobs across all books. Retained
     // editions remain downloadable from this book regardless of their age.
     let mut st = c.prepare(
-        "SELECT id,item,ebook,kind,bitrate,channels,state,updated,claim,expires FROM work WHERE item=? AND state='ready'
+        "SELECT id,item,ebook,kind,bitrate,channels,state,updated,claim,expires FROM current_work WHERE item=? AND state='ready'
          AND kind IN ('m4b','mp3','opus') AND ebook IS NULL AND (expires IS NULL OR expires>?)
          ORDER BY updated DESC,rowid DESC",
     )?;
@@ -159,6 +161,14 @@ fn audio_label(r: &rusqlite::Row<'_>, kind: &str) -> Api<String> {
 // pause, retry, cancellation or replacement invalidates the previous form.
 fn job_revision(r: &rusqlite::Row<'_>) -> Api<String> {
     let state = r.get::<_, String>("state")?;
+    let audiences = if r.get::<_, String>("kind")? == "align" {
+        Some([
+            r.get::<_, i64>("audio_revision")?,
+            r.get::<_, i64>("ebook_revision")?,
+        ])
+    } else {
+        None
+    };
     let stamp = if state == "running" {
         0
     } else {
@@ -171,6 +181,7 @@ fn job_revision(r: &rusqlite::Row<'_>) -> Api<String> {
             r.get::<_, String>("kind")?,
             r.get::<_, Option<String>>("ebook")?,
             state,
+            audiences,
             stamp,
             r.get::<_, String>("claim")?,
             r.get::<_, Option<i64>>("expires")?
@@ -232,7 +243,7 @@ fn list(c: &Connection, u: &User) -> Reply {
             );
         }
         let mut actions = vec![];
-        if can_manage {
+        if can_manage || (analysis && r.get::<_, String>("owner")? == u.id) {
             let values = json!({"job":key,"revision":job_revision(r)?});
             let mut action = |id: &str, label: &str, message: &str| {
                 actions.push(
@@ -241,7 +252,16 @@ fn list(c: &Connection, u: &User) -> Reply {
                 );
             };
             match state {
-                "queued" | "running" => action("pause", "Pause", "Pause this job for everyone?"),
+                _ if !can_manage => {}
+                "queued" | "running" => action(
+                    "pause",
+                    "Pause",
+                    if analysis {
+                        "Pause this analysis?"
+                    } else {
+                        "Pause this conversion for everyone?"
+                    },
+                ),
                 "paused" => action(
                     "resume",
                     "Resume",
@@ -260,7 +280,11 @@ fn list(c: &Connection, u: &User) -> Reply {
                 action(
                     "cancel",
                     "Cancel job",
-                    "Stop this job for everyone? Original files and saved places will stay in place.",
+                    if analysis {
+                        "Cancel this analysis? Your saved places won’t change."
+                    } else {
+                        "Stop this conversion for everyone? Original files and saved places will stay in place."
+                    },
                 );
             }
         }
@@ -309,8 +333,8 @@ fn control(c: &Connection, u: &User, f: &manage::Command) -> Reply {
     if analysis {
         // A previous failed run must not supersede a newer analysis of the pair.
         let latest:String=c.query_row(
-            "SELECT id FROM work WHERE item=? AND ebook=? AND kind='align' ORDER BY updated DESC,rowid DESC LIMIT 1",
-            params![item,r.get::<_,String>("ebook")?], |r|r.get(0)
+            "SELECT id FROM reader_analysis WHERE user=? AND item=? AND ebook=? ORDER BY updated DESC,rowid DESC LIMIT 1",
+            params![u.id,item,r.get::<_,String>("ebook")?], |r|r.get(0)
         )?;
         if key != latest {
             return Err(CONFLICT);

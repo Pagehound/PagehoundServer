@@ -155,7 +155,7 @@ impl Store {
         let tx = dest.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("http/catalog.sql"))?;
         let lib: String =
-            tx.query_row("SELECT id FROM libraries WHERE name=?", [library], |r| {
+            tx.query_row("SELECT id FROM libraries WHERE name=? AND id NOT IN (SELECT library FROM private_libraries)", [library], |r| {
                 r.get(0)
             })?;
         for (name, bio, image, asin) in profiles {

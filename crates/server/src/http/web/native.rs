@@ -24,6 +24,7 @@ pub(in crate::http) fn routes() -> Router<App> {
         .route("/v1/activity", get(catalog::activity))
         .route("/v1/bookmarks", get(catalog::bookmarks))
         .route("/v1/session", post(session))
+        .route("/v1/session/capabilities", post(negotiate))
         .route("/v1/session/activity", post(sessions::activity))
         .route("/v1/activate", post(activate))
         .route("/v1/refresh", post(rotate))
@@ -46,7 +47,20 @@ pub(in crate::http) fn routes() -> Router<App> {
 
 pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !tx
+        .prepare("SELECT 1 FROM pragma_table_info('analysis_demand') WHERE name='legacy'")?
+        .exists([])?
+    {
+        // Early v5 demands predate the map audience flag. Only a server
+        // that never activated private libraries can assume shared handles.
+        tx.execute_batch(
+            "ALTER TABLE analysis_demand ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0;
+            UPDATE analysis_demand SET legacy=1 WHERE (SELECT enabled FROM library_policy)=0;",
+        )?;
+    }
     tx.execute_batch(include_str!("native/schema.sql"))?;
+    sharing::init(&tx)?;
+    uploads::init(&tx)?;
     // Retry missing profiles once after the cover and charset fixes, including
     // upgrades from the charset-only build. Preserve pending offline retries.
     if !tx.table_exists(None, "native_profile_retry")? {
@@ -108,7 +122,6 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
         ("native_way_back", "previous", "$.user", "$.item"),
         ("native_migration", "migration", "$.user", "$.ebook|$.audio"),
         ("native_held", "held", "$.user", "$.item"),
-        ("pairs", "pair", "''", "$.ebook|$.audio"),
         ("work", "analysis", "''", "$.item|$.ebook"),
         ("native_text", "profile", "''", "$.item"),
         ("metadata", "metadata", "''", "$.item"),
@@ -133,10 +146,16 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
         ("portrait_edits", "reset", "''", "''"),
         ("managers", "reset", "$.user", "''"),
         ("user_permissions", "reset", "$.user", "''"),
+        ("library_policy", "reset", "''", "''"),
+        ("library_limits", "reset", "$.user", "''"),
+        ("library_permissions", "reset", "$.user", "''"),
         ("server_options", "reset", "''", "''"),
     ] {
         for (op, row) in [("INSERT", "NEW"), ("DELETE", "OLD"), ("UPDATE", "NEW")] {
             let user = user.replace('$', row);
+            // Replace v4 global clocks. Each reader gets a change only for
+            // resources that belong to their authorized catalog.
+            tx.execute_batch(&format!("DROP TRIGGER IF EXISTS native_{table}_{op}"))?;
             let mut body = String::new();
             for key in keys.split('|') {
                 let key = key.replace('$', row);
@@ -147,7 +166,17 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
                 } else {
                     "1"
                 };
-                body+=&format!("INSERT INTO native_versions SELECT '{kind}',{user},{key},1,seq FROM native_identity WHERE {key} IS NOT NULL AND {user} IS NOT NULL
+                let audience=match table {
+                    "work" if op=="UPDATE"=> "SELECT user FROM reader_analysis WHERE id=NEW.id UNION
+                        SELECT j.user FROM joined_books j JOIN effective_permissions p ON p.id=j.user AND p.analyze
+                        WHERE OLD.state='requested' AND j.ebook=OLD.ebook AND j.audio=OLD.item
+                        AND NOT EXISTS(SELECT 1 FROM items i JOIN private_libraries pr USING(library) WHERE i.id IN (j.ebook,j.audio))".to_owned(),
+                    "work"=>format!("SELECT user FROM reader_analysis WHERE id={row}.id"),
+                    "items"|"profiles"|"portrait_edits"=>format!("SELECT user FROM library_access WHERE library={row}.library"),
+                    "metadata"|"native_text"|"edition_aliases"=>format!("SELECT g.user FROM library_access g JOIN items i USING(library) WHERE i.id={key}"),
+                    _=>format!("SELECT {user} AS user")
+                };
+                body+=&format!("INSERT INTO native_versions SELECT '{kind}',aud.user,{key},1,seq FROM native_identity,({audience}) aud WHERE {key} IS NOT NULL AND aud.user IS NOT NULL
                  ON CONFLICT(kind,user,item) DO UPDATE SET seq=excluded.seq,rev=rev+{increment};");
             }
             let condition = match (table, op) {
@@ -160,12 +189,28 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
                 ("preferences", "UPDATE") => "WHEN NEW.follow<>OLD.follow",
                 _ => "",
             };
+            let timing = if table == "work" && op == "DELETE" {
+                "BEFORE"
+            } else {
+                "AFTER"
+            };
             tx.execute_batch(&format!(
-                "CREATE TRIGGER IF NOT EXISTS native_{table}_{op} AFTER {op} ON {table} {condition}
+                "CREATE TRIGGER IF NOT EXISTS native_{table}_{op} {timing} {op} ON {table} {condition}
                 BEGIN UPDATE native_identity SET seq=seq+1;{body} END;"
             ))?;
         }
     }
+    tx.execute_batch("CREATE TRIGGER IF NOT EXISTS native_move_reset AFTER UPDATE OF library ON items
+        WHEN OLD.library<>NEW.library BEGIN
+        UPDATE native_identity SET seq=seq+1;
+        INSERT INTO native_versions SELECT 'reset',g.user,'',1,n.seq FROM native_identity n,library_access g
+        WHERE g.library IN(OLD.library,NEW.library)
+        ON CONFLICT(kind,user,item) DO UPDATE SET seq=excluded.seq,rev=rev+1;
+        END;
+        INSERT OR IGNORE INTO native_versions
+        SELECT 'analysis',g.user,v.item,v.rev,v.seq FROM native_versions v JOIN items i ON i.id=v.item
+        JOIN library_access g USING(library) WHERE v.kind='analysis' AND v.user='';
+        DELETE FROM native_versions WHERE kind='analysis' AND user='';")?;
     tx.commit()
 }
 
@@ -188,6 +233,11 @@ pub(super) fn finish_revision(c: &Connection, u: &User) -> Api<i64> {
 fn account_info(c: &Connection, u: &User) -> Api<Value> {
     let p = rights(c, u)?;
     let mut v = identity(c)?;
+    let capable = libraries::capable(c, u)?;
+    v["privateLibrariesV1"] = json!(capable);
+    if capable {
+        v["uploadOptions"] = libraries::options(c, u)?;
+    }
     v["userId"] = json!(u.id);
     v["username"] = json!(u.name);
     v["download"] = json!(u.download);
@@ -196,7 +246,13 @@ fn account_info(c: &Connection, u: &User) -> Api<Value> {
     v["metadata"] = json!(p.metadata);
     v["admin"] = json!(admin(u));
     v["invite"] = json!(p.invite);
-    v["upload"] = json!(p.upload);
+    v["upload"] = json!(if capable {
+        v["uploadOptions"]["destinations"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+    } else {
+        p.upload && !libraries::activated(c)?
+    });
     v["install"] = json!(p.install);
     v["convert"] = json!(p.convert);
     v["bookmarkNotes"] = json!(true);
@@ -209,24 +265,39 @@ fn account_info(c: &Connection, u: &User) -> Api<Value> {
     );
     v["finishRevision"] = json!(rev(c, "finish", &u.id, "")?);
     let mut q = c.prepare(
-        "SELECT id,name FROM libraries JOIN grants ON library=id WHERE user=? ORDER BY id",
+        "SELECT l.id,coalesce(s.name,'Private'),s.id IS NULL FROM libraries l JOIN library_access g ON g.library=l.id
+         LEFT JOIN shared_libraries s ON s.id=l.id WHERE g.user=? ORDER BY l.id",
     )?;
     let libs = q
         .query_map([&u.id], |r| {
-            Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?}))
+            let mut lib = json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?});
+            if capable {
+                lib["visibility"] = json!(if r.get::<_, bool>(2)? {
+                    "private"
+                } else {
+                    "shared"
+                });
+            }
+            Ok(lib)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     v["libraries"] = json!(libs);
     Ok(v)
 }
 async fn info(State(s): State<App>) -> Reply {
-    s.run(|c| identity(c).map(Json)).await
+    s.run(|c| {
+        let mut v = identity(c)?;
+        v["privateLibrariesV1"] = json!(true);
+        Ok(Json(v))
+    })
+    .await
 }
 async fn profile(State(s): State<App>, h: HeaderMap) -> Reply {
     preview_request(&s, &h, false, |c, u| account_info(c, u).map(Json)).await
 }
 fn tokens(c: &Connection, login: &str) -> Reply {
     let (u, access, refresh) = issue_tokens(c, login)?;
+    libraries::restrict(c, &u, false)?;
     let mut v = account_info(c, &u)?;
     v["accessToken"] = json!(access);
     v["refreshToken"] = json!(refresh);
@@ -257,6 +328,7 @@ async fn preview_request(
             .optional()?
             .unwrap_or(token);
         let user = authenticate(&tx, &access)?;
+        libraries::restrict(&tx, &user, false)?;
         let reply = work(&tx, &user)?;
         tx.commit()?;
         Ok(reply)
@@ -269,6 +341,29 @@ struct SignIn {
     credentials: Credentials,
     #[serde(default)]
     preview: bool,
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+#[derive(Deserialize)]
+struct Capabilities {
+    capabilities: Vec<String>,
+}
+
+async fn negotiate(State(s): State<App>, h: HeaderMap, Json(body): Json<Capabilities>) -> Reply {
+    if !body.capabilities.iter().any(|x| x == "privateLibrariesV1") {
+        return Err(BAD);
+    }
+    preview_request(&s,&h,true,|c,u|{
+        if !tools::eligible(c,u)? && !c.prepare("SELECT 1 FROM native_preview WHERE login=?")?.exists([&u.login])? {
+            return Err(FORBIDDEN);
+        }
+        if c.execute("INSERT OR IGNORE INTO private_sessions VALUES(?)",[&u.login])?!=0 {
+            c.execute("DELETE FROM native_tools WHERE parent=?",[&u.login])?;
+            c.execute_batch("DROP VIEW IF EXISTS temp.book_genres; DROP VIEW IF EXISTS temp.reader_works; DROP VIEW IF EXISTS temp.joined_books;
+                DROP VIEW IF EXISTS temp.library_access; DROP TABLE IF EXISTS temp.legacy_scope;")?;
+        }
+        account_info(c,u).map(Json)
+    }).await
 }
 async fn activate(State(s): State<App>, h: HeaderMap) -> Reply {
     preview_request(&s, &h, true, |c, u| {
@@ -289,6 +384,9 @@ async fn session(State(s): State<App>, h: HeaderMap, Json(f): Json<SignIn>) -> R
         return Err(DENIED);
     }
     open_login(s, f.credentials, move |c, login| {
+        if f.capabilities.iter().any(|x| x == "privateLibrariesV1") {
+            c.execute("INSERT INTO private_sessions VALUES(?)", [login])?;
+        }
         if !f.preview {
             c.execute("INSERT INTO native_devices VALUES(?)", [login])?;
             return tokens(c, login);
@@ -303,6 +401,7 @@ async fn session(State(s): State<App>, h: HeaderMap, Json(f): Json<SignIn>) -> R
             "INSERT INTO native_preview VALUES(?,?)",
             params![login, digest(&token)],
         )?;
+        libraries::restrict(c, &u, false)?;
         let mut v = account_info(c, &u)?;
         v["accessToken"] = json!(token);
         v["refreshToken"] = Value::Null;
@@ -369,7 +468,7 @@ async fn original(
 async fn art(State(s): State<App>, h: HeaderMap, Path(key): Path<String>) -> Api<Response> {
     let _slot = s.image_slot().await?;
     let b = s
-        .request(&h, false, move |c, u| book(c, &u.id, &key))
+        .request(&h, false, move |c, u| media::cover_request(c, u, &key))
         .await?;
     media::render_cover(&s, b).await
 }

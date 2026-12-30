@@ -183,7 +183,7 @@ fn apply(c: &Connection, u: &User, v: &Local) -> Api<bool> {
 }
 
 pub(super) async fn single(State(s): State<App>, h: HeaderMap, Json(v): Json<Local>) -> Reply {
-    let applied = s.request(&h, true, move |c, u| apply(c, u, &v)).await?;
+    let applied = s.listener(&h, true, move |c, u| apply(c, u, &v)).await?;
     if !applied {
         return Err(Error(Code::CONFLICT));
     }
@@ -205,7 +205,7 @@ pub(super) async fn batch(State(s): State<App>, h: HeaderMap, Json(data): Json<B
         }
     }
     queue.sort_by_key(|(_, v)| v.updated_at);
-    s.request(&h, true, move |c, u| {
+    s.listener(&h, true, move |c, u| {
         if !u.download {
             return Err(Error(Code::FORBIDDEN));
         }

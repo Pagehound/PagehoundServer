@@ -48,6 +48,7 @@ pub(super) fn convert(c: &Connection, u: &User, b: &Book, key: &str, q: &Options
         }
         form method="post" action="/web/work"{
             (field("csrf",key))(field("item",&b.id))(field("op","start"))(field("kind",format))
+            (field("audience",&jobs::audience(c,b)?))
             details{summary{"Audio settings"}
                 div.fields{label{"Bitrate" select #kbps name="bitrate"{@for (rate,label) in jobs::BITRATES{option selected[*rate==kbps] value=(rate){(label)}}}}
                 label{"Channels" select #channels name="channels"{option value="2"{"Stereo"}option value="1"{"Mono"}}}}
@@ -122,21 +123,24 @@ fn completion(b: &Book, cursor: i64, pct: i64) -> f64 {
     }
     pct as f64
 }
-fn again(key: &str, audio: &str, ebook: &str, manage: bool) -> Markup {
+fn again(key: &str, audio: &str, ebook: &str, audience: &str, manage: bool) -> Markup {
     html! {details.again{
         summary{(if manage{"Analyze again"}else{"Request reanalysis"})}
         p{"Pagehound will match this pair again from the beginning. Existing matches stay available until the new analysis succeeds. Your places and bookmarks are kept."}
         form method="post" action="/web/work"{
-            (field("csrf",key))(field("op","start"))(field("kind","align"))(field("item",audio))(field("key",ebook))
+            (field("csrf",key))(field("op","start"))(field("kind","align"))(field("item",audio))(field("key",ebook))(field("audience",audience))
             button.primary{(if manage{"Start new analysis"}else{"Send request"})}
         }
     }}
 }
 pub(super) fn status(c: &Connection, u: &User, b: &Book, key: &str, q: &Options) -> Api<Markup> {
-    let row = c.query_row("SELECT id,state,progress,cursor,note FROM work WHERE item=? AND ebook=? AND kind='align' ORDER BY updated DESC,rowid DESC LIMIT 1",params![b.id,q.job],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?))).optional()?;
-    let ready = c
-        .prepare("SELECT 1 FROM work WHERE item=? AND ebook=? AND kind='align' AND state='ready'")?
-        .exists(params![b.id, q.job])?;
+    let row = c.query_row("SELECT id,state,progress,cursor,note FROM reader_analysis WHERE user=? AND item=? AND ebook=? ORDER BY updated DESC,rowid DESC LIMIT 1",params![u.id,b.id,q.job],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?))).optional()?;
+    let ebook = other(c, u, b)?.filter(|e| e.id == q.job).ok_or(CONFLICT)?;
+    let choice = editions::choice(c, u, b, &ebook)?;
+    let ready = jobs::map_id(c, u, &ebook, b)?.is_some();
+    let analyze = rights(c, u)?.analyze;
+    let request =
+        analyze || (!libraries::private(c, &b.library)? && !libraries::private(c, &ebook.library)?);
     Ok(html! {
         div.row.pane-title{
             h2.grow{"Read Along"}
@@ -155,16 +159,23 @@ pub(super) fn status(c: &Connection, u: &User, b: &Book, key: &str, q: &Options)
             @else if state=="mismatch"{p{"These editions don’t match closely enough. You can still read and listen separately."}}
             @if state=="failed" && rights(c,u)?.analyze {
                 form method="post" action="/web/work"{
-                    (field("csrf",key))(field("item",&b.id))(field("key",id))
+                    (field("csrf",key))(field("item",&b.id))(field("key",id))(field("audience",&choice))
                     button.primary name="op" value="resume"{"Retry"}
                 }
-            }@else if matches!(state.as_str(),"ready"|"failed"|"mismatch"|"canceled"){
-                (again(key,&b.id,&q.job,rights(c,u)?.analyze))
+            }@else if request && matches!(state.as_str(),"ready"|"failed"|"mismatch"|"canceled"){
+                (again(key,&b.id,&q.job,&choice,rights(c,u)?.analyze))
             }
+        }@else if ready {
+            p{"Read Along is ready."}
+            @if request {(again(key,&b.id,&q.job,&choice,analyze))}
+        }@else if !request {
+            @if cfg!(feature="speech") && setting(c,"auto","no")?=="yes" {
+                p{"Pagehound will check these editions automatically."}
+            } @else {p{"You need analysis permission to match private editions."}}
         }@else{
             p{"Match the narration to the text to switch at the same passage."}
             form method="post" action="/web/work"{
-                (field("csrf",key))(field("op","start"))(field("kind","align"))(field("item",&b.id))(field("key",&q.job))
+                (field("csrf",key))(field("op","start"))(field("kind","align"))(field("item",&b.id))(field("key",&q.job))(field("audience",&choice))
                 button{(if rights(c,u)?.analyze{"Analyze editions"}else{"Request analysis"})}
             }
         }
@@ -186,7 +197,7 @@ pub(super) fn label<'a>(state: &'a str, kind: &str) -> &'a str {
     }
 }
 pub(super) fn editions(c: &Connection, u: &User, b: &Book, key: &str) -> Api<Markup> {
-    let mut st=c.prepare("SELECT id,bitrate FROM work WHERE kind='m4b' AND state='ready' AND item=? ORDER BY updated DESC")?;
+    let mut st=c.prepare("SELECT id,bitrate FROM current_work WHERE kind='m4b' AND state='ready' AND item=? ORDER BY updated DESC")?;
     Ok(html! {
         @for row in st.query_map([&b.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?{
             @let (id,kbps)=row?;
@@ -206,11 +217,14 @@ pub(super) fn editions(c: &Connection, u: &User, b: &Book, key: &str) -> Api<Mar
 // Browser and app must agree on visible jobs, including which pair is current.
 pub(super) fn visible_jobs(c: &Connection) -> Api<rusqlite::Statement<'_>> {
     Ok(c.prepare("SELECT w.id,w.item,w.kind,w.state,w.progress,w.note,w.processor,w.seconds,w.bitrate,w.ebook,w.cursor,w.expires,w.updated,w.claim,w.channels,
-      substr(i.title,1,240) AS title
-      FROM work w JOIN editions i ON i.id=w.item JOIN grants g ON g.library=i.library AND g.user=?1 WHERE i.active=1
-      AND (w.ebook IS NULL OR EXISTS(SELECT 1 FROM joined_books j WHERE j.user=?1 AND j.audio=w.item AND j.ebook=w.ebook))
+      substr(i.title,1,240) AS title,w.owner AS owner,
+      coalesce((SELECT revision FROM managed_editions WHERE item=w.item),0) AS audio_revision,
+      coalesce((SELECT revision FROM managed_editions WHERE item=w.ebook),0) AS ebook_revision
+      FROM current_work w JOIN editions i ON i.id=w.item JOIN library_access g ON g.library=i.library AND g.user=?1 WHERE i.active=1
+      AND (w.kind!='align' OR (EXISTS(SELECT 1 FROM joined_books j WHERE j.user=?1 AND j.audio=w.item AND j.ebook=w.ebook)
+        AND EXISTS(SELECT 1 FROM reader_analysis v WHERE v.id=w.id AND v.user=?1)))
       AND (?2='' OR w.id=?2)
-      AND (?2!='' OR w.kind!='align' OR w.id=(SELECT x.id FROM work x WHERE x.item=w.item AND x.ebook=w.ebook AND x.kind='align' ORDER BY x.updated DESC,x.rowid DESC LIMIT 1))
+      AND (?2!='' OR w.kind!='align' OR w.id=(SELECT x.id FROM reader_analysis x WHERE x.item=w.item AND x.ebook=w.ebook AND x.user=?1 ORDER BY x.updated DESC,x.rowid DESC LIMIT 1))
       AND (w.kind IN ('align','m4b') OR ?3) ORDER BY w.state IN ('running','requested','queued','paused') DESC,w.updated DESC LIMIT 80")?)
 }
 pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
@@ -238,6 +252,18 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
             Some(book(c, &u.id, &s(9)?)?)
         } else {
             None
+        };
+        let choice = mate
+            .as_ref()
+            .filter(|_| detail)
+            .map(|e| editions::choice(c, u, &b, e))
+            .transpose()?
+            .unwrap_or_default();
+        let own = analysis && s(16)? == u.id;
+        let can_request = if let Some(e) = &mate {
+            manage || (!libraries::private(c, &b.library)? && !libraries::private(c, &e.library)?)
+        } else {
+            false
         };
         let cursor = r.get::<_, i64>(10)?;
         let stored_note = s(5)?;
@@ -303,16 +329,17 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                     @if !detail{a.job-link href=(format!("/activity?job={id}")){"View details"}}
                     }
                     @if detail{
-                        @if analysis && !active && !(manage && state=="failed") && !c.prepare("SELECT 1 FROM work WHERE item=? AND kind='align' AND state IN ('running','queued','paused','requested','stopping')")?.exists([&b.id])?{
-                            (again(key,&b.id,&s(9)?,manage))
+                        @if can_request && !active && !(manage && state=="failed") && !c.prepare("SELECT 1 FROM reader_analysis WHERE user=? AND item=? AND ebook=? AND state IN ('running','queued','paused','requested','stopping')")?.exists(params![u.id,b.id,s(9)?])?{
+                            (again(key,&b.id,&s(9)?,&choice,manage))
                         }
-                        @if manage && (analysis||u.download) && (active || state=="failed"){
+                        @if (manage && (analysis||u.download) && (active || state=="failed")) || (own && active){
                             form.row.job-actions method="post" action="/web/work"{
                                 (field("csrf",key))(field("item",&item))(field("key",&id))
-                                @if matches!(state.as_str(),"paused"|"requested"|"failed"){
+                                @if analysis{(field("audience",&choice))}
+                                @if manage && matches!(state.as_str(),"paused"|"requested"|"failed"){
                                     button.primary name="op" value="resume"{(match state.as_str(){"requested"=>"Approve","failed"=>"Retry",_=>"Resume"})}
-                                }@else{button.primary name="op" value="pause"{svg width="14" height="16" aria-hidden="true" fill="currentColor"{path d="M2 1h3v14H2zM9 1h3v14H9z"{}}"Pause"}}
-                                @if active{details{summary{(if analysis{"Cancel analysis"}else{"Cancel conversion"})}p{"This stops the job for everyone. Original files and saved places are unchanged."}button name="op" value="cancel"{"Confirm cancellation"}}}
+                                }@else if manage {button.primary name="op" value="pause"{svg width="14" height="16" aria-hidden="true" fill="currentColor"{path d="M2 1h3v14H2zM9 1h3v14H9z"{}}"Pause"}}
+                                @if active{details{summary{(if analysis{"Cancel analysis"}else{"Cancel conversion"})}p{(if analysis{"Cancel this analysis? Your saved places won’t change."}else{"This stops the conversion for everyone. Original files and saved places are unchanged."})}button name="op" value="cancel"{"Confirm cancellation"}}}
                             }
                             @if !analysis && active{small{"Resuming a conversion restarts the encoder."}}
                         }

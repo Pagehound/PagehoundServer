@@ -192,7 +192,7 @@ pub(super) async fn change(
                         ratings::save(c,u,&b,stars)?;
                         if inline {return Ok("rated".into())}
                     }
-                    "join"|"split"=> join(c,u,&b,&a.key,a.op=="split")?,
+                    "join"|"split"=> editions::web_join(c,u,&b,&a.key,a.op=="split")?,
                     "add" | "remove" => {
                         if !c.query_row(
                             "SELECT EXISTS(SELECT 1 FROM collections WHERE id=? AND user=?)",

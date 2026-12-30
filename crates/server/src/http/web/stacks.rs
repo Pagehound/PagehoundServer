@@ -31,7 +31,7 @@ fn stacks(c: &Connection, u: &User, directory: Directory) -> Api<Vec<Stack>> {
         }
         Directory::Collections => {
             "SELECT s.id,s.name,0,i.id,m.rank FROM shelves s
-             JOIN grants g ON g.library=s.library AND g.user=?1
+             JOIN library_access g ON g.library=s.library AND g.user=?1
              LEFT JOIN shelf_books m ON m.shelf=s.id
              LEFT JOIN visible i ON i.id=m.item AND i.library=s.library
              UNION ALL
@@ -41,9 +41,9 @@ fn stacks(c: &Connection, u: &User, directory: Directory) -> Api<Vec<Stack>> {
         }
     };
     let mut query=c.prepare(&format!("WITH visible AS MATERIALIZED (
-        SELECT i.id,i.title,i.author,i.kind,i.library,i.data,coalesce(j.ebook,i.id) AS work
-        FROM editions i JOIN grants g ON g.library=i.library AND g.user=?1
-        LEFT JOIN joined_books j ON j.user=?1 AND i.id=j.audio
+        SELECT i.id,i.title,i.author,i.kind,i.library,i.data,rw.work AS work
+        FROM editions i JOIN library_access g ON g.library=i.library AND g.user=?1
+        JOIN reader_works rw ON rw.user=?1 AND rw.item=i.id
         WHERE i.active=1
     ), members(gid,name,personal,item,seq) AS ({source}), distinct_books AS (
         SELECT m.*,i.title,i.author,i.kind,
@@ -81,7 +81,13 @@ fn stacks(c: &Connection, u: &User, directory: Directory) -> Api<Vec<Stack>> {
     Ok(groups)
 }
 
-pub(super) fn index(c: &Connection, u: &User, key: &str, directory: Directory) -> Api<Markup> {
+pub(super) fn index(
+    c: &Connection,
+    u: &User,
+    key: &str,
+    directory: Directory,
+    scope: &str,
+) -> Api<Markup> {
     let groups = stacks(c, u, directory)?;
     let (filter, empty) = match directory {
         Directory::Series => ("series", "Books with series information will appear here."),
@@ -95,6 +101,7 @@ pub(super) fn index(c: &Connection, u: &User, key: &str, directory: Directory) -
         @if directory==Directory::Collections{
             div.shelftop{
                 h1.grow{"Collections"}
+                (view::scope_filter("/collections",&Options{scope:scope.into(),..Default::default()},libraries::activated(c)? && libraries::capable(c,u)?))
                 details{
                     summary.primary{"＋ New collection"}
                     form.row method="post" action="/web/change"{
@@ -111,7 +118,7 @@ pub(super) fn index(c: &Connection, u: &User, key: &str, directory: Directory) -
         div.stacks{
             @for g in groups{
                 article.group{
-                    a href=(format!("/library?{filter}={}",enc(&g.id))){
+                    a href=(view::scoped(&format!("/library?{filter}={}",enc(&g.id)),scope)){
                         div.pile data-size=(g.art.len()) aria-hidden="true"{
                             @if g.art.is_empty(){
                                 svg width="64" height="64" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1" fill="none" stroke-linejoin="round"{

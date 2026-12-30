@@ -454,6 +454,16 @@ progress::-moz-progress-bar{background:var(--link)}
 .edition{gap:1rem;color:var(--text);font-weight:500;margin:0;max-width:59%}
 .edition .jacket{flex-shrink:0}
 .edition small{display:block;margin-top:.25rem}
+.edition .audience{display:flex;align-items:center;gap:.35rem;color:var(--link)}
+.edition .audience svg{flex:none}
+.sharing-review #impact{max-width:56ch;margin:1.5rem 0 1rem;color:var(--hint);overflow-wrap:anywhere}
+.sharing-review .actions{gap:1rem;flex-wrap:wrap}
+.sharing-review .line small{display:block;margin-top:.2rem}
+.sharing-review .line{gap:1rem;align-items:flex-start;flex-wrap:wrap}
+.sharing-review .line .edition{flex:0 0 4.5rem;justify-content:center}
+.sharing-review .line .grow{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}
+.sharing-review h1,.sharing-review .primary{overflow-wrap:anywhere;white-space:normal}
+#upload-list:has(li:only-child){list-style:none;padding:0}
 [data-ready] .editions>details.manage-editions{position:absolute;top:0;right:0;border:0;margin:0;padding:0}
 .panes .meter-label{font-size:1.1rem}
 .panes .meter-label strong{font-weight:550}
@@ -725,3 +735,19 @@ dialog.sheet:has(.member){width:min(36rem,94vw)}
 .rule:not(:has([value="default"]:checked)) :is(.manager-default,.reader-default),
 .member-form:not(:has([name="download"]:checked)) .conversion :is(.manager-default,.reader-default),
 .member-form:has([name="download"]:checked) .download-note{display:none}
+
+#upload-destination{display:grid;gap:.5rem}
+#upload-match{width:min(36rem,94vw);max-width:94vw;max-height:90dvh}
+#upload-match .edition{margin:0}
+#upload-match .jacket{height:6rem}
+#upload-match h2{margin-right:0}
+#book-upload button{overflow-wrap:anywhere}
+@media(max-width:35rem){
+  #book-upload .row{display:grid;grid-template-columns:minmax(0,1fr)}
+  #upload-match{padding:min(1rem,5vw)}
+  #upload-match h2{font-size:clamp(1.25rem,10vw,1.95rem);margin-bottom:1rem}
+  #upload-match .jacket{height:min(6rem,26vw)}
+  #upload-match .actions{margin-top:1rem}
+  .book-upload h1{font-size:clamp(1.4rem,12vw,2.25rem)}
+  #upload-match .edition{flex-wrap:wrap}
+}

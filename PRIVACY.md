@@ -10,7 +10,13 @@ Your account includes your username, a password hash, permissions, library acces
 
 To resume across devices, Pagehound stores reading and listening positions, completion dates, activity timestamps, playback and download records, and records of offline updates. It also stores your bookmarks and notes, ratings, personal collections and preferences such as your theme. Saved places and bookmarks can include short excerpts so a connected app can find the same passage. These records belong to your account. Anyone with access to the server’s database or backups may be able to read them.
 
-Pagehound indexes the books and recordings in the folders your operator selects. It stores file paths, identifiers, metadata and artwork. Uploads, accepted conversions and changes to shared book information can be visible to other people with access to that library. People who manage the library can see and control processing jobs.
+Pagehound indexes the books and recordings in the folders your operator selects. It stores file paths, identifiers, metadata and artwork. Uploads, accepted conversions and changes to shared book information can be visible to other people with access to that library. Library managers can see and control jobs for eligible shared books.
+
+## Private and shared editions
+
+Where enabled, a private upload is visible through Pagehound only to its owner. Your administrator can see storage totals and set limits. The operator can access the underlying files and backups. Pagehound records who contributed a managed upload, its destination, file hashes, size, sharing decisions and confirmation receipts. These records help the server enforce access, recover an interrupted request and reuse identical bytes. Another person's private copy does not appear as a match.
+
+Sharing makes the reviewed editions available to current and future members of the destination library. Downloads can include embedded artwork and metadata from the original files. Personal bookmarks, ratings, history and private catalog edits stay with your account. Pairing a private book with a shared recording keeps the book and its Read Along activity private. An existing timing result may be reused for identical content.
 
 ## In your browser and apps
 
@@ -33,6 +39,8 @@ These services and their download hosts see the server’s IP address. If you op
 ## Your choices and deletion
 
 You can remove bookmarks and clear ratings on a book’s page. In Account, you can sign out other sessions. Regular sessions expire after 90 days of inactivity. Signing out ends a session. Clearing site data removes browser preferences and cookies. Neither action erases your history on the server.
+
+Deleting a private edition or withdrawing a shared upload ends access through the catalog. Saved places and records of earlier actions may remain. Removing the last reference makes a managed file eligible for cleanup after a 24-hour grace period. Another library's reference, a backup or a downloaded copy can outlive that deletion.
 
 Disabling an account blocks access and preserves its saved data. Some records, including offline sync history, persist after sign-out. Temporary conversions and downloads can expire. Library files, saved records and backups can remain until the operator removes them. Ask your operator about deletion, including retention of backups and logs. Remove downloaded copies from each app separately.
 

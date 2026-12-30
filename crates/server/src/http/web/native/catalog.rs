@@ -62,10 +62,10 @@ pub(super) async fn author(State(s): State<App>, h: HeaderMap, Path(id): Path<St
     }).await
 }
 
-pub(super) fn job(c: &Connection, e: &Book, a: &Book) -> Api<Option<Value>> {
-    let rev = rev(c, "analysis", "", &a.id)?;
-    Ok(c.query_row("SELECT id,state,progress,note,cursor FROM work WHERE kind='align' AND item=? AND ebook=? ORDER BY updated DESC,rowid DESC LIMIT 1",
-        params![a.id,e.id],|r| job_data(r,rev)).optional()?)
+pub(super) fn job(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<Option<Value>> {
+    let rev = rev(c, "analysis", &u.id, &a.id)?;
+    Ok(c.query_row("SELECT id,state,progress,note,cursor FROM reader_analysis WHERE user=? AND kind='align' AND item=? AND ebook=? ORDER BY updated DESC,rowid DESC LIMIT 1",
+        params![u.id,a.id,e.id],|r| job_data(r,rev)).optional()?)
 }
 
 fn job_data(r: &rusqlite::Row<'_>, rev: i64) -> rusqlite::Result<Value> {
@@ -79,12 +79,7 @@ fn job_data(r: &rusqlite::Row<'_>, rev: i64) -> rusqlite::Result<Value> {
         "checkpoint":{"cursor":r.get::<_,i64>(4)?,"progress":progress}}),
     )
 }
-pub(in crate::http::web) fn map_id(c: &Connection, e: &Book, a: &Book) -> Api<Option<String>> {
-    Ok(c.query_row("SELECT w.id FROM work w JOIN native_maps m ON w.id=m.job
-        WHERE w.kind='align' AND w.ebook=? AND w.item=? AND w.state='ready' AND m.ebook_generation=? AND m.audio_generation=? AND m.pair=?
-        AND EXISTS(SELECT 1 FROM native_cues WHERE job=w.id) ORDER BY w.updated DESC,w.rowid DESC LIMIT 1",
-        params![e.id,a.id,recording(&e.tracks),recording(&a.tracks),rev(c,"pair","",&e.id)?],|r|r.get(0)).optional()?)
-}
+pub(in crate::http::web) use jobs::map_id;
 pub(super) fn map_and_tie(
     c: &Connection,
     u: &User,
@@ -93,7 +88,7 @@ pub(super) fn map_and_tie(
     mode: &str,
 ) -> Api<(Option<String>, bool)> {
     if u.download
-        && let Some(map) = map_id(c, e, a)?
+        && let Some(map) = map_id(c, u, e, a)?
     {
         let tied = mode != "apart" && !blocked(c, u, e, a)? && positions::tied(c, u, e, a, &map)?;
         return Ok((Some(map), tied));
@@ -203,10 +198,27 @@ fn describe(c: &Connection, u: &User, b: &Book, opening: Option<&Opening>) -> Ap
         "description":b.info["description"].as_str().unwrap_or_default(),"genres":names(&b.info["genres"]),
         "narrators":b.info["narrators"].as_array().cloned().unwrap_or_default(),"metadataRevision":metadata,
         "tracks":tracks,"chapters":chapters,"place":current(c,u,b)?,"held":held,
-        "pair":null,"previous":null,"tied":false,"pairRevision":rev(c,"pair","",&b.id)?,"mapId":null,"analysis":null,
+        "pair":null,"previous":null,"tied":false,"pairRevision":editions::pair_rev(c,&u.id,&b.id)?,"mapId":null,"analysis":null,
         "rating":ratings::get(c,u,b)?.unwrap_or_default(),"ratingRevision":rev(c,"rating",&u.id,&b.id)?,
         "bookmarks":marks(c,u,b,mr)?,"bookmarksRevision":mr,"follow":"ask","followRevision":0
     });
+    if libraries::capable(c, u)? {
+        result["visibility"] = json!(if libraries::private(c, &b.library)? {
+            "private"
+        } else {
+            "shared"
+        });
+        result["libraryId"] = json!(b.library);
+        let revision: i64 = c.query_row(
+            "SELECT coalesce((SELECT revision FROM managed_editions WHERE item=?),0)",
+            [&b.id],
+            |r| r.get(0),
+        )?;
+        result["audienceRevision"] = json!(revision);
+        if libraries::activated(c)? && tools::eligible(c, u)? {
+            result["sharingActions"] = json!(sharing::actions(c, u, &b.id)?);
+        }
+    }
     for field in [
         "subtitle",
         "isbn",
@@ -263,7 +275,7 @@ fn describe(c: &Connection, u: &User, b: &Book, opening: Option<&Opening>) -> Ap
                 .transpose()
                 .map_err(|_| EXPIRED)?
                 .unwrap_or_default(),
-            None => json!(job(c, e, a)?),
+            None => json!(job(c, u, e, a)?),
         };
         let migration = c
             .query_row(
@@ -300,7 +312,7 @@ fn describe(c: &Connection, u: &User, b: &Book, opening: Option<&Opening>) -> Ap
 }
 
 fn collections(c: &Connection, u: &User) -> Api<Vec<Value>> {
-    let mut stmt=c.prepare("SELECT id,name,0 FROM collections WHERE user=?1 UNION ALL SELECT id,name,1 FROM shelves WHERE library IN (SELECT library FROM grants WHERE user=?1) ORDER BY name,id")?;
+    let mut stmt=c.prepare("SELECT id,name,0 FROM collections WHERE user=?1 UNION ALL SELECT id,name,1 FROM shelves WHERE library IN (SELECT library FROM library_access WHERE user=?1) ORDER BY name,id")?;
     let mut out = vec![];
     for row in stmt.query_map([&u.id], |r| {
         Ok((
@@ -312,12 +324,12 @@ fn collections(c: &Connection, u: &User) -> Api<Vec<Value>> {
         let (key, name, shared) = row?;
         let (sql, revision) = if shared {
             (
-                "SELECT item FROM shelf_books WHERE shelf=?1 AND item IN (SELECT id FROM items JOIN grants USING(library) WHERE user=?2 AND active) ORDER BY rank,item",
+                "SELECT item FROM shelf_books WHERE shelf=?1 AND item IN (SELECT id FROM items JOIN library_access USING(library) WHERE user=?2 AND active=1) ORDER BY rank,item",
                 rev(c, "shelf", "", &key)?,
             )
         } else {
             (
-                "SELECT item FROM membership WHERE collection=?1 AND item IN (SELECT id FROM items JOIN grants USING(library) WHERE user=?2 AND active) ORDER BY added,item",
+                "SELECT item FROM membership WHERE collection=?1 AND item IN (SELECT id FROM items JOIN library_access USING(library) WHERE user=?2 AND active=1) ORDER BY added,item",
                 rev(c, "collection", &u.id, &key)?,
             )
         };
@@ -372,16 +384,15 @@ impl Catalogs {
             // Retain only IDs, never the contents of profiles or books.
             unindexed: c
                 .prepare(
-                    "SELECT i.id FROM items i WHERE i.active AND i.kind='epub'
+                    "SELECT i.id FROM items i JOIN library_access g USING(library) WHERE g.user=? AND i.active AND i.kind='epub'
                 AND NOT EXISTS(SELECT 1 FROM native_text t WHERE t.item=i.id)",
                 )?
-                .query_map([], |r| r.get(0))?
+                .query_map([&u.id], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?,
         };
-        let mut clocks = c.prepare(
-            "SELECT item,rev,seq FROM native_versions WHERE user='' AND kind='analysis'",
-        )?;
-        let mut rows = clocks.query([])?;
+        let mut clocks =
+            c.prepare("SELECT item,rev,seq FROM native_versions WHERE user=? AND kind='analysis'")?;
+        let mut rows = clocks.query([&u.id])?;
         while let Some(r) = rows.next()? {
             view.clocks.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
         }
@@ -389,7 +400,7 @@ impl Catalogs {
         // permissions cannot change without expiring the opening.
         let mut stmt = c.prepare(
             "SELECT w.id,w.state,w.progress,w.note,w.cursor,w.item
-            FROM work w JOIN joined_books j ON j.audio=w.item AND j.ebook=w.ebook
+            FROM reader_analysis w JOIN joined_books j ON j.audio=w.item AND j.ebook=w.ebook AND j.user=w.user
             WHERE j.user=? AND w.kind='align' ORDER BY w.updated DESC,w.rowid DESC",
         )?;
         let mut rows = stmt.query([&u.id])?;
@@ -486,8 +497,8 @@ fn page(c: &Connection, u: &User, q: Page, cache: &Catalogs) -> Reply {
         format!(
             "{n}-{}",
             digest(&format!(
-                "catalog-2/{}/{}/{}/{n}",
-                v["instance"], v["generation"], u.id
+                "catalog-3/{}/{}/{}/{}/{n}",
+                v["instance"], v["generation"], u.id, v["privateLibrariesV1"]
             ))
         )
     };
@@ -541,9 +552,9 @@ fn page(c: &Connection, u: &User, q: Page, cache: &Catalogs) -> Reply {
         UNION SELECT ebook FROM joined_books WHERE user=?1 AND audio IN changed
         UNION SELECT audio FROM joined_books WHERE user=?1 AND ebook IN changed
     )
-    SELECT i.id,i.active FROM items i JOIN grants g ON g.library=i.library
+    SELECT i.id,i.active=1 FROM items i JOIN library_access g ON g.library=i.library
     WHERE g.user=?1 AND i.id>?2 AND i.kind IN ('epub','audio') AND
-        ((?3<0 AND i.active) OR (?3>=0 AND i.id IN affected)) ORDER BY i.id LIMIT 51",
+        ((?3<0 AND i.active=1) OR (?3>=0 AND i.id IN affected)) ORDER BY i.id LIMIT 51",
     )?;
     let mut items = vec![];
     let mut removed = vec![];

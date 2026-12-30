@@ -32,13 +32,13 @@ pub(super) fn shelf(c: &Connection, u: &User, id: &str) -> Api<Value> {
         .ok_or(MISSING)
 }
 pub(super) async fn libraries(State(s): State<App>, h: HeaderMap) -> Reply {
-    s.request(&h, false, |c, u| {
+    s.listener(&h, false, |c, u| {
         Ok(Json(json!({"libraries":accessible(c,u)?})))
     })
     .await
 }
 pub(super) async fn library(State(s): State<App>, h: HeaderMap, Path(id): Path<String>) -> Reply {
-    s.request(&h, false, move |c, u| Ok(Json(shelf(c, u, &id)?)))
+    s.listener(&h, false, move |c, u| Ok(Json(shelf(c, u, &id)?)))
         .await
 }
 
@@ -210,7 +210,7 @@ pub(super) async fn items(
     {
         q.limit = 100
     }
-    s.request(&h, false, move |c, u| {
+    s.listener(&h, false, move |c, u| {
         let (results, total, limit, offset) = listing(c, u, &lib, &q, false)?;
         let mut response = json!({
             "results":results,"total":total,"limit":limit,"page":q.page,"offset":offset,
@@ -233,7 +233,7 @@ pub(super) async fn search(
 ) -> Reply {
     let searching = method == axum::http::Method::GET && !q.q.trim().is_empty();
     let (result, login) = s
-        .request(&h, false, move |c, u| {
+        .listener(&h, false, move |c, u| {
             let (hits, _, _, _) = listing(c, u, &lib, &q, false)?;
             let books: Vec<_> = hits
                 .into_iter()
@@ -251,7 +251,7 @@ pub(super) async fn search(
     Ok(result)
 }
 pub(super) async fn shelves(State(s): State<App>, h: HeaderMap, Path(lib): Path<String>) -> Reply {
-    s.request(&h,false,move|c,u|{
+    s.listener(&h,false,move|c,u|{
         let lib=canonical(&lib);
         let (new,total,_,_)=listing(c,u,&lib,&Page{limit:12,..Page::default()},true)?;
         let mut shelves=vec![];
@@ -267,7 +267,7 @@ pub(super) async fn shelves(State(s): State<App>, h: HeaderMap, Path(lib): Path<
 }
 pub(super) async fn detail(State(s): State<App>, h: HeaderMap, Path(id): Path<String>) -> Reply {
     let (b, place) = s
-        .request(&h, true, move |c, u| {
+        .listener(&h, true, move |c, u| {
             let b = book(c, &u.id, &id)?;
             let place = position(c, &u.id, &b)?.unwrap_or_default();
             if b.kind == "audio" {
@@ -313,7 +313,7 @@ pub(super) fn account(c: &Connection, u: &User) -> Reply {
 }
 
 pub(super) async fn me(State(s): State<App>, h: HeaderMap) -> Reply {
-    s.request(&h, false, |c, u| {
+    s.listener(&h, false, |c, u| {
         let Json(mut profile) = account(c, u)?;
         Ok(Json(profile["user"].take()))
     })
@@ -321,7 +321,7 @@ pub(super) async fn me(State(s): State<App>, h: HeaderMap) -> Reply {
 }
 
 pub(super) async fn progress(State(s): State<App>, h: HeaderMap, Path(id): Path<String>) -> Reply {
-    s.request(&h, true, move |c, u| {
+    s.listener(&h, true, move |c, u| {
         let p = position(c, &u.id, &book(c, &u.id, &id)?)?.ok_or(MISSING)?;
         offline::observe(c, u, &id, p["revision"].as_i64().ok_or(BAD)?)?;
         Ok(Json(p))
@@ -335,7 +335,7 @@ pub(super) async fn play(
     Path(key): Path<String>,
     Json(body): Json<Value>,
 ) -> Reply {
-    s.request(&h,true,move|c,u|{
+    s.listener(&h,true,move|c,u|{
         let b=book(c,&u.id,&key)?;
         if b.kind!="audio" || body["forceTranscode"]==true{return Err(Error(Code::UNPROCESSABLE_ENTITY))}
         let item=item(&b);
@@ -395,7 +395,7 @@ pub(super) async fn sync(
         serde_json::from_slice::<Update>(&data).map_err(|_| BAD)?
     };
     let applied = s
-        .request(&h, true, move |c, u| {
+        .listener(&h, true, move |c, u| {
             let ticket = digest(&key);
             let (item, base) = c
                 .query_row(
@@ -551,7 +551,7 @@ pub(super) async fn index_page(
     Path(lib): Path<String>,
     Query(q): Query<Index>,
 ) -> Reply {
-    s.request(&h,false,move|c,u|{
+    s.listener(&h,false,move|c,u|{
         shelf(c,u,&lib)?;
         Ok(Json(json!({"results":[],"total":0,"limit":q.limit.unwrap_or(0),"page":q.page.unwrap_or(0),"sortDesc":false,"minified":false})))
     }).await
@@ -562,7 +562,7 @@ pub(super) async fn in_progress(
     h: HeaderMap,
     Query(q): Query<Index>,
 ) -> Reply {
-    s.request(&h,false,move |c,u|{
+    s.listener(&h,false,move |c,u|{
         let mut stmt=c.prepare(&format!("{SELECT} AND i.kind='audio' AND i.id IN (SELECT item FROM places WHERE user=?1 AND seconds>0 AND finished=0 AND hidden=0) ORDER BY (SELECT updated FROM places WHERE user=?1 AND item=i.id) DESC LIMIT ?2"))?;
         let mut rows=Vec::new();
         for row in stmt.query_map(params![u.id,q.limit.unwrap_or(25).clamp(1,100)],Book::from_row)?{
@@ -576,7 +576,7 @@ pub(super) async fn in_progress(
 }
 pub(super) async fn history(State(s): State<App>, h: HeaderMap, Query(q): Query<Index>) -> Reply {
     // A progress event is not a listening session. No historical sessions were imported.
-    s.request(&h,false,move|_,_|Ok(Json(json!({"total":0,"numPages":0,"page":q.page.unwrap_or(0),"itemsPerPage":q.items_per_page.unwrap_or(10),"sessions":[]})))).await
+    s.listener(&h,false,move|_,_|Ok(Json(json!({"total":0,"numPages":0,"page":q.page.unwrap_or(0),"itemsPerPage":q.items_per_page.unwrap_or(10),"sessions":[]})))).await
 }
 #[derive(Deserialize)]
 pub(super) struct Batch {
@@ -587,7 +587,7 @@ pub(super) async fn batch(State(s): State<App>, h: HeaderMap, Json(q): Json<Batc
     if q.ids.is_empty() || q.ids.len() > 500 {
         return Err(BAD);
     }
-    s.request(&h, false, move |c, u| {
+    s.listener(&h, false, move |c, u| {
         let mut result = vec![];
         for id in q.ids {
             match book(c, &u.id, &id) {
@@ -606,7 +606,7 @@ pub(super) async fn book_history(
     Path(id): Path<String>,
     Query(q): Query<Index>,
 ) -> Reply {
-    s.request(&h,false,move|c,u|{
+    s.listener(&h,false,move|c,u|{
         book(c,&u.id,&id)?;
         Ok(Json(json!({"total":0,"numPages":0,"page":q.page.unwrap_or(0),"itemsPerPage":q.items_per_page.unwrap_or(10),"sessions":[]})))
     }).await

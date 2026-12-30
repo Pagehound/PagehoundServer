@@ -2,7 +2,39 @@
 //! Archive one small block at a time even for multi-gigabyte books.
 use super::*;
 use crate::catalog::{self, Track};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, os::unix::fs::MetadataExt};
 use tempfile::TempDir;
+
+mod archive;
+mod collect;
+mod objects;
+#[cfg(test)]
+mod tests;
+pub(super) use archive::{pack, restore};
+pub(crate) use collect::{maintain, retire};
+pub(crate) use objects::{install_files, rebind};
+
+// Pin the volume before the SQLite snapshot starts. Only garbage collection
+// needs an exclusive lock. Uploads and downloads can continue during backup.
+pub(super) fn pin(store: &Store) -> Result<File> {
+    let dir = File::open(&store.0)?;
+    dir.lock_shared()?;
+    Ok(dir)
+}
+fn schema(c: &Connection) -> Result<()> {
+    c.execute_batch(include_str!("uploads/schema.sql"))?;
+    Ok(())
+}
+
+fn writer(c: &Connection) -> Result<Transaction<'_>> {
+    Ok(Transaction::new_unchecked(
+        c,
+        TransactionBehavior::Immediate,
+    )?)
+}
+
 pub(crate) const LIMIT: u64 = 8 << 30;
 pub(crate) const EPUB: u64 = 128 << 20;
 pub(crate) const FILES: usize = 512;
@@ -34,62 +66,18 @@ pub(crate) fn space(dir: &Path) -> Result<u64> {
 pub(crate) fn stage(s: &Store) -> Result<TempDir> {
     let root = s.0.join("uploads");
     fs::create_dir_all(&root)?;
+    ensure!(root.canonicalize()? == root, "Invalid upload directory");
     Ok(tempfile::Builder::new().prefix(".book-").tempdir_in(root)?)
-}
-// The leaf directory is the stable identifier. The absolute path is only
-// the catalog's cached location, which may change when a volume is moved.
-pub(crate) fn rebind(s: &Store, c: &Connection) -> Result<()> {
-    let base = s.0.join("uploads");
-    let tx = c.unchecked_transaction()?;
-    {
-        let mut st =
-            tx.prepare("SELECT item,root,tracks FROM uploaded_books JOIN items ON item=id")?;
-        let mut rows = st.query([])?;
-        while let Some(r) = rows.next()? {
-            let saved = PathBuf::from(r.get::<_, String>(1)?);
-            let name = saved.file_name().context("Missing upload folder")?;
-            ensure!(
-                name.to_string_lossy().starts_with(".book-"),
-                "Invalid upload folder"
-            );
-            let path = base.join(name);
-            if path == saved {
-                continue;
-            }
-            let mut tracks: Vec<Track> = serde_json::from_str(&r.get::<_, String>(2)?)?;
-            checked(&tracks)?;
-            for t in &mut tracks {
-                let current = catalog::inspect(
-                    &path,
-                    t.rel.clone(),
-                    &extension(&t.rel)?,
-                    &Default::default(),
-                )?;
-                ensure!(current.digest == t.digest, "Moved upload does not match");
-                *t = current;
-            }
-            let item: String = r.get(0)?;
-            tx.execute(
-                "UPDATE items SET tracks=? WHERE id=?",
-                params![serde_json::to_string(&tracks)?, item],
-            )?;
-            tx.execute(
-                "UPDATE uploaded_books SET root=? WHERE item=?",
-                params![path.to_string_lossy(), item],
-            )?;
-        }
-    }
-    tx.commit()?;
-    Ok(())
 }
 pub(crate) fn cleanup(s: &Store, c: &Connection) -> Result<()> {
     let base = s.0.join("uploads");
     if !base.exists() {
         return Ok(());
     }
+    ensure!(base.canonicalize()? == base, "Invalid upload directory");
     // Never infer abandonment from an unrecognized path. Only this server's
     // unfinished drafts carry a marker. A crash can leave it after commit.
-    for e in fs::read_dir(base)? {
+    for e in fs::read_dir(&base)? {
         let e = e?;
         if e.file_type()?.is_dir()
             && e.file_name().to_string_lossy().starts_with(".book-")
@@ -98,7 +86,7 @@ pub(crate) fn cleanup(s: &Store, c: &Connection) -> Result<()> {
             discard_draft(c, &e.path())?;
         }
     }
-    Ok(())
+    collect::sweep(s, c, now())
 }
 
 fn discard_draft(c: &Connection, path: &Path) -> Result<()> {
@@ -122,7 +110,12 @@ fn discard_draft(c: &Connection, path: &Path) -> Result<()> {
         [format!("/{leaf}")],
         |r| r.get(0),
     )?;
-    if !published {
+    // A crash after commit can leave the marker in place. A later
+    // retirement must still respect its recovery window and backup pins.
+    let recovering = c.table_exists(None, "managed_trash")?
+        && c.prepare("SELECT 1 FROM managed_trash WHERE leaf=?")?
+            .exists([leaf])?;
+    if !published && !recovering {
         fs::remove_dir_all(path)?;
     }
     Ok(())
@@ -162,8 +155,10 @@ fn cleanup_checks_for_publication_after_discovery() -> Result<()> {
 fn checked(tracks: &[Track]) -> Result<u64> {
     ensure!((1..=FILES).contains(&tracks.len()), "Invalid upload");
     let mut size = 0u64;
+    let mut names = HashSet::new();
     for t in tracks {
         let ext = extension(&t.rel)?;
+        ensure!(names.insert(t.rel.to_lowercase()), "Duplicate filename");
         ensure!(tracks.len() == 1 || ext == "mp3", "Mixed books");
         ensure!(
             t.bytes > 0 && (ext != "epub" || t.bytes <= EPUB),
@@ -176,119 +171,113 @@ fn checked(tracks: &[Track]) -> Result<u64> {
     }
     Ok(size)
 }
-pub(super) fn pack(store: &Store, c: &Connection) -> Result<()> {
-    if !c.table_exists(None, "uploaded_books")? {
-        return Ok(());
-    }
-    rebind(store, c)?;
-    let tx = c.unchecked_transaction()?;
-    tx.execute_batch("CREATE TABLE archived_uploads(item TEXT,track INTEGER,seq INTEGER,content BLOB NOT NULL,PRIMARY KEY(item,track,seq)) STRICT;")?;
-    {
-        let mut st =
-            tx.prepare("SELECT item,root,tracks FROM uploaded_books JOIN items ON items.id=item")?;
-        let mut rows = st.query([])?;
-        let mut buf = vec![0u8; BLOCK];
-        let mut insert = tx.prepare("INSERT INTO archived_uploads VALUES(?,?,?,?)")?;
-        while let Some(r) = rows.next()? {
-            let item: String = r.get(0)?;
-            let root: String = r.get(1)?;
-            ensure!(
-                Path::new(&root).parent() == Some(store.0.join("uploads").as_path()),
-                "Invalid upload directory"
-            );
-            let tracks: Vec<Track> = serde_json::from_str(&r.get::<_, String>(2)?)?;
-            ensure!(
-                checked(&tracks)? <= space(&store.0)?,
-                "Insufficient backup space"
-            );
-            for (i, t) in tracks.iter().enumerate() {
-                let mut f = t.file(&root)?;
-                for seq in 0..t.bytes.div_ceil(BLOCK as u64) {
-                    let n = (t.bytes - seq * BLOCK as u64).min(BLOCK as u64) as usize;
-                    f.read_exact(&mut buf[..n])?;
-                    insert.execute(params![item, i as i64, seq as i64, &buf[..n]])?;
-                }
-            }
-        }
-    }
-    tx.commit()?;
-    Ok(())
+
+fn leaf(path: &Path) -> Result<&str> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Missing upload folder")?;
+    ensure!(
+        name.starts_with(".book-") && !name.contains(['/', '\\']),
+        "Invalid upload folder"
+    );
+    Ok(name)
 }
-pub(super) fn restore(store: &Store, c: &Connection) -> Result<Vec<TempDir>> {
-    let mut pending = vec![];
-    if !c.table_exists(None, "archived_uploads")? {
-        ensure!(
-            !c.table_exists(None, "uploaded_books")?
-                || !c.prepare("SELECT 1 FROM uploaded_books")?.exists([])?,
-            "Missing uploaded files"
-        );
-        return Ok(pending);
+fn object_dir(s: &Store) -> PathBuf {
+    s.0.join("uploads/.objects")
+}
+fn object_path(s: &Store, hash: &str) -> Result<PathBuf> {
+    ensure!(
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')),
+        "Bad managed hash"
+    );
+    Ok(object_dir(s).join(hash))
+}
+
+// The manifest commits to length, order and multiplicity independently of
+// catalog metadata or any reader's filename. V1 uses big endian u64 lengths
+// followed by the lowercase ASCII SHA-256 of the exact track bytes.
+#[derive(Debug, PartialEq, Eq)]
+struct Object {
+    hash: String,
+    bytes: u64,
+}
+fn fingerprint(objects: &[Object]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"pagehound-upload-v1\0");
+    for o in objects {
+        h.update(o.bytes.to_be_bytes());
+        h.update(o.hash.as_bytes());
     }
-    let mut consumed = 0i64;
-    {
-        let mut st = c.prepare(
-            "SELECT item,tracks,digest FROM uploaded_books JOIN items ON item=id ORDER BY item",
-        )?;
-        let mut rows = st.query([])?;
-        let mut chunk=c.prepare("SELECT content FROM archived_uploads WHERE item=? AND track=? AND seq=? AND length(content)=?")?;
-        while let Some(r) = rows.next()? {
-            let item: String = r.get(0)?;
-            let original: Vec<Track> = serde_json::from_str(&r.get::<_, String>(1)?)?;
-            ensure!(
-                checked(&original)? <= space(&store.0)?,
-                "Insufficient restore space"
-            );
-            let dir = stage(store)?;
-            let mut tracks = vec![];
-            for (i, t) in original.iter().enumerate() {
-                let mut f = File::create_new(dir.path().join(&t.rel))?;
-                for seq in 0..t.bytes.div_ceil(BLOCK as u64) {
-                    let n = (t.bytes - seq * BLOCK as u64).min(BLOCK as u64);
-                    let bytes: Vec<u8> = chunk
-                        .query_row(params![item, i as i64, seq as i64, n as i64], |r| r.get(0))?;
-                    f.write_all(&bytes)?;
-                    consumed += 1;
-                }
-                f.sync_all()?;
-                drop(f);
-                let fresh = catalog::inspect(
-                    dir.path(),
-                    t.rel.clone(),
-                    &extension(&t.rel)?,
-                    &Default::default(),
-                )?;
-                ensure!(fresh.digest == t.digest, "Changed upload");
-                tracks.push(fresh)
-            }
-            ensure!(
-                catalog::ordered(&mut tracks)
-                    && tracks.iter().zip(&original).all(|(a, b)| a.rel == b.rel)
-                    && format!("copy:upload:{}", catalog::recording(&tracks))
-                        == r.get::<_, String>(2)?,
-                "Invalid recording"
-            );
-            File::open(dir.path())?.sync_all()?;
-            c.execute(
-                "UPDATE items SET tracks=? WHERE id=?",
-                params![serde_json::to_string(&tracks)?, item],
-            )?;
-            c.execute(
-                "UPDATE uploaded_books SET root=? WHERE item=?",
-                params![dir.path().to_string_lossy(), item],
-            )?;
-            pending.push(dir);
-        }
+    format!("{:x}", h.finalize())
+}
+
+fn verify(root: &Path, tracks: &[Track]) -> Result<Vec<Object>> {
+    checked(tracks)?;
+    tracks
+        .iter()
+        .map(|t| {
+            Ok(Object {
+                hash: t.verified_hash(root)?,
+                bytes: t.bytes,
+            })
+        })
+        .collect()
+}
+fn refs(c: &Connection, item: &str, tracks: &[Track]) -> Result<Option<Vec<Object>>> {
+    let Some(manifest) = c
+        .query_row(
+            "SELECT sha256 FROM managed_manifests WHERE item=? AND version=1",
+            [item],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut st = c.prepare(
+        "SELECT seq,sha256,bytes FROM managed_tracks
+         JOIN managed_objects USING(sha256,bytes) WHERE item=? ORDER BY seq",
+    )?;
+    let mut rows = st.query([item])?;
+    let mut objects = vec![];
+    while let Some(row) = rows.next()? {
+        let i = objects.len();
+        let bytes = u64::try_from(row.get::<_, i64>(2)?)?;
+        ensure!(
+            row.get::<_, i64>(0)? == i as i64 && tracks.get(i).is_some_and(|t| t.bytes == bytes),
+            "Invalid track reference"
+        );
+        objects.push(Object {
+            hash: row.get(1)?,
+            bytes,
+        });
     }
     ensure!(
-        consumed
-            == c.query_row("SELECT count(*) FROM archived_uploads", [], |r| r
-                .get::<_, i64>(0))?,
-        "Unexpected upload data"
+        objects.len() == tracks.len() && fingerprint(&objects) == manifest,
+        "Invalid recording manifest"
     );
-    c.execute_batch("DROP TABLE archived_uploads;")?;
-    if !pending.is_empty() {
-        File::open(store.0.join("uploads"))?.sync_all()?;
-        c.execute_batch("VACUUM;")?
+    Ok(Some(objects))
+}
+fn save_refs(c: &Connection, item: &str, objects: &[Object]) -> Result<()> {
+    c.execute(
+        "INSERT INTO managed_manifests VALUES(?,1,?)",
+        params![item, fingerprint(objects)],
+    )?;
+    let mut st = c.prepare("INSERT INTO managed_tracks VALUES(?,?,?,?)")?;
+    for (i, o) in objects.iter().enumerate() {
+        st.execute(params![item, i as i64, o.hash, o.bytes as i64])?;
     }
-    Ok(pending)
+    Ok(())
+}
+fn recording(tracks: &[Track], digest: &str) -> Result<()> {
+    checked(tracks)?;
+    ensure!(
+        digest == format!("copy:upload:{}", catalog::recording(tracks)),
+        "Invalid upload identity"
+    );
+    Ok(())
 }

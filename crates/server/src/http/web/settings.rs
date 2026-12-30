@@ -3,7 +3,9 @@ use std::collections::HashMap;
 type Fields = HashMap<String, String>;
 
 mod management;
+pub(super) mod policy;
 pub(super) use management::{admin_revision, native};
+pub(super) use policy::private_usage;
 
 pub(super) fn install(c: &Connection, u: &User) -> Api<bool> {
     Ok(rights(c, u)?.install)
@@ -46,7 +48,8 @@ fn choices(name: &str) -> &'static [(&'static str, &'static str)] {
         ],
         "bitrate" => jobs::BITRATES,
         "zip" => &[("7", "7 days"), ("1", "1 day"), ("30", "30 days")],
-        "pair" => &[("yes", "On"), ("no", "Off")],
+        "destination" => &[("shared", "Shared"), ("private", "Private")],
+        "pair" | "manage_manager" => &[("yes", "On"), ("no", "Off")],
         _ => &[("no", "Off"), ("yes", "On")],
     }
 }
@@ -233,18 +236,22 @@ fn fields(section: &str) -> &'static [Field] {
             (
                 "invite_manager",
                 "Managers can add readers",
-                "Limited to their own libraries. New readers can read and listen only.",
+                "They can grant read-only access to their shared libraries.",
             ),
+            ("private_manager", "Managers can upload privately", ""),
+            ("private_reader", "Readers can upload privately", ""),
             (
                 "upload_manager",
-                "Managers can upload books",
-                "Add ebooks and audiobooks to their libraries.",
+                "Managers can contribute to shared libraries",
+                "",
             ),
             (
                 "upload_reader",
-                "Readers can upload books",
-                "Includes existing guest accounts.",
+                "Readers can contribute to shared libraries",
+                "",
             ),
+            ("manage_manager", "Managers can manage shared libraries", ""),
+            ("manage_reader", "Readers can manage shared libraries", ""),
             (
                 "allow_reader",
                 "Readers can install themes",
@@ -259,15 +266,22 @@ fn fields(section: &str) -> &'static [Field] {
         _ => &[],
     }
 }
-const SECTIONS: [(&str, &str); 7] = [
+const SECTIONS: [(&str, &str); 8] = [
     ("general", "General"),
     ("users", "Users"),
     ("library", "Library"),
+    ("private-libraries", "Private libraries"),
     ("analysis", "Analysis"),
     ("conversion", "Conversion"),
     ("themes", "Themes"),
     ("permissions", "Permissions"),
 ];
+fn offered_fields(section: &str, capable: bool) -> impl Iterator<Item = Field> {
+    fields(section)
+        .iter()
+        .copied()
+        .filter(move |(name, _, _)| capable || !name.starts_with("private_"))
+}
 pub(super) fn admin_page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
     if !admin(u) {
         return Err(FORBIDDEN);
@@ -277,17 +291,25 @@ pub(super) fn admin_page(c: &Connection, u: &User, key: &str, q: &Options) -> Ap
         .find(|v| v.0 == q.view)
         .copied()
         .unwrap_or(SECTIONS[0]);
+    let capable = libraries::capable(c, u)?;
+    if page == "private-libraries" && !capable {
+        return Err(FORBIDDEN);
+    }
     Ok(html! {
         a.back href="/library"{"Back to library"}
         div.manage{nav{h2{"Administration"}
-            @for (id,name) in SECTIONS{a href=(format!("/admin?view={id}")) aria-current=[(page==id).then_some("page")]{(name)}}
+            @for (id,name) in SECTIONS{
+              @if capable || id!="private-libraries"{a href=(format!("/admin?view={id}")) aria-current=[(page==id).then_some("page")]{(name)}}
+            }
         }
         section{
             @if page=="users"{(members::list(c,u,key,q)?)}@else{
             h1{(if page=="analysis"{"Read Along analysis"}else{title})}
             @if page=="conversion" && u.download{a.line href="/epub"{"Convert a DRM-free ebook to EPUB"}}
             @if page=="analysis"{p{"These defaults apply to new analysis jobs."}}
-            @if page=="permissions"{p{"Everyone can choose an installed theme. Administrators can always install themes."}}
+            @if page=="permissions"{p{"Reader defaults include guests. Change individual permissions in " a href="/admin?view=users"{"Users"}"."}
+                p{"Contributors can upload and share books. Managers of a shared library can join editions and withdraw uploads. Both need access to that library."}
+            }
             form method="post" action="/web/settings"{
                 (field("csrf",key))(field("page",page))
                 @if page=="general"{
@@ -295,14 +317,15 @@ pub(super) fn admin_page(c: &Connection, u: &User, key: &str, q: &Options) -> Ap
                     a.line href="/activity"{"Background activity"}
                 }
                 @if page=="library"{
-                    @let mut st=c.prepare("SELECT name,root FROM libraries ORDER BY name")?;
+                    @let mut st=c.prepare("SELECT name,root FROM shared_libraries ORDER BY name")?;
                     @for r in st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
                         @let (name,path)=r?;
                         div.line{strong.grow{(name)}small{(path)" · Read only"}}
                     }
                 }
-                @for (name,label,hint) in fields(page){
-                    label.line{span.grow{strong{(label)}small{(hint)}}(select(name,&setting(c,name,choices(name)[0].0)?))}
+                @if page=="private-libraries"{(policy::Policy::load(c)?.form())}
+                @for (name,label,hint) in offered_fields(page,capable){
+                    label.line{span.grow{strong{(label)}@if !hint.is_empty(){small{(hint)}}}(select(name,&setting(c,name,choices(name)[0].0)?))}
                 }
                 @if page=="themes"{label{"Server default"(themes(c,&setting(c,"theme","paper")?,false,"theme")?)}p{"Readers with a personal choice keep it."}}
                 div.row.actions{button.primary{"Save changes"}button type="reset"{"Reset changes"}}
@@ -430,8 +453,15 @@ fn save_admin<'a>(c: &Connection, u: &User, page: &'a str, f: &Fields) -> Api<&'
             save("pending_scan", "yes")?;
             return Ok("library");
         }
+        "private-libraries" => {
+            if !libraries::capable(c, u)? {
+                return Err(FORBIDDEN);
+            }
+            policy::Policy::save(c, f)?;
+        }
         _ if !fields(page).is_empty() => {
-            for (name, _, _) in fields(page) {
+            let capable = libraries::capable(c, u)?;
+            for (name, _, _) in offered_fields(page, capable) {
                 save(name, pick(name, get(name))?)?;
             }
             if page == "analysis" && get("processor") != "nvidia" {
@@ -452,6 +482,7 @@ pub(super) async fn update(
     Form(f): Form<Fields>,
 ) -> Api<Response> {
     let raw = validate(&s, &h, f.get("csrf").ok_or(BAD)?)?;
+    let policy_form = f.get("page").is_some_and(|v| v == "private-libraries");
     let personal = matches!(
         f.get("page").map(String::as_str),
         Some("reading" | "personal")
@@ -494,6 +525,14 @@ pub(super) async fn update(
         Ok(format!("/admin?view={view}&notice=saved"))
     }).await;
     let path = match result {
+        Err(Error(code @ (Code::CONFLICT | Code::BAD_REQUEST))) if policy_form => return Ok((
+            code, document("Private libraries",html!{
+                main.message{h1{"Private library settings unchanged"}
+                    p{(if code==Code::CONFLICT {"Settings changed elsewhere. Review the current values before saving."}
+                      else {"Check the upload settings. Use a whole number such as 5 GB or leave the limit blank."})}
+                    a href="/admin?view=private-libraries"{"Review settings"}}
+            },false)
+        ).into_response()),
         Err(Error(Code::CONFLICT)) if personal => return Ok((
             Code::CONFLICT,
             document(

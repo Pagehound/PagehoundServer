@@ -156,7 +156,7 @@ async fn dispatch(State(s): State<App>, h: HeaderMap, Json(f): Json<Command>) ->
 pub(super) struct Upload {
     pub data: axum::body::Bytes,
 }
-async fn file(mut form: Multipart, theme: bool) -> Api<Upload> {
+pub(super) async fn file(mut form: Multipart, theme: bool) -> Api<Upload> {
     let part = form.next_field().await.map_err(|_| BAD)?.ok_or(BAD)?;
     if part.name() != Some("file") {
         return Err(BAD);
@@ -213,7 +213,7 @@ async fn art_preview(
         }
     })
     .await?;
-    let result = artwork::native_upload(s.clone(), h, area, id, file(form, false).await?).await?;
+    let result = artwork::native_upload(s.clone(), h, area, id, form).await?;
     sessions::after(&s, login).await;
     Ok(result)
 }

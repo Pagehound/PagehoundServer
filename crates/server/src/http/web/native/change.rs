@@ -3,6 +3,36 @@ use super::*;
 pub(super) async fn apply(State(s): State<App>, h: HeaderMap, Json(f): Json<Value>) -> Reply {
     s.request(&h, true, move |c, u| record(c, u, f)).await
 }
+// Bind responses containing companion state to both the negotiated scope
+// and the effective pair *after* the edit. A replay cannot reveal a former
+// companion, nor perform the same edit again against its replacement.
+fn receipt_hash(c: &Connection, u: &User, f: &Value, kind: &str, key: &str) -> Api<String> {
+    let legacy = editions::legacy(c)?;
+    let paired = matches!(
+        kind,
+        "join" | "separate" | "place" | "import" | "follow" | "rating" | "analysis"
+    );
+    let pair = paired
+        .then(|| editions::pair_rev(c, &u.id, key))
+        .transpose()?;
+    let target = match kind {
+        "join" | "separate" => f["other"].as_str(),
+        "collection" if matches!(f["action"].as_str(), Some("add" | "remove")) => {
+            f["member"].as_str()
+        }
+        _ => None,
+    };
+    if let Some(id) = target {
+        book(c, &u.id, id)?;
+    }
+    let scope = if paired && editions::suspended(c, &u.id, key)? {
+        "change-v2-suspended"
+    } else {
+        "change-v2"
+    };
+    Ok(digest(&json!([scope, legacy, pair, f]).to_string()))
+}
+
 fn record(c: &Connection, u: &User, f: Value) -> Reply {
     let op = f["id"].as_str().ok_or(BAD)?;
     uuid::Uuid::parse_str(op).map_err(|_| BAD)?;
@@ -20,9 +50,55 @@ fn record(c: &Connection, u: &User, f: Value) -> Reply {
         if f["generation"] != recording(&b.tracks) {
             return Err(CONFLICT);
         }
+        if kind == "metadata" {
+            metadata::check_edit(c, u, &b, &f)?;
+        }
+        if matches!(kind, "import" | "join" | "separate" | "analysis" | "follow")
+            && editions::hidden_pair(c, &u.id, key)?
+        {
+            return Err(CONFLICT);
+        }
+        // A direct observation can still be saved on the available
+        // edition. Never turn an old two-sided operation into a partial edit.
+        if (matches!(kind, "import" | "follow" | "analysis")
+            || matches!(kind, "place" | "rating")
+                && (f["otherBase"].is_i64() || f["consent"] == true))
+            && editions::suspended(c, &u.id, key)?
+        {
+            return Err(CONFLICT);
+        }
+        // Sharing can change either audience without changing the pair or
+        // job revision. Recheck both before applying or replaying a command.
+        if matches!(kind, "join" | "separate" | "analysis") {
+            let other = if kind == "analysis" {
+                let mate = other(c, u, &b)?.ok_or(CONFLICT)?;
+                if f["other"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty() && id != mate.id)
+                {
+                    return Err(CONFLICT);
+                }
+                mate
+            } else {
+                book(c, &u.id, f["other"].as_str().ok_or(BAD)?)?
+            };
+            for (edition, field) in [(&b, "audienceRevision"), (&other, "otherAudienceRevision")] {
+                let current = c.query_row(
+                    "SELECT coalesce((SELECT revision FROM managed_editions WHERE item=?),0)",
+                    [&edition.id],
+                    |r| r.get::<_, i64>(0),
+                )?;
+                if editions::legacy(c)? {
+                    if current > 1 {
+                        return Err(CONFLICT);
+                    }
+                } else if libraries::activated(c)? || f.get(field).is_some() {
+                    check(f[field].as_i64().ok_or(CONFLICT)?, current)?;
+                }
+            }
+        }
         Some(b)
     };
-    let fingerprint = digest(&f.to_string());
     if let Some((hash, data)) = c
         .query_row(
             "SELECT digest,response FROM native_receipts WHERE user=? AND operation=?",
@@ -31,7 +107,16 @@ fn record(c: &Connection, u: &User, f: Value) -> Reply {
         )
         .optional()?
     {
-        if hash != fingerprint {
+        let fingerprint = receipt_hash(c, u, &f, kind, key)?;
+        // Unscoped receipts predate private editions. Honor a pending
+        // shared retry only while its original companion is still valid.
+        let previous = hash == digest(&f.to_string())
+            && editions::legacy(c)?
+            && (!matches!(kind, "place" | "import" | "analysis" | "follow" | "rating")
+                || (!editions::suspended(c, &u.id, key)?
+                    && f["pairRevision"].as_i64().unwrap_or(0)
+                        == editions::pair_rev(c, &u.id, key)?));
+        if hash != fingerprint && !previous {
             return Err(CONFLICT);
         }
         return Ok(Json(serde_json::from_str(&data).map_err(|_| CONFLICT)?));
@@ -51,7 +136,12 @@ fn record(c: &Connection, u: &User, f: Value) -> Reply {
     };
     c.execute(
         "INSERT INTO native_receipts VALUES(?,?,?,?)",
-        params![u.id, op, fingerprint, reply.to_string()],
+        params![
+            u.id,
+            op,
+            receipt_hash(c, u, &f, kind, key)?,
+            reply.to_string()
+        ],
     )?;
     if kind != "place" || reply["revision"] != base || f["consent"] == true {
         sessions::record(c, &u.login)?;
@@ -67,7 +157,7 @@ pub(super) fn check(base: i64, current: i64) -> Api<()> {
     }
 }
 fn edit(c: &Connection, u: &User, b: &Book, f: &Value, kind: &str, base: i64) -> Api<Value> {
-    let pair_rev = rev(c, "pair", "", &b.id)?;
+    let pair_rev = editions::pair_rev(c, &u.id, &b.id)?;
     if matches!(kind, "analysis" | "follow" | "rating") {
         check(f["pairRevision"].as_i64().ok_or(CONFLICT)?, pair_rev)?;
     }
@@ -87,10 +177,12 @@ fn edit(c: &Connection, u: &User, b: &Book, f: &Value, kind: &str, base: i64) ->
             check(base, pair_rev)?;
             check(
                 f["otherBase"].as_i64().ok_or(CONFLICT)?,
-                rev(c, "pair", "", mate)?,
+                editions::pair_rev(c, &u.id, mate)?,
             )?;
             join(c, u, b, mate, kind == "separate")?;
-            Ok(json!({"revision":rev(c,"pair","",&b.id)?,"otherRevision":rev(c,"pair","",mate)?}))
+            Ok(
+                json!({"revision":editions::pair_rev(c,&u.id,&b.id)?,"otherRevision":editions::pair_rev(c,&u.id,mate)?}),
+            )
         }
         "rating" => {
             let mate = companion(c, u, b)?;
@@ -237,7 +329,7 @@ pub(super) fn coordinates(b: &Book, f: &Value) -> Api<(f64, i64, i64, String)> {
 fn analysis(c: &Connection, u: &User, b: &Book, f: &Value, base: i64) -> Api<Value> {
     let m = other(c, u, b)?.ok_or(CONFLICT)?;
     let (e, a) = catalog::pair(b, &m);
-    let previous = catalog::job(c, e, a)?.unwrap_or_default();
+    let previous = catalog::job(c, u, e, a)?.unwrap_or_default();
     check(base, previous["revision"].as_i64().unwrap_or_default())?;
     let job = previous["id"].as_str();
     if f["job"].as_str().filter(|s| !s.is_empty()) != job {
@@ -263,7 +355,7 @@ fn analysis(c: &Connection, u: &User, b: &Book, f: &Value, base: i64) -> Api<Val
         _ => return Err(CONFLICT),
     };
     let id = jobs::alignment(c, u, &a.id, key, op)?;
-    let revision = rev(c, "analysis", "", &a.id)?;
+    let revision = rev(c, "analysis", &u.id, &a.id)?;
     Ok(json!({"job":id,"revision":revision,"otherRevision":revision}))
 }
 fn collection(c: &Connection, u: &User, key: &str, f: &Value, base: i64) -> Api<Value> {

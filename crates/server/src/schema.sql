@@ -71,3 +71,73 @@ CREATE TABLE offline_updates(
 ) STRICT;
 PRAGMA user_version=4;
 COMMIT;
+
+-- Version 5. The same migration runs inside an immediate transaction on upgrade.
+BEGIN IMMEDIATE;
+CREATE TABLE library_policy(
+ id INTEGER PRIMARY KEY CHECK(id=1),
+ enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1,2)),
+ default_private INTEGER NOT NULL DEFAULT 0 CHECK(default_private IN (0,1)),
+ quota INTEGER CHECK(quota>=0)
+) STRICT;
+INSERT INTO library_policy(id) VALUES(1);
+CREATE TRIGGER protection_is_permanent BEFORE UPDATE OF enabled ON library_policy
+ WHEN OLD.enabled<>0 AND NEW.enabled=0 BEGIN SELECT RAISE(ABORT,'Pause private uploads instead'); END;
+CREATE TABLE private_libraries(
+ library TEXT PRIMARY KEY REFERENCES libraries, owner TEXT NOT NULL UNIQUE REFERENCES users
+) STRICT;
+CREATE TRIGGER fixed_owner BEFORE UPDATE ON private_libraries
+ BEGIN SELECT RAISE(ABORT,'Private ownership is permanent'); END;
+CREATE TRIGGER retain_owner BEFORE DELETE ON private_libraries
+ BEGIN SELECT RAISE(ABORT,'Private ownership is permanent'); END;
+CREATE TRIGGER private_grant BEFORE INSERT ON grants
+ WHEN NEW.library IN (SELECT library FROM private_libraries)
+ BEGIN SELECT RAISE(ABORT,'Private libraries cannot be granted'); END;
+CREATE TRIGGER private_regrant BEFORE UPDATE OF library ON grants
+ WHEN NEW.library IN (SELECT library FROM private_libraries)
+ BEGIN SELECT RAISE(ABORT,'Private libraries cannot be granted'); END;
+CREATE TRIGGER private_owner BEFORE INSERT ON private_libraries
+ WHEN EXISTS(SELECT 1 FROM grants WHERE library=NEW.library)
+ BEGIN SELECT RAISE(ABORT,'Granted libraries cannot be claimed'); END;
+CREATE VIEW shared_libraries AS
+ SELECT id,CASE WHEN trim(name)='Private' COLLATE NOCASE THEN name||' (shared)' ELSE name END name,root
+ FROM libraries WHERE id NOT IN (SELECT library FROM private_libraries);
+CREATE VIEW library_access(user,library) AS
+ SELECT g.user,g.library FROM grants g JOIN users u ON u.id=g.user WHERE u.active
+ UNION ALL SELECT p.owner,p.library FROM private_libraries p JOIN users u ON u.id=p.owner WHERE u.active;
+-- Generate an opaque ID once per owner. No root under the state directory or
+-- external mount is ever walked for this library.
+CREATE VIEW unprovisioned AS SELECT id FROM users WHERE id NOT IN (SELECT owner FROM private_libraries);
+CREATE TRIGGER provision INSTEAD OF INSERT ON unprovisioned BEGIN
+ INSERT INTO libraries(id,name,root)
+ VALUES(lower(hex(randomblob(16))),'@pagehound/'||lower(hex(randomblob(16))),'private:'||lower(hex(randomblob(16))));
+ INSERT INTO private_libraries(library,owner) SELECT id,NEW.id FROM libraries WHERE rowid=last_insert_rowid();
+END;
+CREATE TRIGGER provision_account AFTER INSERT ON users WHEN (SELECT enabled FROM library_policy)<>0
+ BEGIN INSERT INTO unprovisioned VALUES(NEW.id); END;
+CREATE TRIGGER provision_existing AFTER UPDATE OF enabled ON library_policy WHEN OLD.enabled=0 AND NEW.enabled<>0
+ BEGIN INSERT INTO unprovisioned SELECT id FROM users; END;
+CREATE TABLE private_sessions(login TEXT PRIMARY KEY REFERENCES logins ON DELETE CASCADE) STRICT;
+CREATE TABLE library_limits(user TEXT PRIMARY KEY REFERENCES users,quota INTEGER CHECK(quota>=0)) STRICT;
+CREATE TABLE managed_editions(
+ item TEXT PRIMARY KEY REFERENCES items, contributor TEXT REFERENCES users, bytes INTEGER NOT NULL CHECK(bytes>=0),
+ revision INTEGER NOT NULL DEFAULT 1, retired TEXT
+) STRICT;
+CREATE TRIGGER audience_change AFTER UPDATE OF library,active ON items
+ WHEN NEW.library<>OLD.library OR (OLD.active<>0 AND NEW.active=0) BEGIN
+ UPDATE managed_editions SET revision=revision+1 WHERE item=NEW.id;
+ DELETE FROM playback WHERE item=NEW.id;
+ DELETE FROM downloads WHERE item=NEW.id;
+ DELETE FROM snapshots WHERE item=NEW.id;
+END;
+CREATE TRIGGER retired_stays_retired BEFORE UPDATE OF active ON items
+ WHEN OLD.active=0 AND NEW.active<>0 AND EXISTS(SELECT 1 FROM managed_editions WHERE item=OLD.id AND retired IS NOT NULL)
+ BEGIN SELECT RAISE(ABORT,'Retired editions cannot be restored'); END;
+CREATE VIEW library_usage(user,used,quota) AS
+ SELECT u.id,coalesce((SELECT sum(m.bytes) FROM items i JOIN managed_editions m ON m.item=i.id
+ WHERE i.library=p.library AND i.active IN (1,2)),0),
+ CASE WHEN l.user IS NOT NULL THEN l.quota ELSE s.quota END
+ FROM users u CROSS JOIN library_policy s LEFT JOIN library_limits l ON l.user=u.id
+ LEFT JOIN private_libraries p ON p.owner=u.id;
+PRAGMA user_version=5;
+COMMIT;

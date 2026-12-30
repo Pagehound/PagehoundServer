@@ -360,6 +360,7 @@ fn configure() {
     }
     appearance::update();
     follow::configure();
+    upload::resume();
     typography::restore();
     if let (Some(dock), Some(e)) = (get("dock"), get("transport")) {
         if !dock.contains(Some(&e)) {

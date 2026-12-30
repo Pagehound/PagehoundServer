@@ -17,7 +17,7 @@ pub(super) fn tie(c: &Connection, u: &User, e: &Book, a: &Book, map: &str) -> Ap
             reading["revision"].as_i64(),
             listening["revision"].as_i64(),
             map,
-            rev(c, "pair", "", &e.id)?,
+            editions::binding_rev(c, &u.id, &e.id)?,
             json!({"epub":reading,"audio":listening}).to_string()
         ],
     )?;
@@ -37,7 +37,7 @@ pub(super) fn displace(c: &Connection, u: &User, b: &Book, mate: &Book, target: 
         return Ok(());
     }
     let (e, a) = pair(b, mate);
-    let pair_rev = rev(c, "pair", "", &e.id)?;
+    let pair_rev = editions::binding_rev(c, &u.id, &e.id)?;
     let generation = recording(&b.tracks);
     let other_generation = recording(&mate.tracks);
     // Only keep the note if the previous follow still owns this side.
@@ -112,7 +112,7 @@ pub(in crate::http::web::native) fn read(
                 mate.id,
                 recording(&b.tracks),
                 recording(&mate.tracks),
-                rev(c, "pair", "", &e.id)?,
+                editions::binding_rev(c, &u.id, &e.id)?,
                 now["revision"].as_i64(),
                 b.kind == "audio"
             ],
@@ -153,12 +153,12 @@ pub(super) fn restore(c: &Connection, u: &User, b: &Book, old: &Value, f: &Value
     if blocked(c, u, e, a)?
         || f["otherGeneration"] != recording(&mate.tracks)
         || f["otherBase"] != prior
-        || f["pairRevision"] != rev(c, "pair", "", &b.id)?
+        || f["pairRevision"] != editions::pair_rev(c, &u.id, &b.id)?
         || f["followRevision"] != follow_revision
     {
         return Err(CONFLICT);
     }
-    let map = catalog::map_id(c, e, a)?.filter(|_| u.download);
+    let map = catalog::map_id(c, u, e, a)?.filter(|_| u.download);
     if let Some(expected) = f["mapId"].as_str().filter(|id| !id.is_empty())
         && map.as_deref() != Some(expected)
     {

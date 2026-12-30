@@ -25,7 +25,7 @@ fn connected(prev: [i64; 4], next: [i64; 4]) -> bool {
 // an omission covers its own millisecond only, even within one paragraph.
 pub(in crate::http::web) fn web_ranges(c: &Connection, e: &Book, id: &str) -> Api<Vec<[i64; 4]>> {
     let order = profiles::order(c, e)?;
-    let mut q = c.prepare("SELECT ms,word,spine,para FROM native_cues WHERE job=? ORDER BY ms")?;
+    let mut q = c.prepare("SELECT ms,word,spine,para FROM bound_cues WHERE job=? ORDER BY ms")?;
     let mut ranges: Vec<[i64; 4]> = Vec::new();
     let mut prev = [0; 4];
     for row in q.query_map([id], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))? {
@@ -65,11 +65,25 @@ fn export(c: &Connection, u: &User, key: String) -> Api<Vec<u8>> {
     if !u.download {
         return Err(FORBIDDEN);
     }
-    let (ebook,audio,data)=c.query_row("SELECT work.ebook,item,spine FROM native_maps JOIN work ON id=job JOIN joined_books j ON j.ebook=work.ebook AND j.audio=work.item WHERE job=? AND j.user=?",
-            params![key,u.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?.ok_or(MISSING)?;
+    let (ebook, audio, data) = c
+        .query_row(
+            "SELECT m.ebook,m.item,m.spine FROM reader_maps m
+        JOIN joined_books j ON j.user=m.user AND j.ebook=m.ebook AND j.audio=m.item
+        WHERE m.id=? AND m.user=?",
+            params![key, u.id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(MISSING)?;
     let e = book(c, &u.id, &ebook)?;
     let a = book(c, &u.id, &audio)?;
-    if catalog::map_id(c, &e, &a)?.as_deref() != Some(&key) {
+    if jobs::map_id(c, u, &e, &a)?.as_deref() != Some(&key) {
         return Err(CONFLICT);
     }
     let spine: Vec<Value> = serde_json::from_str(&data).map_err(|_| CONFLICT)?;
@@ -100,7 +114,7 @@ fn export(c: &Connection, u: &User, key: String) -> Api<Vec<u8>> {
     let mut anchors = vec![];
     let mut gaps = vec![];
     let mut q = c.prepare(
-        "SELECT ms,word,spine,para FROM native_cues WHERE job=? ORDER BY ms LIMIT 800001",
+        "SELECT ms,word,spine,para FROM bound_cues WHERE job=? ORDER BY ms LIMIT 800001",
     )?;
     let mut prev = [-1, -1, 0, 0];
     for row in q.query_map([&key], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))? {
@@ -151,4 +165,85 @@ fn export(c: &Connection, u: &User, key: String) -> Api<Vec<u8>> {
         return Err(Error(Code::PAYLOAD_TOO_LARGE));
     }
     Ok(data)
+}
+
+#[test]
+fn reused_map_exports_only_the_current_readers_handle_and_editions() {
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    c.execute_batch(include_str!("../../../schema.sql"))
+        .unwrap();
+    c.execute_batch(include_str!("../../catalog.sql")).unwrap();
+    c.execute_batch(include_str!("../schema.sql")).unwrap();
+    c.execute_batch(include_str!("schema.sql")).unwrap();
+    c.execute_batch("INSERT INTO native_identity VALUES(1,'test',1,1);
+        UPDATE library_policy SET enabled=1;
+        INSERT INTO users VALUES('alice','alice','unused',1,1,'user'),('bob','bob','unused',1,1,'admin');
+        INSERT INTO libraries VALUES('home','Household','/unused');
+        INSERT INTO grants SELECT id,'home' FROM users;
+        INSERT INTO items VALUES ('e','home','text',1,1,'Example','Author','epub','[]');").unwrap();
+    let tracks=json!([{"rel":"a","mime":"audio/mpeg","bytes":100,"secs":12.0,"title":"sample",
+        "number":null,"total":null,"disc":0,"discs":null,"digest":digest("test-audio"),"stamp":"sample",
+        "album":"","author":""}]).to_string();
+    c.execute(
+        "INSERT INTO items VALUES('a','home','sound',1,1,'Example','Author','audio',?)",
+        [tracks],
+    )
+    .unwrap();
+    c.execute_batch(
+        "INSERT INTO pairs VALUES('e','a',1);
+        INSERT INTO work(id,owner,item,ebook,kind,state,bitrate,channels,updated) VALUES
+            ('internal-task','alice','a','e','timing','ready',0,0,1),
+            ('first-handle','alice','a','e','align','ready',0,0,2),
+            ('second-handle','bob','a','e','align','ready',0,0,3);
+        INSERT INTO timing_tasks VALUES('internal-task','internal-cache','auto');
+        INSERT INTO analysis_demand SELECT id,'internal-task',1,'sound','text',NULL,0
+            FROM work WHERE kind='align';",
+    )
+    .unwrap();
+    let e = book(&c, "alice", "e").unwrap();
+    let a = book(&c, "alice", "a").unwrap();
+    c.execute(
+        "INSERT INTO native_text VALUES('e',?,'[0]',NULL,'')",
+        [recording(&e.tracks)],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO native_maps SELECT id,?,?,?,1 FROM work",
+        params![
+            recording(&e.tracks),
+            recording(&a.tracks),
+            json!([{"words":100}]).to_string()
+        ],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO native_cues VALUES('internal-task',10,1,0,1)",
+        [],
+    )
+    .unwrap();
+    let bob = User {
+        id: "bob".into(),
+        name: "bob".into(),
+        role: "admin".into(),
+        login: "test".into(),
+        download: true,
+    };
+    let bytes = export(&c, &bob, "second-handle".into()).unwrap();
+    let data: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(data["id"], "second-handle");
+    assert_eq!(data["anchors"], json!([[10, 1, 0, 1]]));
+    assert!(!data.to_string().contains("internal"));
+    for hidden in ["first-handle", "internal-task", "internal-cache"] {
+        assert_eq!(
+            export(&c, &bob, hidden.into()).unwrap_err().0,
+            Code::NOT_FOUND
+        );
+    }
+    c.execute("DELETE FROM grants WHERE user='bob'", [])
+        .unwrap();
+    assert_eq!(
+        export(&c, &bob, "second-handle".into()).unwrap_err().0,
+        Code::NOT_FOUND
+    );
 }

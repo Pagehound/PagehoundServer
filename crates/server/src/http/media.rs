@@ -599,67 +599,233 @@ pub(super) async fn abs_cover(
     let h = compat::media_headers(h, &uri)?;
     let _slot = s.image_slot().await?;
     let b = s
-        .request(&h, false, move |c, u| book(c, &u.id, &item))
+        .listener(&h, false, move |c, u| cover_request(c, u, &item))
         .await?;
     render_cover(&s, b).await
 }
-pub(super) async fn render_cover(s: &App, b: Book) -> Api<Response> {
-    let key = b.id.clone();
-    let id = key.clone();
-    if let Some(bytes) = s
-        .run(move |c| {
-            Ok(c.query_row(
-                "SELECT cover FROM metadata WHERE item=? AND cover IS NOT NULL",
-                [id],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .optional()?)
-        })
-        .await?
-    {
-        return Ok((
-            [
-                (header::CONTENT_TYPE, "image/jpeg"),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            ],
-            bytes,
+
+// The item ID survives a move. Pin the authorized audience and metadata
+// together in the caller's transaction, before any blocking image work.
+pub(super) struct CoverRequest {
+    book: Book,
+    guard: CoverGuard,
+    override_image: Option<Vec<u8>>,
+}
+struct CoverGuard {
+    user: String,
+    login: String,
+    item: String,
+    library: String,
+    version: CoverVersion,
+}
+#[derive(PartialEq)]
+struct CoverVersion {
+    generation: String,
+    audience: i64,
+    metadata: i64,
+    capable: bool,
+}
+impl CoverVersion {
+    fn read(c: &Connection, user: &str, login: &str, item: &str, library: &str) -> Api<Self> {
+        c.query_row(
+            "SELECT i.digest,coalesce(a.revision,0),coalesce(m.revision,0),
+                EXISTS(SELECT 1 FROM private_sessions WHERE login=l.id)
+             FROM items i JOIN library_access g ON g.library=i.library
+             JOIN logins l ON l.user=g.user
+             LEFT JOIN managed_editions a ON a.item=i.id
+             LEFT JOIN metadata m ON m.item=i.id
+             WHERE g.user=?1 AND l.id=?2 AND i.id=?3 AND i.library=?4 AND i.active=1
+               AND l.expires>?5 AND l.access_until>?5",
+            params![user, login, item, library, now()],
+            |r| {
+                Ok(Self {
+                    generation: r.get(0)?,
+                    audience: r.get(1)?,
+                    metadata: r.get(2)?,
+                    capable: r.get(3)?,
+                })
+            },
         )
-            .into_response());
+        .optional()?
+        .ok_or(MISSING)
     }
+}
+impl CoverGuard {
+    fn key(&self) -> String {
+        let v = &self.version;
+        digest(
+            &json!([
+                self.user,
+                self.login,
+                self.item,
+                self.library,
+                v.generation,
+                v.audience,
+                v.metadata,
+                v.capable
+            ])
+            .to_string(),
+        )
+    }
+    fn verify(&self, c: &Connection) -> Api<()> {
+        let current = CoverVersion::read(c, &self.user, &self.login, &self.item, &self.library)?;
+        if current != self.version {
+            return Err(MISSING);
+        }
+        Ok(())
+    }
+}
+pub(super) fn original_cover_request(c: &Connection, u: &User, item: &str) -> Api<CoverRequest> {
+    let book = book(c, &u.id, item)?;
+    let guard = CoverGuard {
+        user: u.id.clone(),
+        login: u.login.clone(),
+        item: book.id.clone(),
+        library: book.library.clone(),
+        version: CoverVersion::read(c, &u.id, &u.login, item, &book.library)?,
+    };
+    Ok(CoverRequest {
+        book,
+        guard,
+        override_image: None,
+    })
+}
+pub(super) fn cover_request(c: &Connection, u: &User, item: &str) -> Api<CoverRequest> {
+    let mut request = original_cover_request(c, u, item)?;
+    request.override_image = c
+        .query_row(
+            "SELECT cover FROM metadata WHERE item=? AND cover IS NOT NULL",
+            [item],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(request)
+}
+
+async fn original_cover(s: &App, b: Book, guard: &CoverGuard) -> Api<Vec<u8>> {
+    let key = guard.key();
     let cached = s
         .covers
         .lock()
-        .unwrap()
+        .map_err(|_| BUSY)?
         .get(&key)
         .filter(|(when, _)| when.elapsed() < Duration::from_secs(60))
         .map(|(_, bytes)| bytes.clone());
-    let data = if let Some(hit) = cached {
-        hit
-    } else {
-        let gate = s.artwork.clone().acquire_owned().await.map_err(|_| BUSY)?;
-        let data = tokio::task::spawn_blocking(move || {
-            let _gate = gate;
+    if let Some(hit) = cached {
+        return Ok(hit);
+    }
+    let gate = s.artwork.clone().acquire_owned().await.map_err(|_| BUSY)?;
+    let managed = guard.version.audience != 0;
+    let data = tokio::task::spawn_blocking(move || {
+        let _gate = gate;
+        // A managed file may share its storage directory with unrelated
+        // editions. Only mounts have per-book sidecars.
+        if managed {
+            embedded(&b).and_then(thumbnail)
+        } else {
             artwork(&b)
-        })
-        .await
-        .map_err(|_| MISSING)?
-        .map_err(|_| MISSING)?;
-        let mut cache = s.covers.lock().unwrap();
-        if cache.len() >= 160 {
-            cache.clear()
         }
-        cache.insert(key, (Instant::now(), data.clone()));
-        data
+    })
+    .await
+    .map_err(|_| MISSING)?
+    .map_err(|_| MISSING)?;
+    let mut cache = s.covers.lock().map_err(|_| BUSY)?;
+    if cache.len() >= 160 {
+        cache.clear()
+    }
+    cache.insert(key, (Instant::now(), data.clone()));
+    Ok(data)
+}
+
+pub(super) async fn render_cover(s: &App, request: CoverRequest) -> Api<Response> {
+    let CoverRequest {
+        book,
+        guard,
+        override_image,
+    } = request;
+    let data = match override_image {
+        Some(bytes) => bytes,
+        None => original_cover(s, book, &guard).await?,
     };
     if data.is_empty() {
         return Err(MISSING);
     }
+    s.run(move |c| guard.verify(c)).await?;
     Ok((
         [
             (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "private, no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         data,
     )
         .into_response())
+}
+
+#[test]
+fn cover_cache_and_in_flight_requests_are_bound_to_the_authorized_version() {
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(include_str!("../schema.sql")).unwrap();
+    c.execute_batch(include_str!("catalog.sql")).unwrap();
+    c.execute_batch(
+        "UPDATE library_policy SET enabled=1;
+         INSERT INTO users(id,username,hash,download) VALUES('a','a','',0),('b','b','',0);
+         INSERT INTO libraries VALUES('shared','Household','/synthetic');
+         INSERT INTO grants VALUES('a','shared'),('b','shared');
+         INSERT INTO logins SELECT id,id,id,id,9223372036854775807,9223372036854775807 FROM users;
+         INSERT INTO private_sessions VALUES('a'),('b');
+         INSERT INTO items VALUES('book','shared','generation',1,0,'Title','Author','epub','[]');
+         INSERT INTO uploaded_books VALUES('book','synthetic');
+         INSERT INTO metadata VALUES('book','{}','{}',1,0,'test',x'aa',NULL);",
+    )
+    .unwrap();
+    let owner = authenticate(&c, "a").unwrap();
+    let peer = authenticate(&c, "b").unwrap();
+    let request = |u: &User| cover_request(&c, u, "book").unwrap();
+    let shared = request(&owner);
+    let other = request(&peer);
+    assert_ne!(shared.guard.key(), other.guard.key());
+    assert_eq!(shared.override_image, Some(vec![0xaa]));
+    assert!(
+        original_cover_request(&c, &owner, "book")
+            .unwrap()
+            .override_image
+            .is_none()
+    );
+    shared.guard.verify(&c).unwrap();
+    c.execute_batch(
+        "UPDATE items SET library=(SELECT library FROM private_libraries WHERE owner='a');
+         UPDATE metadata SET cover=x'bb';",
+    )
+    .unwrap();
+    let private = request(&owner);
+    assert_eq!(private.override_image, Some(vec![0xbb]));
+    assert_ne!(private.guard.key(), shared.guard.key());
+    assert!(matches!(
+        other.guard.verify(&c),
+        Err(Error(Code::NOT_FOUND))
+    ));
+    assert!(matches!(
+        cover_request(&c, &peer, "book"),
+        Err(Error(Code::NOT_FOUND))
+    ));
+    c.execute_batch("UPDATE items SET library='shared'; UPDATE metadata SET cover=NULL;")
+        .unwrap();
+    let promoted = request(&owner);
+    assert_ne!(promoted.guard.key(), shared.guard.key());
+    assert!(shared.guard.verify(&c).is_err());
+    assert!(private.guard.verify(&c).is_err());
+    c.execute("UPDATE metadata SET revision=revision+1", [])
+        .unwrap();
+    assert!(promoted.guard.verify(&c).is_err());
+    let pending = request(&peer);
+    c.execute("DELETE FROM grants WHERE user='b'", []).unwrap();
+    assert!(pending.guard.verify(&c).is_err());
+    let pending = request(&owner);
+    c.execute("DELETE FROM private_sessions WHERE login='a'", [])
+        .unwrap();
+    assert!(pending.guard.verify(&c).is_err());
+    let pending = request(&owner);
+    c.execute("UPDATE items SET active=0", []).unwrap();
+    assert!(pending.guard.verify(&c).is_err());
 }

@@ -52,7 +52,7 @@ impl Store {
             "import requires a fresh database with no accounts"
         );
         let lib: String = tx
-            .query_row("SELECT id FROM libraries WHERE name=?", [library], |r| {
+            .query_row("SELECT id FROM libraries WHERE name=? AND id NOT IN (SELECT library FROM private_libraries)", [library], |r| {
                 r.get(0)
             })
             .context("unknown destination library")?;

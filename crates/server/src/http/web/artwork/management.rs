@@ -2,11 +2,11 @@
 use super::*;
 
 impl Target {
-    fn cover(b: &Book, revision: i64) -> Self {
+    pub(super) fn cover(b: &Book, revision: &Review) -> Self {
         Self {
             kind: "covers".into(),
             item: b.id.clone(),
-            revision,
+            revision: revision.clone(),
         }
     }
 
@@ -14,7 +14,7 @@ impl Target {
         if self.portrait() { "portrait" } else { "cover" }
     }
 
-    fn verify(&self, c: &Connection, u: &User) -> Api<()> {
+    pub(super) fn verify(&self, c: &Connection, u: &User) -> Api<()> {
         if subject(c, u, &self.kind, &self.item)?.target != *self {
             return Err(CONFLICT);
         }
@@ -36,7 +36,7 @@ impl Previews {
         &self,
         u: &User,
         b: &Book,
-        revision: i64,
+        revision: &Review,
         jpeg: Vec<u8>,
     ) -> Api<String> {
         self.insert(u, &Target::cover(b, revision), jpeg)
@@ -46,7 +46,7 @@ impl Previews {
         &self,
         u: &User,
         b: &Book,
-        revision: i64,
+        revision: &Review,
         nonce: &str,
     ) -> Api<Vec<u8>> {
         self.selected(u, &Target::cover(b, revision), nonce)
@@ -101,11 +101,11 @@ fn editor(b: Subject) -> Json<Value> {
     if b.edited {
         actions.push(json!({
             "id":"restore","label":format!("Restore original {label}"),"destructive":true,
-            "confirmation":format!("Restore the original {label} for everyone in the library?")
+            "confirmation":format!("Restore the original {label} {}?", t.revision.audience())
         }));
     }
     Json(json!({
-        "title":format!("Change {label}"),"changed":false,"revision":t.revision.to_string(),
+        "title":format!("Change {label}"),"changed":false,"revision":t.revision.token,
         "sections":[{
             "title":metadata::native_text(&b.title, 1024),"actions":actions,
             "detail":"Only your search text is sent to the catalog. You can also upload a JPEG, PNG or WebP up to 8 MB."
@@ -121,21 +121,29 @@ async fn previews(s: &App, h: &HeaderMap, target: Target, photos: Api<Vec<Choice
         let mut actions = Vec::new();
         for photo in photos? {
             let nonce = state.previews.insert(u, &target, photo.jpeg)?;
-            let detail = [photo.name, photo.detail].into_iter()
+            let detail = [photo.name, photo.detail]
+                .into_iter()
                 .map(|v| metadata::native_text(&v, 1024))
-                .filter(|v| !v.is_empty()).collect::<Vec<_>>().join(" · ");
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
             actions.push(json!({
                 "id":"save","label":format!("Use {label}"),"detail":detail,
                 "image":nonce,"values":{"nonce":nonce},
-                "confirmation":format!("Use this {label} for everyone in the library?")
+                "confirmation":format!("Use this {label} {}?",target.revision.audience())
             }));
         }
-        let title = if actions.is_empty() {"No images found. Try another search or upload an image."} else {"Choose an image"};
+        let title = if actions.is_empty() {
+            "No images found. Try another search or upload an image."
+        } else {
+            "Choose an image"
+        };
         Ok(Json(json!({
-            "title":format!("Preview {label}"),"changed":false,"revision":target.revision.to_string(),
+            "title":format!("Preview {label}"),"changed":false,"revision":target.revision.token,
             "sections":[{"title":title,"actions":actions}]
         })))
-    }).await
+    })
+    .await
 }
 
 pub(in crate::http::web) async fn native_upload(
@@ -143,12 +151,23 @@ pub(in crate::http::web) async fn native_upload(
     h: HeaderMap,
     area: String,
     id: String,
-    file: manage::Upload,
+    form: Multipart,
 ) -> Reply {
+    let revision = h
+        .get("x-pagehound-revision")
+        .map(|v| v.to_str().map(str::to_owned).map_err(|_| BAD))
+        .transpose()?;
     let target = manage::request(&s, &h, false, move |c, u| {
-        Ok(subject(c, u, &area, &id)?.target)
+        let t = subject(c, u, &area, &id)?.target;
+        if let Some(revision) = revision {
+            t.revision.check(&revision)?;
+        } else if t.revision.requires_header {
+            return Err(CONFLICT);
+        }
+        Ok(t)
     })
     .await?;
+    let file = manage::file(form, false).await?;
     let permit = s.artwork.clone().try_acquire_owned().map_err(|_| BUSY)?;
     let photos = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -170,7 +189,7 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Comman
         f.only(&["source", "query"])?;
         let (target, query, source) = manage::request(&s, &h, false, move |c, u| {
             let t = subject(c, u, &f.area, &f.id)?.target;
-            f.check(&t.revision.to_string())?;
+            f.check(&t.revision.token)?;
             let source = f.get("source");
             let query = validate_search(&t, source, f.get("query"))?;
             Ok((t, query, source.to_owned()))
@@ -186,7 +205,6 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Comman
         if f.action.is_empty() {
             return Ok(editor(b));
         }
-        f.check(&t.revision.to_string())?;
         let photo = match f.action.as_str() {
             "save" => {
                 f.only(&["nonce"])?;
@@ -202,6 +220,7 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Comman
             }
             _ => return Err(BAD),
         };
+        f.check(&t.revision.token)?;
         replace(c, &b, photo)?;
         Ok(manage::changed(if t.portrait() {
             "Portrait updated."

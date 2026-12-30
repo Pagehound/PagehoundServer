@@ -31,7 +31,7 @@ enum Command {
     /// Read a password from stdin. Each --library grants access to one library.
     UserAdd {
         username: String,
-        #[arg(long, required = true)]
+        #[arg(long)]
         library: Vec<String>,
         #[arg(long)]
         download: bool,

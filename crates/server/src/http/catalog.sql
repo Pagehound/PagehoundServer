@@ -37,7 +37,29 @@ CREATE TABLE IF NOT EXISTS portrait_edits(
 CREATE TABLE IF NOT EXISTS uploaded_books(
  item TEXT PRIMARY KEY REFERENCES items, root TEXT UNIQUE NOT NULL
 ) STRICT;
+-- Failed file verification suspends just this edition until recovery.
+CREATE TABLE IF NOT EXISTS managed_pending(item TEXT PRIMARY KEY REFERENCES items) STRICT;
+CREATE TRIGGER IF NOT EXISTS uploads_before_activation BEFORE UPDATE OF enabled ON library_policy
+ WHEN OLD.enabled=0 AND NEW.enabled=1 AND EXISTS (SELECT 1 FROM managed_pending)
+ BEGIN SELECT RAISE(ABORT,'Finish upload verification first'); END;
 CREATE TABLE IF NOT EXISTS edition_aliases(
  item TEXT REFERENCES items ON DELETE CASCADE, source TEXT NOT NULL, external TEXT NOT NULL,
  PRIMARY KEY(item,source,external)
 ) STRICT;
+
+-- Track logical usage independently of any physical deduplication. Keep
+-- unattributed legacy uploads available for management without claiming them.
+CREATE TRIGGER IF NOT EXISTS remember_upload AFTER INSERT ON uploaded_books BEGIN
+ INSERT OR IGNORE INTO managed_editions(item,bytes)
+ SELECT id,coalesce((SELECT sum(json_extract(value,'$.bytes')) FROM json_each(tracks)),0)
+ FROM items WHERE id=NEW.item;
+END;
+INSERT OR IGNORE INTO managed_editions(item,bytes)
+ SELECT id,coalesce((SELECT sum(json_extract(value,'$.bytes')) FROM json_each(tracks)),0)
+ FROM items JOIN uploaded_books ON id=item WHERE id NOT IN (SELECT item FROM managed_editions);
+CREATE TRIGGER IF NOT EXISTS no_private_shelf BEFORE INSERT ON shelf_books
+ WHEN EXISTS(SELECT 1 FROM items i JOIN private_libraries p USING(library) WHERE i.id=NEW.item)
+ BEGIN SELECT RAISE(ABORT,'Shared shelves require a shared edition'); END;
+CREATE TRIGGER IF NOT EXISTS no_private_shelf_update BEFORE UPDATE OF item ON shelf_books
+ WHEN EXISTS(SELECT 1 FROM items i JOIN private_libraries p USING(library) WHERE i.id=NEW.item)
+ BEGIN SELECT RAISE(ABORT,'Shared shelves require a shared edition'); END;

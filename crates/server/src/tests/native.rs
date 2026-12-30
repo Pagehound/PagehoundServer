@@ -6,6 +6,7 @@ mod expiry;
 mod library;
 mod manage;
 mod management;
+mod private_libraries;
 mod tools;
 
 async fn sign_in(app: &Router, name: &str) -> Value {

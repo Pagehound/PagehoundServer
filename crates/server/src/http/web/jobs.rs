@@ -10,8 +10,11 @@ use std::{
 };
 mod align;
 mod convert;
+mod language;
 mod management;
+mod timing;
 pub(super) use management::{native, native_artifact};
+pub(super) use timing::{bind_cached, map_id};
 #[cfg(feature = "speech")]
 pub(crate) mod models;
 #[cfg(feature = "speech")]
@@ -27,6 +30,7 @@ pub(super) struct CommandForm {
     kind: String,
     bitrate: String,
     channels: i64,
+    audience: String,
 }
 
 pub(super) async fn submit(
@@ -35,8 +39,38 @@ pub(super) async fn submit(
     Form(f): Form<CommandForm>,
 ) -> Api<Response> {
     let raw = validate(&s, &h, &f.csrf)?;
-    let job = request(&s, raw, true, move |c, u, _| apply(c, u, f)).await?;
-    Ok(Redirect::to(&format!("/activity?job={job}")).into_response())
+    let target = request(&s, raw, true, move |c, u, _| {
+        // A browser can keep a form open while another client moves an
+        // edition. A job control identifies the job, a new start the ebook.
+        if libraries::activated(c)? || !f.audience.is_empty() {
+            let align = if f.op == "start" {
+                f.kind == "align"
+            } else {
+                c.prepare("SELECT 1 FROM reader_analysis WHERE id=? AND item=? AND user=?")?
+                    .exists(params![f.key, f.item, u.id])?
+            };
+            if align {
+                let audio = book(c, &u.id, &f.item)?;
+                let ebook = other(c, u, &audio)?.ok_or(CONFLICT)?;
+                if editions::choice(c, u, &audio, &ebook)? != f.audience {
+                    return Err(CONFLICT);
+                }
+            }
+        }
+        let job = apply(c, u, f)?;
+        // An approval removes the shared request from the approver's list.
+        // Only the requesting reader can follow the resulting job.
+        if c.prepare("SELECT 1 FROM work WHERE id=? AND kind='align' AND owner<>?")?
+            .exists(params![job, u.id])?
+            && libraries::activated(c)?
+        {
+            Ok("/activity".to_owned())
+        } else {
+            Ok(format!("/activity?job={job}"))
+        }
+    })
+    .await?;
+    Ok(Redirect::to(&target).into_response())
 }
 
 pub(super) fn alignment(c: &Connection, u: &User, item: &str, key: &str, op: &str) -> Api<String> {
@@ -51,6 +85,24 @@ pub(super) fn alignment(c: &Connection, u: &User, item: &str, key: &str, op: &st
             ..Default::default()
         },
     )
+}
+
+// Conversion tags, filenames and artwork are only reviewed for the current audience.
+pub(super) fn audience(c: &Connection, b: &Book) -> Api<String> {
+    let revision = c.query_row(
+        "SELECT coalesce((SELECT revision FROM managed_editions WHERE item=?),0)",
+        [&b.id],
+        |r| r.get::<_, i64>(0),
+    )?;
+    Ok(digest(
+        &json!([
+            b.id,
+            b.library,
+            revision,
+            crate::catalog::recording(&b.tracks)
+        ])
+        .to_string(),
+    ))
 }
 
 fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
@@ -69,12 +121,22 @@ fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
                 if e.id != f.key {
                     return Err(CONFLICT);
                 }
+                if c.prepare("SELECT 1 FROM reader_analysis WHERE user=? AND item=? AND ebook=? AND state IN ('queued','running','paused','requested','stopping')")?
+                    .exists(params![u.id,b.id,e.id])? {return Err(CONFLICT)}
                 if !access.analyze {
+                    if libraries::private(c, &b.library)? || libraries::private(c, &e.library)? {
+                        return Err(FORBIDDEN);
+                    }
                     state = "requested"
                 }
-                ebook = Some(e.id);
+                ebook = Some(e);
             }
             "mp3" | "opus" | "m4b" if access.convert => {
+                if (libraries::activated(c)? || !f.audience.is_empty())
+                    && f.audience != audience(c, &b)?
+                {
+                    return Err(CONFLICT);
+                }
                 if !BITRATES.iter().any(|(v, _)| *v == f.bitrate) || ![1, 2].contains(&f.channels) {
                     return Err(BAD);
                 }
@@ -90,18 +152,25 @@ fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
             _ => return Err(FORBIDDEN),
         }
         let key = id();
-        if c.execute("INSERT OR IGNORE INTO work(id,owner,item,ebook,kind,state,bitrate,channels,updated) VALUES(?,?,?,?,?,?,?,?,?)",params![key,u.id,b.id,ebook,f.kind,state,bitrate,f.channels,now()])?==0{return Err(CONFLICT)}
+        if c.execute("INSERT OR IGNORE INTO work(id,owner,item,ebook,kind,state,bitrate,channels,updated) VALUES(?,?,?,?,?,?,?,?,?)",params![key,u.id,b.id,ebook.as_ref().map(|e|&e.id),f.kind,state,bitrate,f.channels,now()])?==0{return Err(CONFLICT)}
+        if let Some(e) = ebook
+            && state == "queued"
+        {
+            timing::attach(c, &key, &u.id, &e, &b, None)?;
+        }
         return Ok(key);
     }
-    let (state, kind, ebook) = c
+    let (state, kind, ebook,owner) = c
         .query_row(
-            "SELECT state,kind,ebook FROM work WHERE id=? AND item=?",
-            params![f.key, b.id],
+            "SELECT state,kind,ebook,owner FROM current_work WHERE id=? AND item=?
+                AND (kind<>'align' OR EXISTS(SELECT 1 FROM reader_analysis x WHERE x.id=current_work.id AND x.user=?))",
+            params![f.key, b.id,u.id],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             },
         )
@@ -111,7 +180,7 @@ fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
         return Err(CONFLICT);
     }
     if !(if kind == "align" {
-        access.analyze
+        access.analyze || (f.op == "cancel" && owner == u.id)
     } else {
         access.convert
     }) {
@@ -125,11 +194,25 @@ fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
         _ => return Err(CONFLICT),
     };
     if c.execute(
-        "UPDATE OR IGNORE work SET state=?,owner=?,updated=?,auto=0,claim='',note='' WHERE id=?",
+        "UPDATE OR IGNORE work SET state=?,owner=CASE WHEN kind='align' THEN owner ELSE ? END,updated=?,auto=0,claim='',note='' WHERE id=?",
         params![next, u.id, now(), f.key],
     )? != 1
     {
         return Err(CONFLICT);
+    }
+    if kind == "align" && next == "queued" {
+        let e = book(c, &u.id, ebook.as_deref().ok_or(CONFLICT)?)?;
+        if state == "requested" {
+            if !c
+                .prepare("SELECT 1 FROM joined_books WHERE user=? AND ebook=? AND audio=?")?
+                .exists(params![owner, e.id, b.id])?
+            {
+                return Err(CONFLICT);
+            }
+            timing::attach(c, &f.key, &owner, &e, &b, Some(&u.id))?;
+        } else {
+            timing::resume(c, &f.key, &owner, &e, &b, &u.id)?;
+        }
     }
     if next == "canceled" {
         c.execute("DELETE FROM cues WHERE job=?", [&f.key])?;
@@ -161,7 +244,7 @@ pub(crate) fn start(store: Store) -> Result<()> {
     crate::storage::uploads::cleanup(&store, &c)?;
     reconcile(&c).map_err(|_| anyhow::anyhow!("catalog pairing failed"))?;
     c.execute(
-        "UPDATE work SET state='queued',claim='' WHERE state='running'",
+        "UPDATE work SET state=CASE WHEN kind='timing' THEN 'waiting' ELSE 'queued' END,claim='' WHERE state='running'",
         [],
     )?;
     let path = store.0.join("outputs");
@@ -188,14 +271,22 @@ pub(crate) fn start(store: Store) -> Result<()> {
             });
         }
     });
+    // Queue matching demands even when the only worker is busy. Maintenance
+    // never starts a model or encoder and consumes no processing slots.
+    let upkeep = store.clone();
+    thread::spawn(move || {
+        loop {
+            if let Ok(c) = upkeep.connect() {
+                let _ = maintain(&c, &upkeep);
+            }
+            thread::sleep(Duration::from_secs(3));
+        }
+    });
     for index in 0..3 {
         let db = store.clone();
         thread::spawn(move || {
             loop {
                 if let Ok(mut c) = db.connect() {
-                    if index == 0 {
-                        let _ = maintain(&c, &db);
-                    }
                     let _ = dispatch(&mut c, &db, index);
                 }
                 thread::sleep(Duration::from_secs(3));
@@ -209,6 +300,7 @@ fn config(c: &Connection, k: &str, d: &str) -> String {
     setting(c, k, d).unwrap_or_else(|_| d.into())
 }
 fn maintain(c: &Connection, store: &Store) -> Result<()> {
+    crate::storage::uploads::maintain(store, c)?;
     c.execute(
         "DELETE FROM marks WHERE id IN (SELECT id FROM removed_marks WHERE until<?)",
         [now()],
@@ -245,10 +337,14 @@ fn maintain(c: &Connection, store: &Store) -> Result<()> {
             c.execute("UPDATE work SET state='removed' WHERE id=?", [key])?;
         }
     }
-    if config(c, "auto", "no") == "yes" {
-        c.execute("INSERT OR IGNORE INTO work(id,owner,item,ebook,kind,state,bitrate,channels,updated,auto)
-          SELECT ?1,j.user,j.audio,j.ebook,'align','queued',0,0,?2,1 FROM joined_books j JOIN users u ON u.id=j.user
-          WHERE u.active AND u.role IN ('admin','root') AND NOT EXISTS(SELECT 1 FROM work w WHERE w.ebook=j.ebook AND w.item=j.audio AND w.kind='align') LIMIT 1",params![id(),now()])?;
+    let auto = cfg!(feature = "speech") && config(c, "auto", "no") == "yes";
+    if auto || c.prepare("SELECT 1 FROM pending_timings")?.exists([])? {
+        let tx = rusqlite::Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+        bind_cached(&tx).map_err(|_| anyhow::anyhow!("Binding completed analysis"))?;
+        if auto {
+            timing::automatic(&tx).map_err(|_| anyhow::anyhow!("Scheduling analysis"))?;
+        }
+        tx.commit()?;
     }
     Ok(())
 }
@@ -269,11 +365,17 @@ struct Job<'a> {
 }
 impl Job<'_> {
     fn check(&self) -> Result<()> {
-        ensure!(self.c.prepare("SELECT 1 FROM work w JOIN users u ON w.owner=u.id JOIN items i ON w.item=i.id
-          JOIN grants g ON g.user=u.id AND g.library=i.library WHERE w.id=? AND w.claim=? AND state='running'
-          AND u.active AND i.active=1 AND EXISTS(SELECT 1 FROM effective_permissions p WHERE p.id=u.id AND CASE WHEN w.kind='align' THEN p.analyze ELSE p.convert END)
-          AND ((w.kind='align' AND EXISTS(SELECT 1 FROM joined_books j WHERE j.user=u.id AND j.ebook=w.ebook AND j.audio=w.item))
-          OR (w.kind!='align' AND u.download))")?.exists(params![self.key,self.claim])?,"Stopped or access changed");
+        ensure!(
+            self.c
+                .prepare_cached(
+                    "SELECT 1 FROM work w WHERE w.id=?1 AND w.claim=?2 AND w.state='running'
+            AND (EXISTS(SELECT 1 FROM authorized_work v WHERE v.id=w.id)
+            OR (w.kind='timing' AND EXISTS(SELECT 1 FROM authorized_work v JOIN work r ON r.id=v.id
+              WHERE v.task=w.id AND r.state='running' AND r.claim=w.claim)))"
+                )?
+                .exists(params![self.key, self.claim])?,
+            "Stopped or access changed"
+        );
         Ok(())
     }
     fn checkpoint(&self, progress: i64, cursor: i64) -> Result<()> {
@@ -292,6 +394,9 @@ impl Job<'_> {
             )? == 1,
             "Interrupted"
         );
+        if self.kind == "timing" {
+            timing::checkpoint(self.c, &self.key, &self.claim)?;
+        }
         Ok(())
     }
     fn command(&self, cmd: &mut Command, limit: u64) -> Result<()> {
@@ -400,7 +505,14 @@ impl std::error::Error for GpuBusy {}
 fn next_job(c: &Connection, window: bool, wait: Option<GpuBusy>) -> Result<Option<String>> {
     let note = wait.map_or("", GpuBusy::note);
     c.execute("UPDATE work SET note=CASE WHEN auto=0 OR ?2 THEN ?1 ELSE '' END WHERE kind='align' AND state='queued' AND note<>CASE WHEN auto=0 OR ?2 THEN ?1 ELSE '' END",params![note,window])?;
-    Ok(c.query_row("SELECT id FROM work WHERE state='queued' AND (auto=0 OR ?1) AND (kind!='align' OR NOT ?2) ORDER BY auto,updated LIMIT 1",params![window,wait.is_some()],|r|r.get(0)).optional()?)
+    Ok(c.query_row(
+        "SELECT w.id FROM work w LEFT JOIN analysis_turns t ON t.user=w.owner AND w.kind='align'
+      WHERE w.state='queued' AND (w.auto=0 OR ?1) AND (w.kind!='align' OR NOT ?2)
+      ORDER BY w.auto,max(coalesce(t.scheduled,0),w.updated),coalesce(t.scheduled,0),w.updated,w.rowid LIMIT 1",
+        params![window, wait.is_some()],
+        |r| r.get(0),
+    )
+    .optional()?)
 }
 fn requeue(c: &Connection, key: &str, claim: &str, reason: GpuBusy) -> Result<()> {
     c.execute("UPDATE work SET state='queued',claim='',processor='',note=? WHERE id=? AND claim=? AND state='running'",params![reason.note(),key,claim])?;
@@ -443,6 +555,11 @@ fn dispatch(c: &mut Connection, s: &Store, index: usize) -> Result<()> {
     #[cfg(not(feature = "speech"))]
     let wait = None;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE work SET state='canceled',claim='',updated=? WHERE state='queued'
+        AND NOT EXISTS(SELECT 1 FROM authorized_work v WHERE v.id=work.id)",
+        [now()],
+    )?;
     let Some(key) = next_job(
         &tx,
         window,
@@ -453,10 +570,15 @@ fn dispatch(c: &mut Connection, s: &Store, index: usize) -> Result<()> {
         return Ok(());
     };
     let claim = id();
-    tx.execute(
-        "UPDATE work SET state='running',note='',claim=?,updated=?,seconds=CASE WHEN kind='align' THEN seconds ELSE 0 END WHERE id=?",
-        params![claim, now(), key],
-    )?;
+    let worker = timing::claim(&tx, &key, &claim)?;
+    let shared = worker != key;
+    let key = worker;
+    if !shared {
+        tx.execute(
+            "UPDATE work SET state='running',note='',claim=?,updated=?,seconds=CASE WHEN kind='align' THEN seconds ELSE 0 END WHERE id=?",
+            params![claim, now(), key],
+        )?;
+    }
     tx.commit()?;
     let run = || -> Result<&'static str> {
         let (user, item, ebook, kind, bitrate, channels, cursor) = c.query_row(
@@ -476,13 +598,23 @@ fn dispatch(c: &mut Connection, s: &Store, index: usize) -> Result<()> {
         )?;
         let get =
             |item: &str| book(c, &user, item).map_err(|_| anyhow::anyhow!("Edition unavailable"));
+        let audio = get(&item);
+        let text = ebook.as_deref().map(get).transpose();
+        if shared {
+            let (Ok(a), Ok(Some(e))) = (&audio, &text) else {
+                return Ok("queued");
+            };
+            if !timing::matches(c, &key, e, a)? {
+                return Ok("queued");
+            }
+        }
         let job = Job {
             c,
             store: s,
             key: key.clone(),
             claim: claim.clone(),
-            book: get(&item)?,
-            ebook: ebook.as_deref().map(get).transpose()?,
+            book: audio?,
+            ebook: text?,
             kind,
             bitrate,
             channels,
@@ -491,7 +623,7 @@ fn dispatch(c: &mut Connection, s: &Store, index: usize) -> Result<()> {
             previous: c.query_row("SELECT seconds FROM work WHERE id=?", [&key], |r| r.get(0))?,
         };
         job.check()?;
-        if job.kind == "align" {
+        if matches!(job.kind.as_str(), "align" | "timing") {
             align::run(&job)
         } else {
             convert::run(&job)
@@ -502,6 +634,9 @@ fn dispatch(c: &mut Connection, s: &Store, index: usize) -> Result<()> {
     if let Err(e) = &result
         && let Some(reason) = e.downcast_ref::<GpuBusy>()
     {
+        if shared {
+            return timing::finish(c, &key, &claim, "queued", reason.note());
+        }
         return requeue(c, &key, &claim, *reason);
     }
     let (state, note) = match result {
@@ -517,8 +652,12 @@ fn dispatch(c: &mut Connection, s: &Store, index: usize) -> Result<()> {
             },
         ),
     };
+    if shared {
+        return timing::finish(c, &key, &claim, state, note);
+    }
     let ttl = config(c, "zip", "7").parse::<i64>().unwrap_or(7) * 86400000;
-    c.execute("UPDATE work SET state=?,note=?,updated=?,claim='',progress=CASE WHEN ?='failed' THEN progress ELSE 100 END,expires=CASE WHEN kind IN ('mp3','opus') THEN ? END WHERE id=? AND claim=? AND state='running'" ,params![state,note,now(),state,now()+ttl,key,claim])?;
+    c.execute("UPDATE work SET state=?,note=?,updated=?,claim='',progress=CASE WHEN ?='failed' THEN progress ELSE 100 END,expires=CASE WHEN kind IN ('mp3','opus') THEN ? END WHERE id=? AND claim=? AND state='running' AND EXISTS(SELECT 1 FROM authorized_work v WHERE v.id=work.id)" ,params![state,note,now(),state,now()+ttl,key,claim])?;
+    c.execute("UPDATE work SET state='canceled',claim='',updated=? WHERE id=? AND claim=? AND state='running'",params![now(),key,claim])?;
     Ok(())
 }
 
@@ -531,7 +670,7 @@ fn open_artifact(
 ) -> Api<(Book, bool)> {
     let (item, kind) = c
         .query_row(
-            "SELECT item,kind FROM work WHERE id=? AND state='ready' AND ebook IS NULL
+            "SELECT item,kind FROM current_work WHERE id=? AND state='ready' AND ebook IS NULL
          AND kind IN ('m4b','mp3','opus') AND (expires IS NULL OR expires>?)",
             params![key, now()],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
@@ -561,19 +700,21 @@ pub(super) async fn artifact(
     Query(q): Query<Options>,
 ) -> Api<Response> {
     let path = s.store.0.join("outputs");
-    let (b, login, download) = request(&s, cookie(&h).ok_or(DENIED)?, false, move |c, u, _| {
-        let (b, download) = open_artifact(c, u, &path, key, q.view == "play")?;
-        Ok((b, u.login.clone(), download))
-    })
-    .await?;
-    stream::browser(s, h, method, b, 1, login, download).await
+    let (b, login, download, job) =
+        request(&s, cookie(&h).ok_or(DENIED)?, false, move |c, u, _| {
+            let (b, download) = open_artifact(c, u, &path, key.clone(), q.view == "play")?;
+            Ok((b, u.login.clone(), download, key))
+        })
+        .await?;
+    stream::browser_output(s, h, method, b, login, download, job).await
 }
 
 #[test]
 fn waiting_does_not_block_conversions_or_undo_user_actions() {
     let c = Connection::open_in_memory().unwrap();
-    c.execute_batch("CREATE TABLE work(id,kind,state,auto,updated,claim,processor,note,progress,cursor,seconds);
- INSERT INTO work VALUES('a','align','queued',0,1,'','','',42,100,32),('b','m4b','queued',0,2,'','','',0,0,0);").unwrap();
+    c.execute_batch("CREATE TABLE work(id,kind,state,auto,updated,claim,processor,note,progress,cursor,seconds,owner);
+ CREATE TABLE analysis_turns(user,scheduled);
+ INSERT INTO work VALUES('a','align','queued',0,1,'','','',42,100,32,'u'),('b','m4b','queued',0,2,'','','',0,0,0,'u');").unwrap();
     assert_eq!(
         next_job(&c, true, Some(GpuBusy::Starting))
             .unwrap()
@@ -624,7 +765,9 @@ fn waiting_does_not_block_conversions_or_undo_user_actions() {
 #[cfg(test)]
 fn worker_fixture<'a>(c: &'a Connection, store: &'a Store) -> Job<'a> {
     c.execute_batch(include_str!("../../schema.sql")).unwrap();
+    c.execute_batch(include_str!("../catalog.sql")).unwrap();
     c.execute_batch(include_str!("schema.sql")).unwrap();
+    c.execute_batch(include_str!("native/schema.sql")).unwrap();
     c.execute_batch("INSERT INTO users VALUES('u','dev','unused',1,1,'user');
  INSERT INTO libraries VALUES('l','A','/a'),('e','B','/b');
  INSERT INTO grants VALUES('u','l'),('u','e');
@@ -666,7 +809,15 @@ fn worker_rechecks_both_rights_and_grants() {
     c.execute("DELETE FROM grants WHERE library='e'", [])
         .unwrap();
     assert!(j.check().is_err());
-    c.execute_batch("INSERT INTO grants VALUES('u','e');INSERT INTO managers VALUES('u');UPDATE user_permissions SET analyze=0;").unwrap();
+    c.execute("INSERT INTO grants VALUES('u','e')", []).unwrap();
+    assert!(j.check().is_err());
+    // A regrant cannot revive the old claim. Simulate a new worker for the
+    // remaining checks of the individual analysis and conversion permissions.
+    c.execute("UPDATE work SET state='running',claim='claim'", [])
+        .unwrap();
+    j.check().unwrap();
+    c.execute_batch("INSERT INTO managers VALUES('u');UPDATE user_permissions SET analyze=0;")
+        .unwrap();
     assert!(j.check().is_err());
     c.execute("UPDATE work SET kind='m4b',ebook=NULL", [])
         .unwrap();

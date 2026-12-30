@@ -18,10 +18,12 @@ mod editions;
 mod handoff;
 mod import;
 pub(crate) mod jobs;
+pub(super) mod libraries;
 mod manage;
 mod members;
 mod metadata;
 pub(crate) mod native;
+mod sharing;
 use members::rights;
 mod ratings;
 mod settings;
@@ -126,6 +128,8 @@ pub(super) fn routes(server: App) -> Router<App> {
         .route("/upload", get(page))
         .route("/web/uploads", post(uploads::begin))
         .route("/web/uploads/{id}/check", post(uploads::check))
+        .route("/web/uploads/{id}/review", post(uploads::review))
+        .route("/web/uploads/{id}/result", post(uploads::result))
         .route("/web/uploads/{id}/publish", post(uploads::publish))
         .route("/web/uploads/{id}/cancel", post(uploads::cancel))
         .route("/add-reader", get(page))
@@ -167,7 +171,9 @@ pub(super) fn routes(server: App) -> Router<App> {
             "/web/import",
             post(themes::upload).layer(DefaultBodyLimit::max(9 * 1024 * 1024)),
         )
+        .merge(sharing::web_routes())
         .layer(axum::middleware::from_fn_with_state(server, web_headers))
+        .merge(sharing::routes())
 }
 
 async fn web_headers(
@@ -332,6 +338,7 @@ async fn request<T: Send + 'static>(
             TransactionBehavior::Deferred
         })?;
         let user = authenticate(&tx, &access(&raw))?;
+        libraries::restrict(&tx, &user, false)?;
         let result = work(&tx, &user, &csrf(&raw))?;
         tx.commit()?;
         Ok(result)
@@ -489,6 +496,7 @@ fn enc(s: &str) -> String {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Options {
+    scope: String,
     job: String,
     via: String,
     series: String,
@@ -567,7 +575,10 @@ async fn photo(State(s): State<App>, h: HeaderMap, Path(id): Path<String>) -> Ap
 async fn cover(State(s): State<App>, h: HeaderMap, Path(item): Path<String>) -> Api<Response> {
     let raw = cookie(&h).ok_or(DENIED)?;
     let _slot = s.image_slot().await?;
-    let b = request(&s, raw, false, move |c, u, _| book(c, &u.id, &item)).await?;
+    let b = request(&s, raw, false, move |c, u, _| {
+        media::cover_request(c, u, &item)
+    })
+    .await?;
     media::render_cover(&s, b).await
 }
 async fn file(

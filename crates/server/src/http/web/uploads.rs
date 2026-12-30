@@ -1,11 +1,20 @@
 //! Uploads are private drafts until the owner confirms the inspected edition.
 //! No filesystem path is accepted from the client.
 use super::*;
+mod page;
+mod publish;
+mod review;
+#[cfg(test)]
+mod tests;
 use crate::{
     catalog::{self, Track},
     storage::uploads as files,
 };
 use axum::{Extension, extract::FromRequestParts, http::request::Parts};
+pub(super) use page::page;
+pub(super) use publish::{publish, result};
+pub(super) use review::review;
+use review::{Decision, Info};
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -22,10 +31,18 @@ struct Part {
     name: String,
     size: u64,
 }
+impl Part {
+    fn filename(&self, index: usize) -> Api<String> {
+        let ext = files::extension(&self.name).map_err(|_| BAD)?;
+        Ok(format!("{:03}.{ext}", index + 1))
+    }
+}
 #[derive(Deserialize)]
 pub(super) struct Manifest {
     library: String,
     files: Vec<Part>,
+    #[serde(default)]
+    review: bool,
 }
 impl Manifest {
     fn size(&self) -> Api<u64> {
@@ -59,11 +76,13 @@ struct Draft {
     index: usize,
     offset: u64,
     tracks: Vec<Track>,
+    names: Vec<String>,
+    decision: Option<Decision>,
+    evidence: Value,
 }
 struct Slot {
     user: String,
     login: String,
-    library: String,
     touched: Instant,
     reserved: u64,
     draft: Arc<Mutex<Draft>>,
@@ -76,19 +95,82 @@ impl Uploads {
             drafts.retain(|_, s| s.login != login);
         }
     }
-    fn get(&self, key: &str, u: &User, c: &Connection) -> Api<Arc<Mutex<Draft>>> {
-        let (library, draft) = {
-            let mut map = self.0.lock().map_err(|_| BUSY)?;
-            let slot = map
-                .get_mut(key)
-                .filter(|s| s.login == u.login && s.touched.elapsed() < IDLE)
-                .ok_or(MISSING)?;
-            slot.touched = Instant::now();
-            (slot.library.clone(), slot.draft.clone())
-        };
-        allow(c, u, &library)?;
-        Ok(draft)
+    // None means the last upload entitlement was lost. Commit disposal of
+    // the reservation before returning the permission error to the caller.
+    fn get(&self, key: &str, u: &User, c: &Connection) -> Api<Option<Arc<Mutex<Draft>>>> {
+        compatible(c, u)?;
+        let mut map = self.0.lock().map_err(|_| BUSY)?;
+        let slot = map
+            .get_mut(key)
+            .filter(|s| s.login == u.login && s.user == u.id && s.touched.elapsed() < IDLE)
+            .ok_or(MISSING)?;
+        let choices = destinations(c, u)?;
+        if !choices.iter().any(|l| l["visibility"] == "private") {
+            c.execute("DELETE FROM upload_reservations WHERE draft=?", [key])?;
+        }
+        if choices.is_empty() {
+            // Legacy pre-activation clients retain their old permission checks.
+            if libraries::activated(c)? {
+                map.remove(key);
+            }
+            return Ok(None);
+        }
+        slot.touched = Instant::now();
+        c.execute(
+            "UPDATE upload_reservations SET expires=? WHERE draft=?",
+            params![deadline(), key],
+        )?;
+        Ok(Some(slot.draft.clone()))
     }
+}
+
+pub(in crate::http) fn init(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS upload_receipts(
+        generation INTEGER NOT NULL,user TEXT NOT NULL REFERENCES users,operation TEXT NOT NULL,
+        draft TEXT NOT NULL,request TEXT NOT NULL,item TEXT NOT NULL,library TEXT NOT NULL,revision INTEGER NOT NULL,
+        PRIMARY KEY(generation,user,operation)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS upload_reservations(
+        user TEXT PRIMARY KEY REFERENCES users,login TEXT NOT NULL REFERENCES logins ON DELETE CASCADE,
+        draft TEXT NOT NULL UNIQUE,bytes INTEGER NOT NULL,expires INTEGER NOT NULL
+    ) STRICT;
+    -- A restart loses all temporary drafts, but never a committed receipt.
+    DELETE FROM upload_reservations;")
+}
+fn deadline() -> i64 {
+    now() + IDLE.as_millis() as i64
+}
+fn compatible(c: &Connection, u: &User) -> Api<()> {
+    if libraries::activated(c)? && !libraries::capable(c, u)? {
+        return Err(Error(Code::UPGRADE_REQUIRED));
+    }
+    Ok(())
+}
+fn destinations(c: &Connection, u: &User) -> Api<Vec<Value>> {
+    compatible(c, u)?;
+    libraries::destinations(c, u)?
+        .as_array()
+        .cloned()
+        .ok_or(FORBIDDEN)
+}
+fn destination(c: &Connection, u: &User, lib: &str) -> Api<Value> {
+    destinations(c, u)?
+        .into_iter()
+        .find(|l| l["id"] == lib)
+        .ok_or(FORBIDDEN)
+}
+// The caller holds the immediate transaction. Release this draft's previous
+// reservation before testing the new one, so a failed change rolls back both.
+fn reserve(c: &Connection, u: &User, key: &str, dest: &Value, bytes: u64) -> Api<()> {
+    c.execute("DELETE FROM upload_reservations WHERE draft=?", [key])?;
+    if dest["visibility"] == "private" {
+        libraries::quota(c, &u.id, bytes as i64)?;
+        c.execute(
+            "INSERT INTO upload_reservations VALUES(?,?,?,?,?)",
+            params![u.id, u.login, key, bytes as i64, deadline()],
+        )?;
+    }
+    Ok(())
 }
 pub(in crate::http) fn sweep(s: &App) {
     let weak = Arc::downgrade(s);
@@ -104,41 +186,47 @@ pub(in crate::http) fn sweep(s: &App) {
 // Access tokens rotate hourly. Drafts belong to the device login, so a refresh
 // must not lose an upload. Each operation still requires unexpired access.
 fn retain_live(c: &Connection, drafts: &mut HashMap<String, Slot>) -> Api<()> {
-    let mut st = c.prepare(
+    let mut st=c.prepare(
         "SELECT 1 FROM logins l JOIN effective_permissions p ON p.id=l.user
-         JOIN grants g ON g.user=l.user JOIN users u ON u.id=l.user
-         WHERE l.id=?1 AND l.expires>?2 AND g.library=?3 AND p.upload AND u.active
-         AND (l.access_until>?2 OR EXISTS(SELECT 1 FROM native_devices WHERE login=l.id))",
+        JOIN users u ON u.id=l.user CROSS JOIN library_policy a
+        WHERE l.id=?1 AND l.expires>?2 AND u.active AND
+        (l.access_until>?2 OR EXISTS(SELECT 1 FROM native_devices WHERE login=l.id))
+        AND (a.enabled=0 OR EXISTS(SELECT 1 FROM private_sessions WHERE login=l.id))
+        AND ((p.upload AND EXISTS(SELECT 1 FROM grants WHERE user=l.user)) OR
+             (p.private_upload AND a.enabled=1 AND EXISTS(SELECT 1 FROM private_libraries WHERE owner=l.user)))")?;
+    let mut expired = Vec::new();
+    for (key, slot) in drafts.iter() {
+        if slot.touched.elapsed() >= IDLE || !st.exists(params![slot.login, now()])? {
+            expired.push(key.clone());
+        }
+    }
+    for key in expired {
+        c.execute("DELETE FROM upload_reservations WHERE draft=?", [&key])?;
+        drafts.remove(&key);
+    }
+    // A capable reader may keep a draft after losing private upload access.
+    // The private reservation must not block an unrelated operation.
+    c.execute(
+        "DELETE FROM upload_reservations WHERE expires<=? OR
+        NOT EXISTS(SELECT 1 FROM effective_permissions p,library_policy a WHERE
+        p.id=upload_reservations.user AND p.private_upload AND a.enabled=1)",
+        [now()],
     )?;
-    drafts.retain(|_, slot| {
-        slot.touched.elapsed() < IDLE
-            && st
-                .exists(params![slot.login, now(), slot.library])
-                .unwrap_or(true)
-    });
     Ok(())
 }
-
 pub(super) async fn prune(s: &App) {
     let app = s.clone();
     let _ = s
         .run(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut drafts = app.uploads.0.lock().map_err(|_| BUSY)?;
-            retain_live(c, &mut drafts)
+            retain_live(&tx, &mut drafts)?;
+            tx.commit()?;
+            Ok(())
         })
         .await;
 }
 
-fn allow(c: &Connection, u: &User, lib: &str) -> Api<()> {
-    if !rights(c, u)?.upload
-        || !c
-            .prepare("SELECT 1 FROM grants WHERE user=? AND library=?")?
-            .exists(params![u.id, lib])?
-    {
-        return Err(FORBIDDEN);
-    }
-    Ok(())
-}
 // This extension is installed on the native router only. The choice of
 // authentication method never comes from request headers or form fields.
 #[derive(Clone)]
@@ -147,6 +235,7 @@ pub(super) fn native_routes(limit: usize) -> Router<App> {
     Router::new()
         .route("/v1/uploads", post(begin))
         .route("/v1/uploads/{id}/check", post(check))
+        .route("/v1/uploads/{id}/review", post(review))
         .route("/v1/uploads/{id}/publish", post(publish))
         .route("/v1/uploads/{id}/cancel", post(cancel))
         .layer(DefaultBodyLimit::max(limit))
@@ -177,14 +266,30 @@ impl FromRequestParts<App> for Session {
     }
 }
 impl Session {
-    async fn read<T: Send + 'static>(
+    async fn with_draft<T: Send + 'static>(
+        &self,
+        s: &App,
+        key: String,
+        work: impl FnOnce(&Connection, &User, &str, Arc<Mutex<Draft>>) -> Api<T> + Send + 'static,
+    ) -> Api<T> {
+        let app = s.clone();
+        self.transaction(s, move |c, u| {
+            app.uploads
+                .get(&key, u, c)?
+                .map(|d| work(c, u, &key, d))
+                .transpose()
+        })
+        .await?
+        .ok_or(FORBIDDEN)
+    }
+    async fn transaction<T: Send + 'static>(
         &self,
         s: &App,
         work: impl FnOnce(&Connection, &User) -> Api<T> + Send + 'static,
     ) -> Api<T> {
         match self {
-            Self::Browser(raw) => request(s, raw.clone(), false, move |c, u, _| work(c, u)).await,
-            Self::Device(h) => manage::request(s, h, false, work).await,
+            Self::Browser(raw) => request(s, raw.clone(), true, move |c, u, _| work(c, u)).await,
+            Self::Device(h) => manage::request(s, h, true, work).await,
         }
     }
 }
@@ -195,8 +300,8 @@ pub(super) async fn begin(
 ) -> Reply {
     let a = s.clone();
     let (result, login) = session
-        .read(&s, move |c, u| {
-            allow(c, u, &m.library)?;
+        .transaction(&s, move |c, u| {
+            let dest = destination(c, u, &m.library)?;
             let size = m.size()?;
             let mut map = a.uploads.0.lock().map_err(|_| BUSY)?;
             retain_live(c, &mut map)?;
@@ -208,6 +313,7 @@ pub(super) async fn begin(
                 return Err(FULL);
             }
             let key = id();
+            reserve(c, u, &key, &dest, size)?;
             let dir = files::stage(&a.store).map_err(|_| FULL)?;
             let lock = File::open(dir.path()).map_err(|_| FULL)?;
             lock.try_lock().map_err(|_| BUSY)?;
@@ -217,7 +323,6 @@ pub(super) async fn begin(
                 Slot {
                     user: u.id.clone(),
                     login: u.login.clone(),
-                    library: m.library.clone(),
                     touched: Instant::now(),
                     reserved: size,
                     draft: Arc::new(Mutex::new(Draft {
@@ -228,6 +333,9 @@ pub(super) async fn begin(
                         index: 0,
                         offset: 0,
                         tracks: vec![],
+                        names: vec![],
+                        decision: None,
+                        evidence: json!({}),
                     })),
                 },
             );
@@ -245,10 +353,8 @@ pub(super) async fn chunk(
     Path((key, offset)): Path<(String, u64)>,
     bytes: axum::body::Bytes,
 ) -> Api<Code> {
-    let a = s.clone();
-    let lookup = key.clone();
     let slot = session
-        .read(&s, move |c, u| a.uploads.get(&lookup, u, c))
+        .with_draft(&s, key.clone(), |_, _, _, slot| Ok(slot))
         .await?;
     tokio::task::spawn_blocking(move || {
         let mut d = slot.try_lock().map_err(|_| BUSY)?;
@@ -258,7 +364,12 @@ pub(super) async fn chunk(
             return Err(CONFLICT);
         }
         let done = d.offset + n == part.size;
-        let path = d.dir.as_ref().ok_or(MISSING)?.path().join(&part.name);
+        let path = d
+            .dir
+            .as_ref()
+            .ok_or(MISSING)?
+            .path()
+            .join(part.filename(d.index)?);
         if files::space(&s.store.0).map_err(|_| FULL)? < n {
             return Err(FULL);
         }
@@ -296,10 +407,8 @@ pub(super) async fn check(
     session: Session,
     Path(key): Path<String>,
 ) -> Reply {
-    let a = s.clone();
-    let lookup = key.clone();
     let slot = session
-        .read(&s, move |c, u| a.uploads.get(&lookup, u, c))
+        .with_draft(&s, key.clone(), |_, _, _, slot| Ok(slot))
         .await?;
     let permit = s
         .inspections
@@ -312,56 +421,39 @@ pub(super) async fn check(
     })
     .await
     .map_err(|_| INVALID)??;
-    let a = s.clone();
-    session.read(&s,move|c,u|{
-        let slot=a.uploads.get(&key,u,c)?;
-        let d=slot.try_lock().map_err(|_|BUSY)?;
-        let first=d.tracks.first().ok_or(CONFLICT)?;
-        let mut title=if first.album.is_empty(){first.title.clone()}else{first.album.clone()};
-        let mut author=first.author.clone();
-        let mut restoring=false;
-        if let Some((id,state))=existing(c,&d,&catalog::recording(&d.tracks))?{
-            if state!=2{return Err(CONFLICT)}
-            (title,author)=c.query_row("SELECT title,author FROM editions WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-            restoring=true;
-        }
-        Ok(Json(json!({"files":d.tracks.iter().map(|t|&t.rel).collect::<Vec<_>>(),"title":title,"author":author,"restoring":restoring})))
-    }).await
-}
-fn existing(c: &Connection, d: &Draft, digest: &str) -> Api<Option<(String, i64)>> {
-    Ok(c.query_row(
-        "SELECT id,active FROM items WHERE library=?1 AND active<>0 AND
-        (digest IN (?2,'copy:upload:'||?2) OR (?3 AND digest='copy:'||?4)) ORDER BY active LIMIT 1",
-        params![
-            d.manifest.library,
-            digest,
-            d.tracks.len() == 1,
-            d.tracks[0].digest
-        ],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()?)
+    session
+        .with_draft(&s, key, move |c, u, _, slot| {
+            let mut d = slot.try_lock().map_err(|_| BUSY)?;
+            d.decision = None;
+            review::checked(c, u, &d)
+        })
+        .await
 }
 fn inspect(slot: &Arc<Mutex<Draft>>) -> Api<()> {
     let mut d = slot.try_lock().map_err(|_| BUSY)?;
     if d.index != d.manifest.files.len() {
         return Err(CONFLICT);
     }
+    if !d.tracks.is_empty() {
+        return Ok(());
+    }
     let path = d.dir.as_ref().ok_or(MISSING)?.path();
     let mut tracks = vec![];
-    for f in &d.manifest.files {
+    for (index, f) in d.manifest.files.iter().enumerate() {
         if Arc::strong_count(slot) == 1 {
             return Err(MISSING);
         }
         let ext = files::extension(&f.name).map_err(|_| BAD)?;
-        let t = catalog::inspect(path, f.name.clone(), &ext, &Default::default())
-            .map_err(|_| INVALID)?;
+        let mut t = catalog::inspect_upload(path, f.filename(index)?, &ext).map_err(|_| INVALID)?;
         if t.bytes != f.size {
             return Err(INVALID);
         }
         if ext == "epub" {
             import::validate_copy(path, &t).map_err(|_| INVALID)?;
         }
+        // Filename prefixes may determine track order, but the source
+        // names never become paths in storage or shared catalog metadata.
+        t.rel.clone_from(&f.name);
         tracks.push(t)
     }
     if !catalog::consistent_album(&tracks) {
@@ -376,102 +468,23 @@ fn inspect(slot: &Arc<Mutex<Draft>>) -> Api<()> {
     File::open(path.parent().ok_or(FULL)?)
         .and_then(|f| f.sync_all())
         .map_err(|_| FULL)?;
+    let mut names = Vec::with_capacity(tracks.len());
+    for t in &mut tracks {
+        let index = d
+            .manifest
+            .files
+            .iter()
+            .position(|p| p.name == t.rel)
+            .ok_or(INVALID)?;
+        names.push(std::mem::replace(
+            &mut t.rel,
+            d.manifest.files[index].filename(index)?,
+        ));
+    }
+    d.evidence = review::evidence(path, &tracks)?;
+    d.names = names;
     d.tracks = tracks;
     Ok(())
-}
-#[derive(Deserialize)]
-pub(super) struct Info {
-    title: String,
-    author: String,
-    #[serde(default)]
-    restoring: bool,
-}
-pub(super) async fn publish(
-    State(s): State<App>,
-    session: Session,
-    Path(key): Path<String>,
-    Json(info): Json<Info>,
-) -> Reply {
-    let a = s.clone();
-    s.run(move |c| {
-        let token = match &session {
-            Session::Browser(raw) => {
-                tools::renew(c, raw)?;
-                access(raw)
-            }
-            Session::Device(h) => bearer(h)?,
-        };
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let u = authenticate(&tx, &token)?;
-        if matches!(session, Session::Device(_)) && !tools::eligible(&tx, &u)? {
-            return Err(FORBIDDEN);
-        }
-        let slot = a.uploads.get(&key, &u, &tx)?;
-        let mut d = slot.try_lock().map_err(|_| BUSY)?;
-        let title = info.title.trim();
-        let author = info.author.trim();
-        if title.is_empty()
-            || title.len() + author.len() > 16384
-            || title.chars().chain(author.chars()).any(char::is_control)
-        {
-            return Err(BAD);
-        }
-        let first = d.tracks.first().ok_or(CONFLICT)?;
-        let lib = &d.manifest.library;
-        let kind = if first.mime.starts_with("audio/") {
-            "audio"
-        } else {
-            "epub"
-        };
-        let digest = catalog::recording(&d.tracks);
-        let managed = format!("copy:upload:{digest}");
-        let existing = existing(&tx, &d, &digest)?;
-        let tracks = json!(&d.tracks).to_string();
-        let item = match existing {
-            Some((old, 2)) if info.restoring => {
-                // Let the replacement take over the unavailable mount's identity.
-                if tx.execute(
-                    "UPDATE items SET digest=?,tracks=?,active=1 WHERE id=? AND digest=?",
-                    params![managed, tracks, old, digest],
-                )? != 1
-                {
-                    return Err(CONFLICT);
-                }
-                old
-            }
-            Some(_) => return Err(CONFLICT),
-            None if info.restoring => return Err(CONFLICT),
-            None => {
-                let item = id();
-                tx.execute(
-                    "INSERT INTO items VALUES(?,?,?,1,?,?,?,?,?)",
-                    params![item, lib, managed, now(), title, author, kind, tracks],
-                )?;
-                item
-            }
-        };
-        let root = d.dir.as_ref().ok_or(MISSING)?.path().to_string_lossy();
-        tx.execute(
-            "INSERT INTO uploaded_books VALUES(?,?)",
-            params![item, root],
-        )?;
-        reconcile(&tx)?;
-        if matches!(session, Session::Device(_)) {
-            sessions::record(&tx, &u.login)?;
-        }
-        // Cancel and publish have one linearization point. The directory is kept
-        // only after commit, even if the client disconnected during the request.
-        let mut map = a.uploads.0.lock().map_err(|_| BUSY)?;
-        if !map.contains_key(&key) {
-            return Err(MISSING);
-        }
-        tx.commit()?;
-        let path = d.dir.take().unwrap().keep();
-        let _ = std::fs::remove_file(path.join(".pending"));
-        map.remove(&key);
-        Ok(Json(json!({"item":item})))
-    })
-    .await
 }
 pub(super) async fn cancel(
     State(s): State<App>,
@@ -480,59 +493,15 @@ pub(super) async fn cancel(
 ) -> Api<Code> {
     let a = s.clone();
     session
-        .read(&s, move |_, u| {
+        .transaction(&s, move |c, u| {
+            compatible(c, u)?;
             let mut map = a.uploads.0.lock().map_err(|_| BUSY)?;
             if map.get(&key).is_none_or(|s| s.login != u.login) {
                 return Err(MISSING);
             }
+            c.execute("DELETE FROM upload_reservations WHERE draft=?", [&key])?;
             map.remove(&key);
             Ok(Code::NO_CONTENT)
         })
         .await
-}
-pub(super) fn page(c: &Connection, u: &User, key: &str) -> Api<Markup> {
-    if !rights(c, u)?.upload {
-        return Err(FORBIDDEN);
-    }
-    let mut st=c.prepare("SELECT id,name FROM libraries JOIN grants ON library=id WHERE user=? ORDER BY name COLLATE NOCASE")?;
-    let libs = st
-        .query_map([&u.id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(html! {
-      a.back href="/library"{"Library"}
-      section.book-upload{
-       h1{"Upload book"}
-       @if libs.is_empty(){p{"Ask an administrator for library access first."}}
-       @else{
-        p.upload-fallback{"Uploads require Pagehound’s web player and a browser with JavaScript and WebAssembly enabled."}
-        div #book-upload data-csrf=(key){
-          label{"Library" select #upload-library{
-            @if libs.len()>1{option value=""{"Choose a library"}}
-            @for (id,name) in libs{option value=(id){(name)}}
-          }}
-          div #pick-files{
-            label #book-drop{
-              svg width="40" height="40" viewBox="0 0 32 32" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none" aria-hidden="true"{path d="M16 21V3m-7 7 7-7 7 7M4 19v7a2 2 0 0 0 2 2h20a2 2 0 0 0 2-2v-7"{}}
-              strong{"Drop a book here"}span{"Choose files"}
-              input #book-files type="file" multiple accept=".epub,.m4b,.m4a,.mp3" aria-label="Choose book files";
-            }
-            p.muted{"One EPUB up to 128 MiB, or an audiobook up to 8 GiB. Choose a single M4B or M4A, or up to 512 MP3 tracks numbered from 1."}
-          }
-          div #upload-review hidden{
-            label{"Title" input #upload-title required;}
-            label{"Author" input #upload-author;}
-          }
-          p #upload-status role="status" aria-live="polite" {}
-          progress #upload-progress hidden max="100" value="0" aria-label="Upload progress"{}
-          ol #upload-list{}
-          div.row{
-             button.primary #send-book type="button" disabled{"Upload"}
-             button #cancel-book type="button" hidden{"Cancel"}
-          }
-        }
-       }
-      }
-    })
 }

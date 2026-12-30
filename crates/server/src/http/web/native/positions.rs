@@ -46,9 +46,9 @@ fn migration(c: &Connection, u: &User, b: &Book, m: &Book, f: &Value, revision: 
     let (e, a) = pair(b, m);
     check(
         f["pairRevision"].as_i64().ok_or(CONFLICT)?,
-        rev(c, "pair", "", &b.id)?,
+        editions::pair_rev(c, &u.id, &b.id)?,
     )?;
-    let pair = rev(c, "pair", "", &e.id)?;
+    let pair = editions::binding_rev(c, &u.id, &e.id)?;
     if f["hold"] == true {
         if c.execute(
             "INSERT OR IGNORE INTO native_migration VALUES(?,?,?,?,?,?,?)",
@@ -125,7 +125,7 @@ pub(super) fn apply(
         let (e, a) = pair(b, &m);
         check(
             f["pairRevision"].as_i64().ok_or(CONFLICT)?,
-            rev(c, "pair", "", &b.id)?,
+            editions::pair_rev(c, &u.id, &b.id)?,
         )?;
         check(
             f["otherBase"].as_i64().ok_or(CONFLICT)?,
@@ -146,7 +146,7 @@ pub(super) fn apply(
     if (import || kind == "place") && f.get("pairRevision").is_some() {
         check(
             f["pairRevision"].as_i64().ok_or(CONFLICT)?,
-            rev(c, "pair", "", &b.id)?,
+            editions::pair_rev(c, &u.id, &b.id)?,
         )?;
     }
     if import && action == "replace" {
@@ -194,7 +194,7 @@ pub(super) fn apply(
         } else {
             check(
                 f["pairRevision"].as_i64().ok_or(CONFLICT)?,
-                rev(c, "pair", "", &b.id)?,
+                editions::pair_rev(c, &u.id, &b.id)?,
             )?;
             check(f["otherBase"].as_i64().ok_or(CONFLICT)?, prior)?;
             if explicit {
@@ -293,7 +293,7 @@ pub(in crate::http::web) fn tied(
     map: &str,
 ) -> Api<bool> {
     Ok(c.prepare("SELECT 1 FROM native_tie WHERE user=? AND ebook=? AND audio=? AND map=? AND pair=? AND reading=? AND listening=?")?
-        .exists(params![u.id,e.id,a.id,map,rev(c,"pair","",&e.id)?,place(c,u,e)?.revision,place(c,u,a)?.revision])?)
+        .exists(params![u.id,e.id,a.id,map,editions::binding_rev(c,&u.id,&e.id)?,place(c,u,e)?.revision,place(c,u,a)?.revision])?)
 }
 
 // The web chooser and accepted moves share the same verified offsets. Never
@@ -303,10 +303,10 @@ fn voice_point(c: &Connection, id: &str, seconds: f64) -> Api<Option<(i64, i64, 
         return Err(BAD);
     }
     let ms = (seconds * 1000.).round() as i64;
-    let Some((at,word,part,para))=c.query_row("SELECT ms,word,spine,para FROM native_cues WHERE job=? AND ms<=? ORDER BY ms DESC LIMIT 1",params![id,ms],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).optional()? else{return Ok(None)};
+    let Some((at,word,part,para))=c.query_row("SELECT ms,word,spine,para FROM bound_cues WHERE job=? AND ms<=? ORDER BY ms DESC LIMIT 1",params![id,ms],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).optional()? else{return Ok(None)};
     if at != ms
         && !c
-            .prepare("SELECT 1 FROM native_cues WHERE job=? AND ms>? AND ms<=? AND word<=?")?
+            .prepare("SELECT 1 FROM bound_cues WHERE job=? AND ms>? AND ms<=? AND word<=?")?
             .exists(params![id, at, at + 5000, word + 12])?
     {
         return Ok(None);
@@ -333,14 +333,14 @@ fn page_time(c: &Connection, source: &Value, id: &str, a: &Book, web: bool) -> A
             return Ok(None);
         }
         c.query_row(
-            "SELECT ms FROM native_cues WHERE job=? AND spine=? AND word=?",
+            "SELECT ms FROM bound_cues WHERE job=? AND spine=? AND word=?",
             params![id, part, word],
             |r| r.get::<_, i64>(0),
         )
         .optional()?
     } else if web && source["anchor"].is_null() {
         c.query_row(
-            "SELECT ms FROM native_cues WHERE job=? AND spine=? AND para=? ORDER BY word LIMIT 1",
+            "SELECT ms FROM bound_cues WHERE job=? AND spine=? AND para=? ORDER BY word LIMIT 1",
             params![id, part, source["paragraph"].as_i64()],
             |r| r.get::<_, i64>(0),
         )
@@ -383,7 +383,7 @@ fn propagate(
     let source = current(c, u, b)?;
     let mut target = current(c, u, m)?;
     let other_rev = target["revision"].as_i64().ok_or(CONFLICT)?;
-    let id = catalog::map_id(c, e, a)?;
+    let id = catalog::map_id(c, u, e, a)?;
     if consent && (mode == "apart" || id.is_none()) {
         return Err(CONFLICT);
     }
@@ -406,7 +406,7 @@ fn propagate(
     } else {
         (base, other_rev)
     };
-    let pair_rev = rev(c, "pair", "", &e.id)?;
+    let pair_rev = editions::binding_rev(c, &u.id, &e.id)?;
     // Repeated moves of the same source through an unmatched passage are
     // safe only while the destination is still exactly where the tie left it.
     let tied=c.prepare("SELECT 1 FROM native_tie WHERE user=?1 AND ebook=?2 AND audio=?3 AND map=?4 AND pair=?5

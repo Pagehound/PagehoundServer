@@ -208,8 +208,15 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
     use pagehound_trial::text::words_for_index;
     let ebook = j.ebook.as_ref().context("No pair")?;
     let mut epub = media::Package::open(ebook)?;
-    let lang = models::language(&j.book, ebook, epub.language.as_deref());
-    let device = config(j.c, "processor", "auto");
+    let lang = language::language(&j.book, ebook, epub.language.as_deref());
+    let device =
+        j.c.query_row(
+            "SELECT processor FROM timing_tasks WHERE task=?",
+            [&j.key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| config(j.c, "processor", "auto"));
     let auto = device == "auto";
     let can_gpu = device != "cpu" && models::gpu_available();
     if !can_gpu && device == "nvidia" {
@@ -268,7 +275,18 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
     let ebook_generation = crate::catalog::recording(&ebook.tracks);
     let audio_generation = crate::catalog::recording(&j.book.tracks);
     let spine = serde_json::to_string(&mobile.spine)?;
-    let pair:i64=j.c.query_row("SELECT coalesce((SELECT rev FROM native_versions WHERE kind='pair' AND user='' AND item=?),0)",[&ebook.id],|r|r.get(0))?;
+    // Reusable timings are independent of the reader's pair clock. Bind the
+    // current revision on publication. Only v4 jobs still own a public map.
+    let pair: i64 = if j.kind == "timing" {
+        0
+    } else {
+        j.c.query_row(
+            "SELECT coalesce((SELECT rev FROM native_versions WHERE kind='pair'
+            AND user=(SELECT owner FROM work WHERE id=?) AND item=?),0)",
+            params![j.key, ebook.id],
+            |r| r.get(0),
+        )?
+    };
     if j.cursor == 0 {
         j.c.execute(
             "INSERT OR IGNORE INTO native_maps VALUES(?,?,?,?,?)",

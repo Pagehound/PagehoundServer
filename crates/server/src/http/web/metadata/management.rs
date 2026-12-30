@@ -35,7 +35,7 @@ fn editable(data: &Value, key: &str) -> String {
     value
 }
 
-fn matches_page(rev: i64, response: &Value) -> Reply {
+fn matches_page(rev: &Review, response: &Value) -> Reply {
     let docs = response["docs"]
         .as_array()
         .ok_or(Error(Code::BAD_GATEWAY))?;
@@ -63,12 +63,12 @@ fn matches_page(rev: i64, response: &Value) -> Reply {
         sections.push(json!({"title":"No matching editions. Try a shorter title or search by ISBN.","actions":[]}));
     }
     Ok(Json(
-        json!({"title":"Open Library matches","changed":false,"revision":rev.to_string(),"sections":sections}),
+        json!({"title":"Open Library matches","changed":false,"revision":rev.token,"sections":sections}),
     ))
 }
 
 fn editor(
-    rev: i64,
+    rev: &Review,
     data: &Value,
     source: &str,
     proposal: Option<&Value>,
@@ -109,7 +109,7 @@ fn editor(
     }
     let mut save = json!({
         "id":"save","label":"Save changes",
-        "confirmation":"Save these details for everyone in the library? Original files stay unchanged."
+        "confirmation":format!("Save these details {}? Original files stay unchanged.",rev.audience())
     });
     if let Some(doc) = proposal {
         save["values"] = json!({"edition":doc["edition"]});
@@ -137,16 +137,16 @@ fn editor(
         detail.push_str(&current.join("\n"));
     }
     let mut actions = vec![save];
-    if rev > 0 {
+    if rev.number > 0 {
         actions.push(json!({
             "id":"restore","label":"Restore original metadata","destructive":true,
-            "confirmation":"Replace all edits and the cover with the original details for everyone?"
+            "confirmation":format!("Restore the original details and cover {}?",rev.audience())
         }));
     }
     sections.push(json!({"title":"Book details","detail":detail,"actions":actions}));
     Json(json!({
         "title":if proposal.is_some() {"Review match"} else {"Edit metadata"},
-        "changed":false,"revision":rev.to_string(),"sections":sections
+        "changed":false,"revision":rev.token,"sections":sections
     }))
 }
 
@@ -154,7 +154,7 @@ fn selected_cover(
     s: &App,
     u: &User,
     b: &Book,
-    rev: i64,
+    rev: &Review,
     f: &manage::Command,
 ) -> Api<Option<Vec<u8>>> {
     let mut allowed = FIELDS.map(|(key, _)| key).to_vec();
@@ -182,20 +182,19 @@ fn selected_cover(
 async fn commit(s: App, h: HeaderMap, f: manage::Command, projection: Option<Value>) -> Reply {
     let state = s.clone();
     manage::request(&s, &h, true, move |c, u| {
-        operator(c, u)?;
         let b = book(c, &u.id, &f.id)?;
-        let (rev, _) = revision(c, &b)?;
-        f.check(&rev.to_string())?;
+        let (rev, _, _) = revision(c, u, &b)?;
+        f.check(&rev.token)?;
         let restore = f.action == "restore";
         if restore {
             f.only(&[])?;
-            restore_original(c, &b, rev)?;
+            restore_original(c, &b, rev.number)?;
         } else {
-            let cover = selected_cover(&state, u, &b, rev, &f)?;
+            let cover = selected_cover(&state, u, &b, &rev, &f)?;
             // Compare against exactly what the editor displayed, including
             // descriptions read from the package. Leave fallbacks unmaterialized.
             let data = projection.unwrap_or_else(|| stored(&b));
-            save_metadata(c, u, &b, &f.values, rev, cover, |key| {
+            save_metadata(c, u, &b, &f.values, rev.number, cover, |key| {
                 f.get(key) == editable(&data, key)
             })?;
         }
@@ -218,11 +217,10 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Comman
         _ => return Err(BAD),
     }
     let (b, rev, f) = manage::request(&s, &h, false, move |c, u| {
-        operator(c, u)?;
         let b = book(c, &u.id, &f.id)?;
-        let (rev, _) = revision(c, &b)?;
+        let (rev, _, _) = revision(c, u, &b)?;
         if !f.action.is_empty() {
-            f.check(&rev.to_string())?;
+            f.check(&rev.token)?;
         }
         Ok((b, rev, f))
     })
@@ -271,20 +269,19 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Comman
     }
     let state = s.clone();
     manage::request(&s, &h, false, move |c, u| {
-        operator(c, u)?;
         let b = book(c, &u.id, &f.id)?;
-        let (latest, source) = revision(c, &b)?;
+        let (latest, source, _) = revision(c, u, &b)?;
         if latest != rev {
             return Err(CONFLICT);
         }
         if let Some(response) = matches {
-            return matches_page(rev, &response);
+            return matches_page(&rev, &response);
         }
         let nonce = jpeg
-            .map(|bytes| state.previews.preview_cover(u, &b, rev, bytes))
+            .map(|bytes| state.previews.preview_cover(u, &b, &rev, bytes))
             .transpose()?;
         Ok(editor(
-            rev,
+            &rev,
             &data.unwrap_or_else(|| details(&b)),
             &source,
             proposal.as_ref(),

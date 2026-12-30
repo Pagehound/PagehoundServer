@@ -20,7 +20,7 @@ fn boolean(name: &str) -> bool {
         .all(|(v, _)| matches!(*v, "yes" | "no"))
 }
 
-fn option(key: &str, label: &str, value: &str) -> Value {
+pub(super) fn option(key: &str, label: &str, value: &str) -> Value {
     if boolean(key) {
         return toggle(key, label, value == "yes");
     }
@@ -88,9 +88,13 @@ fn personal(c: &Connection, u: &User, f: Command) -> Reply {
             }]}),
         );
     }
+    if libraries::activated(c)? && libraries::capable(c, u)? {
+        sections
+            .push(json!({"title":"Private storage","detail":policy::usage(c,&u.id)?,"actions":[]}));
+    }
     let mut st=c.prepare(
         "SELECT l.name,count(*) FILTER (WHERE i.kind='epub'),count(*) FILTER (WHERE i.kind='audio')
-        FROM libraries l JOIN grants g ON l.id=g.library
+        FROM shared_libraries l JOIN grants g ON l.id=g.library
         LEFT JOIN items i ON i.library=l.id AND i.active=1 WHERE g.user=? GROUP BY l.id ORDER BY l.name"
     )?;
     for row in st.query_map([&u.id], |r| {
@@ -123,11 +127,19 @@ pub(in crate::http::web) fn admin_revision(c: &Connection, u: &User) -> Api<Stri
     let state:String = c.query_row(
         "SELECT json_array(generation,
             (SELECT json_group_array(json_array(name,value) ORDER BY name) FROM server_options WHERE name!='pending_scan'),
-            (SELECT json_group_array(json_array(id,name) ORDER BY id) FROM libraries),
+            (SELECT json_group_array(json_array(id,name) ORDER BY id) FROM shared_libraries),
             (SELECT json_group_array(json_array(id,name,light,dark) ORDER BY id) FROM palettes))
          FROM native_identity",[],|r|r.get(0))?;
     Ok(digest(
-        &json!(["admin", u.id, state, jobs::BITRATES]).to_string(),
+        &json!([
+            "admin",
+            u.id,
+            state,
+            jobs::BITRATES,
+            libraries::capable(c, u)?,
+            policy::Policy::load(c)?
+        ])
+        .to_string(),
     ))
 }
 
@@ -163,6 +175,7 @@ fn theme_actions(c: &Connection) -> Api<Vec<Value>> {
 
 fn administration(c: &Connection, u: &User, rev: &str) -> Reply {
     let mut sections = vec![];
+    let capable = libraries::capable(c, u)?;
     for (page, title) in SECTIONS {
         let mut actions = vec![];
         match page {
@@ -175,17 +188,23 @@ fn administration(c: &Connection, u: &User, rev: &str) -> Reply {
                 "value":setting(c,"name","Pagehound")?
             }]})),
             "themes" => actions = theme_actions(c)?,
+            "private-libraries" if !capable => continue,
+            "private-libraries" => actions.push(policy::Policy::load(c)?.action()),
             _ => {
                 let mut controls = vec![];
-                for (name, label, _) in fields(page) {
+                for (name, label, _) in offered_fields(page, capable) {
                     let value = setting(c, name, choices(name)[0].0)?;
                     controls.push(option(name, label, &value))
                 }
-                let detail = fields(page)
-                    .iter()
-                    .map(|(_, _, hint)| *hint)
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let detail = if page == "permissions" {
+                    "Reader defaults include guests. Shared permissions require access to the library. Set individual permissions in Users.".to_string()
+                } else {
+                    fields(page)
+                        .iter()
+                        .map(|(_, _, hint)| *hint)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
                 actions.push(
                     json!({"id":page,"label":format!("Save {}",title.to_lowercase()),
                     "detail":detail,"fields":controls}),
@@ -198,7 +217,7 @@ fn administration(c: &Connection, u: &User, rev: &str) -> Reply {
         let mut section = json!({"title":title,"actions":actions});
         if page == "library" {
             let names = c
-                .prepare("SELECT name FROM libraries ORDER BY name COLLATE NOCASE")?
+                .prepare("SELECT name FROM shared_libraries ORDER BY name COLLATE NOCASE")?
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             section["detail"] = json!(names.join(" · "));
@@ -238,8 +257,13 @@ fn admin_command(c: &Connection, u: &User, mut f: Command) -> Reply {
             f.only(&[])?;
             "scan"
         }
+        "private-libraries" => {
+            f.only(&["enabled", "destination", "quota", "policyRevision"])?;
+            "private-libraries"
+        }
         page if !fields(page).is_empty() => {
-            let keys: Vec<_> = fields(page).iter().map(|v| v.0).collect();
+            let capable = libraries::capable(c, u)?;
+            let keys: Vec<_> = offered_fields(page, capable).map(|v| v.0).collect();
             f.only(&keys)?;
             for key in keys.into_iter().filter(|key| boolean(key)) {
                 let value = if enabled(&f, key)? { "yes" } else { "no" };
@@ -267,3 +291,6 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: Command) -> Re
     })
     .await
 }
+
+#[cfg(test)]
+mod tests;

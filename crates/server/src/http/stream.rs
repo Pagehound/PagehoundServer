@@ -6,10 +6,20 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 #[derive(Clone)]
 enum Access {
-    File { login: String, revision: i64 },
+    File {
+        login: String,
+        revision: i64,
+    },
     Session(String),
-    Browser { login: String, download: bool },
-    NativeOutput { login: String, job: String },
+    Browser {
+        login: String,
+        download: bool,
+        job: Option<String>,
+    },
+    NativeOutput {
+        login: String,
+        job: String,
+    },
 }
 
 fn resolve(c: &Connection, access: &Access) -> Api<Book> {
@@ -33,7 +43,7 @@ pub(super) async fn file(
     let h = compat::media_headers(h, &uri)?;
     let restart = uri.path().ends_with("/download") && !h.contains_key(header::RANGE);
     let (b, index, access) = s
-        .request(&h, false, move |c, u| {
+        .listener(&h, false, move |c, u| {
             let b = book(c, &u.id, &key)?;
             let index = (1..=b.tracks.len())
                 .find(|&i| file == file_id(&b.id, i) || file == i.to_string())
@@ -88,17 +98,23 @@ async fn recheck(s: &App, access: Access, item: String) -> Api<()> {
                 let ok=c.prepare("SELECT 1 FROM native_devices d JOIN logins l ON l.id=d.login
                     JOIN effective_permissions p ON p.id=l.user AND p.convert
                     JOIN users u ON u.id=l.user AND u.download AND u.active
-                    JOIN grants g ON g.user=l.user JOIN items i ON i.library=g.library
-                    JOIN work w ON w.item=i.id AND w.id=?3 AND w.state='ready'
-                    WHERE d.login=?1 AND i.id=?2 AND i.active=1 AND w.kind IN ('m4b','mp3','opus')
+                    JOIN library_access g ON g.user=l.user JOIN items i ON i.library=g.library
+                    JOIN current_work w ON w.item=i.id AND w.id=?3 AND w.state='ready'
+                    WHERE d.login=?1 AND (l.id IN (SELECT login FROM private_sessions) OR i.library NOT IN (SELECT library FROM private_libraries)) AND i.id=?2 AND i.active=1 AND w.kind IN ('m4b','mp3','opus')
                     AND (w.expires IS NULL OR w.expires>?4) AND l.expires>?4")?
                     .exists(params![login,item,job,now()])?;
                 if !ok{return Err(MISSING)}
             }
-            Access::Browser{login,download}=>{
+            Access::Browser{login,download,job}=>{
+                if let Some(job)=job && !c.prepare("SELECT 1 FROM current_work w JOIN logins l ON l.id=?
+                    JOIN effective_permissions p ON p.id=l.user AND (w.kind='m4b' OR p.convert)
+                    WHERE w.id=? AND w.item=? AND w.state='ready' AND w.kind IN ('m4b','mp3','opus')
+                    AND (w.expires IS NULL OR w.expires>?)")?.exists(params![login,job,item,now()])?{
+                    return Err(MISSING);
+                }
                 let ok=c.query_row("SELECT EXISTS(SELECT 1 FROM logins l JOIN users u ON u.id=l.user
-                    JOIN grants g ON g.user=u.id JOIN items i ON i.library=g.library
-                    WHERE l.id=?1 AND i.id=?2 AND i.active=1 AND u.active=1 AND (?4=0 OR u.download=1)
+                    JOIN library_access g ON g.user=u.id JOIN items i ON i.library=g.library
+                    WHERE l.id=?1 AND (l.id IN (SELECT login FROM private_sessions) OR i.library NOT IN (SELECT library FROM private_libraries)) AND i.id=?2 AND i.active=1 AND u.active=1 AND (?4=0 OR u.download=1)
                     AND l.access_until>?3 AND l.expires>?3)",params![login,item,now(),download],|r|r.get::<_,bool>(0))?;
                 if !ok{return Err(MISSING)}
             }
@@ -145,7 +161,36 @@ pub(super) async fn browser(
         method,
         b,
         index,
-        Access::Browser { login, download },
+        Access::Browser {
+            login,
+            download,
+            job: None,
+        },
+        false,
+    )
+    .await
+}
+
+pub(super) async fn browser_output(
+    s: App,
+    h: HeaderMap,
+    method: Method,
+    b: Book,
+    login: String,
+    download: bool,
+    job: String,
+) -> Api<Response> {
+    serve(
+        s,
+        h,
+        method,
+        b,
+        1,
+        Access::Browser {
+            login,
+            download,
+            job: Some(job),
+        },
         false,
     )
     .await

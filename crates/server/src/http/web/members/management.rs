@@ -11,7 +11,15 @@ fn target(a: &Account) -> Value {
     json!({"id":a.id,"rev":a.rev})
 }
 
-fn access(u: &User, libs: &[(String, String)], account: Option<&Account>) -> Value {
+fn rule_value(rule: Option<bool>) -> &'static str {
+    match rule {
+        None => "default",
+        Some(true) => "allow",
+        Some(false) => "deny",
+    }
+}
+
+fn access(u: &User, libs: &[(String, String)], account: Option<&Account>, capable: bool) -> Value {
     let own = account.is_some_and(|a| a.id == u.id);
     let mut fields = vec![
         json!({"key":"username","kind":"text","label":"Username","required":true,
@@ -40,22 +48,28 @@ fn access(u: &User, libs: &[(String, String)], account: Option<&Account>) -> Val
         None if libs.len() == 1 => libs[0].0.clone(),
         None => String::new(),
     };
-    fields.push(
-        json!({"key":"libraries","kind":"multi","label":"Library access",
-        "required":true,"value":selected,"choices":choices}),
-    );
+    if !libs.is_empty() {
+        fields.push(
+            json!({"key":"libraries","kind":"multi","label":"Shared libraries",
+            "value":selected,"choices":choices}),
+        );
+    }
     if admin(u) {
         fields.push(
             json!({"key":"download","kind":"toggle","label":"Allow downloads",
             "value":if account.is_some_and(|a|a.download) {"1"} else {"0"}}),
         );
+        if capable {
+            fields.push(json!({"key":"quota","kind":"text",
+                "label":"Private storage limit (e.g. 5 GB or unlimited, blank for server default)",
+                "value":account.map_or("",|a|a.limit.as_str())}));
+        }
         if !own {
             for (i, (key, label)) in RULES.into_iter().enumerate() {
-                let value = match account.and_then(|a| a.rules[i]) {
-                    None => "default",
-                    Some(true) => "allow",
-                    Some(false) => "deny",
-                };
+                if !capable && key == "private_upload" {
+                    continue;
+                }
+                let value = rule_value(account.and_then(|a| a.rules[i]));
                 fields.push(json!({"key":key,"kind":"choice","label":label,"value":value,
                     "choices":[{"value":"default","label":"Use role"},{"value":"allow","label":"Allow"},{"value":"deny","label":"Deny"}]
                 }));
@@ -166,13 +180,9 @@ fn controls(c: &Connection, u: &User, a: &Account, actions: &mut Vec<Value>) -> 
     Ok(())
 }
 
-fn creation(u: &User, libs: &[(String, String)]) -> Value {
+fn creation(u: &User, libs: &[(String, String)], capable: bool) -> Value {
     let title = if admin(u) { "Users" } else { "Add reader" };
-    if libs.is_empty() {
-        json!({"title":title,"actions":[],"detail":"No libraries are available to share."})
-    } else {
-        json!({"title":title,"actions":[access(u,libs,None)]})
-    }
+    json!({"title":title,"actions":[access(u,libs,None,capable)]})
 }
 
 pub(in crate::http::web) fn sections(c: &Connection, u: &User) -> Api<Vec<Value>> {
@@ -180,16 +190,16 @@ pub(in crate::http::web) fn sections(c: &Connection, u: &User) -> Api<Vec<Value>
         return Err(FORBIDDEN);
     }
     let libs = libraries(c, u)?;
-    let mut sections = vec![creation(u, &libs)];
+    let capable = libraries::capable(c, u)?;
+    let usage = capable && libraries::activated(c)?;
+    let mut sections = vec![creation(u, &libs, capable)];
     let mut st = c.prepare("SELECT id FROM users ORDER BY active DESC, username COLLATE NOCASE")?;
     for id in st.query_map([], |r| r.get::<_, String>(0))? {
         let a = account(c, &id?)?;
         let own = a.id == u.id;
         let mut actions = vec![];
         if own || a.role != "root" {
-            if !libs.is_empty() {
-                actions.push(access(u, &libs, Some(&a)))
-            }
+            actions.push(access(u, &libs, Some(&a), capable));
             controls(c, u, &a, &mut actions)?;
         }
         let title = if own {
@@ -199,8 +209,14 @@ pub(in crate::http::web) fn sections(c: &Connection, u: &User) -> Api<Vec<Value>
         };
         let role = ROLES.iter().find(|(r, _)| *r == a.role).ok_or(BAD)?.1;
         let state = if a.active { "Active" } else { "Disabled" };
-        sections
-            .push(json!({"title":title,"detail":format!("{role} · {state}"),"actions":actions}));
+        let mut detail = format!("{role}, {state}");
+        if usage {
+            detail.push_str(&format!(
+                ". {} in Private.",
+                settings::policy::usage(c, &a.id)?
+            ));
+        }
+        sections.push(json!({"title":title,"detail":detail,"actions":actions}));
     }
     Ok(sections)
 }
@@ -221,9 +237,16 @@ fn access_values(
     u: &User,
     libs: &[(String, String)],
     a: Option<&Account>,
+    capable: bool,
 ) -> Api<Fields> {
     let own = a.is_some_and(|a| a.id == u.id);
-    let mut keys = vec!["username", "libraries"];
+    let mut keys = vec!["username"];
+    if !libs.is_empty() {
+        if !f.values.contains_key("libraries") {
+            return Err(BAD);
+        }
+        keys.push("libraries");
+    }
     if a.is_some() {
         keys.extend(["id", "rev"])
     } else {
@@ -231,9 +254,17 @@ fn access_values(
     }
     if admin(u) {
         keys.push("download");
+        if capable {
+            keys.push("quota");
+        }
         if !own {
             keys.push("role");
-            keys.extend(RULES.iter().map(|r| r.0));
+            keys.extend(
+                RULES
+                    .iter()
+                    .map(|r| r.0)
+                    .filter(|key| capable || *key != "private_upload"),
+            );
         }
     }
     f.only(&keys)?;
@@ -243,19 +274,25 @@ fn access_values(
         values.insert("rev".into(), a.rev.clone());
     }
     values.insert("username".into(), f.get("username").into());
-    for id in f.get("libraries").split(',') {
-        if id.is_empty() {
-            return Err(BAD);
-        }
-        if !libs.iter().any(|l| l.0 == id) {
-            return Err(FORBIDDEN);
-        }
-        if values.insert(format!("lib-{id}"), "on".into()).is_some() {
-            return Err(BAD);
+    let selected = f.get("libraries");
+    if !selected.is_empty() {
+        for id in selected.split(',') {
+            if id.is_empty() {
+                return Err(BAD);
+            }
+            if !libs.iter().any(|l| l.0 == id) {
+                return Err(FORBIDDEN);
+            }
+            if values.insert(format!("lib-{id}"), "on".into()).is_some() {
+                return Err(BAD);
+            }
         }
     }
     let mut role = "user";
     if admin(u) {
+        if capable {
+            values.insert("quota".into(), f.values.get("quota").ok_or(BAD)?.clone());
+        }
         match f.get("download") {
             "1" => {
                 values.insert("download".into(), "on".into());
@@ -268,6 +305,9 @@ fn access_values(
         } else {
             role = f.get("role");
             for (key, _) in RULES {
+                if !capable && key == "private_upload" {
+                    continue;
+                }
                 let value = f.get(key);
                 if !matches!(value, "default" | "allow" | "deny") {
                     return Err(BAD);
@@ -310,7 +350,7 @@ fn operation(c: &Connection, u: &User, f: &Command) -> Api<Fields> {
         Some(a)
     };
     let mut fields = if matches!(op, "create" | "edit") {
-        access_values(f, u, &libs, a.as_ref())?
+        access_values(f, u, &libs, a.as_ref(), libraries::capable(c, u)?)?
     } else {
         let a = a.ok_or(BAD)?;
         let mut values = Fields::from([
@@ -356,7 +396,7 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, mut f: Command) -
         return manage::request(&s,&h,false,|c,u|{
             let libs=libraries(c,u)?;
             let rev=invite_revision(c,u,&libs)?;
-            Ok(Json(json!({"title":"Add reader","revision":rev,"changed":false,"sections":[creation(u,&libs)]})))
+            Ok(Json(json!({"title":"Add reader","revision":rev,"changed":false,"sections":[creation(u,&libs,false)]})))
         }).await;
     }
     let hash = if matches!(
@@ -388,4 +428,57 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, mut f: Command) -
         }))
     })
     .await
+}
+
+#[test]
+fn native_account_changes_preserve_private_overrides_on_older_clients() {
+    let (c, _) = super::tests::setup();
+    c.execute_batch(
+        "CREATE TABLE native_identity(generation INTEGER); INSERT INTO native_identity VALUES(1);
+         INSERT INTO logins VALUES('admin','o','admin','admin-r',9999999999999,9999999999999);
+         INSERT INTO private_sessions VALUES('admin');
+         UPDATE library_policy SET enabled=1;",
+    )
+    .unwrap();
+    let owner = authenticate(&c, "admin").unwrap();
+    let form = || {
+        let sections = sections(&c, &owner).unwrap();
+        let edit = &sections.iter().find(|s| s["title"] == "Sam").unwrap()["actions"][0];
+        let mut values = edit["values"].clone();
+        for field in edit["fields"].as_array().unwrap() {
+            values[field["key"].as_str().unwrap()] = field["value"].clone();
+        }
+        serde_json::from_value::<Command>(json!({"area":"admin","action":"edit-user","values":values,"revision":settings::admin_revision(&c,&owner).unwrap()})).unwrap()
+    };
+    let mut edit = form();
+    edit.values.insert("private_upload".into(), "allow".into());
+    edit.values.insert("manage_shared".into(), "deny".into());
+    edit.values.insert("upload".into(), "deny".into());
+    edit.values.insert("quota".into(), "1 GB".into());
+    edit.values
+        .insert("libraries".into(), libraries::own(&c, "m").unwrap());
+    assert!(matches!(
+        operation(&c, &owner, &edit),
+        Err(Error(Code::FORBIDDEN))
+    ));
+    edit.values.insert("libraries".into(), String::new());
+    apply(&c, &owner, &operation(&c, &owner, &edit).unwrap(), None).unwrap();
+    assert!(account(&c, "m").unwrap().libraries.is_empty());
+    assert!(matches!(
+        operation(&c, &owner, &edit),
+        Err(Error(Code::CONFLICT))
+    ));
+    c.execute("DELETE FROM private_sessions", []).unwrap();
+    let mut legacy = form();
+    assert!(!legacy.values.contains_key("private_upload") && !legacy.values.contains_key("quota"));
+    legacy.values.insert("quota".into(), "unlimited".into());
+    assert!(matches!(
+        operation(&c, &owner, &legacy),
+        Err(Error(Code::BAD_REQUEST))
+    ));
+    legacy.values.remove("quota");
+    legacy.values.insert("username".into(), "Taylor".into());
+    apply(&c, &owner, &operation(&c, &owner, &legacy).unwrap(), None).unwrap();
+    assert_eq!(account(&c, "m").unwrap().limit, "1 GB");
+    assert!(c.prepare("SELECT 1 FROM effective_permissions WHERE id='m' AND private_upload AND NOT upload AND NOT manage_shared").unwrap().exists([]).unwrap());
 }

@@ -1,7 +1,8 @@
-//! Shared edition covers and author portraits. Provider URLs are constructed
-//! here. Only the normalized bytes the administrator previewed can be saved.
+//! Edition covers and library-specific author portraits. Only the normalized
+//! bytes reviewed by this login for the current audience can be saved.
 use super::*;
 use axum::extract::Multipart;
+use metadata::Review;
 use std::collections::VecDeque;
 
 mod management;
@@ -11,7 +12,7 @@ pub(super) use management::{native, native_image, native_upload};
 struct Target {
     kind: String,
     item: String,
-    revision: i64,
+    revision: Review,
 }
 impl Target {
     fn portrait(&self) -> bool {
@@ -42,28 +43,41 @@ fn subject(c: &Connection, u: &User, kind: &str, item: &str) -> Api<Subject> {
     if !rights(c, u)?.metadata {
         return Err(FORBIDDEN);
     }
-    let mut target = Target {
-        kind: kind.into(),
-        item: item.into(),
-        revision: 0,
-    };
-    let info = |sql: &str, args: &[&str]| -> Api<(i64, bool)> {
-        Ok(c.query_row(sql, rusqlite::params_from_iter(args), |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?
-        .unwrap_or_default())
-    };
     match kind {
         "portraits" => {
             let person = directories::lookup(c, u, item)?;
             let library = person["libraryId"].as_str().ok_or(MISSING)?.to_owned();
             let title = person["name"].as_str().ok_or(MISSING)?.to_owned();
-            let (rev, edited) = info(
+            let (rev, edited) = c.query_row(
                 "SELECT revision,photo IS NOT NULL FROM portrait_edits WHERE library=? AND name=?",
-                &[&library, &title],
+                [&library, &title], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?.unwrap_or_default();
+            // The author can remain in the same library when only one of
+            // several books moves. Bind the exact set, including round trips.
+            let mut stmt = c.prepare(
+                "SELECT DISTINCT b.id,coalesce(a.revision,0) FROM bylines b
+                 LEFT JOIN managed_editions a ON a.item=b.id
+                 WHERE b.library=? AND b.name=? ORDER BY b.id",
             )?;
-            target.revision = rev;
+            let books = stmt
+                .query_map([&library, &title], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let managed = books.iter().any(|(_, rev)| *rev != 0);
+            let revision = Review::new(
+                c,
+                u,
+                &library,
+                rev,
+                json!(["portrait", item, books]),
+                managed,
+            )?;
+            let target = Target {
+                kind: kind.into(),
+                item: item.into(),
+                revision,
+            };
             let current = html! {
                 @if person["imagePath"].is_null(){div.initial{(title.chars().next().unwrap_or('?'))}}
                 @else{img.face alt="Current portrait" src=(format!("/web/photo/{item}")); }
@@ -81,15 +95,16 @@ fn subject(c: &Connection, u: &User, kind: &str, item: &str) -> Api<Subject> {
         }
         "covers" => {
             let b = book(c, &u.id, item)?;
-            let (rev, edited) = info(
-                "SELECT revision,cover IS NOT original_cover FROM metadata WHERE item=?",
-                &[item],
-            )?;
-            target.revision = rev;
+            let (revision, _, edited) = metadata::revision(c, u, &b)?;
+            let target = Target::cover(&b, &revision);
+            let mate = match companion(c, u, &b)? {
+                Some(id) if metadata::can_edit(c, u, &book(c, &u.id, &id)?.library)? => Some(id),
+                _ => None,
+            };
             Ok(Subject {
                 target,
                 current: view::cover(&b, true),
-                mate: companion(c, u, &b)?,
+                mate,
                 title: b.title,
                 author: b.author,
                 audio: b.kind == "audio",
@@ -104,6 +119,7 @@ const MAX: usize = 8 * 1024 * 1024;
 struct Preview {
     when: Instant,
     user: String,
+    login: String,
     target: Target,
     nonce: String,
     jpeg: Vec<u8>,
@@ -120,6 +136,7 @@ impl Previews {
         queue.push_back(Preview {
             when: Instant::now(),
             user: u.id.clone(),
+            login: u.login.clone(),
             target: t.clone(),
             nonce: nonce.clone(),
             jpeg,
@@ -131,7 +148,10 @@ impl Previews {
         let p = queue
             .iter()
             .find(|p| {
-                p.nonce == nonce && p.user == u.id && p.when.elapsed() < Duration::from_secs(900)
+                p.nonce == nonce
+                    && p.user == u.id
+                    && p.login == u.login
+                    && p.when.elapsed() < Duration::from_secs(900)
             })
             .ok_or(Error(Code::GONE))?;
         Ok((p.target.clone(), p.jpeg.clone()))
@@ -145,7 +165,7 @@ pub(super) async fn image(
     let state = s.clone();
     request(&s, cookie(&h).ok_or(DENIED)?, false, move |c, u, _| {
         let (t, jpeg) = state.previews.get(u, &nonce)?;
-        subject(c, u, &t.kind, &t.item)?;
+        t.verify(c, u)?;
         Ok((
             [
                 (header::CONTENT_TYPE, "image/jpeg"),
@@ -282,6 +302,8 @@ pub(super) struct Search {
     csrf: String,
     kind: String,
     item: String,
+    #[serde(default)]
+    revision: String,
     source: String,
     query: String,
 }
@@ -307,6 +329,9 @@ pub(super) async fn search(
         Ok(subject(c, u, &f.kind, &f.item)?.target)
     })
     .await?;
+    if t.revision.token != f.revision {
+        return Ok(conflict(&t));
+    }
     let query = validate_search(&t, &f.source, &f.query)?;
     let mut results = Results {
         query: query.clone(),
@@ -413,6 +438,12 @@ pub(super) async fn upload(
         Ok(subject(c, u, &kind, &item)?.target)
     })
     .await?;
+    let revision = form.next_field().await.map_err(|_| BAD)?.ok_or(BAD)?;
+    if revision.name() != Some("revision")
+        || revision.text().await.map_err(|_| BAD)? != t.revision.token
+    {
+        return Ok(conflict(&t));
+    }
     let file = form.next_field().await.map_err(|_| BAD)?.ok_or(BAD)?;
     if file.name() != Some("file") {
         return Err(BAD);
@@ -499,13 +530,13 @@ fn render(
     } else {
         query.into()
     };
-    let fields = html! {(field("csrf",key))(field("kind",&t.kind))(field("item",&t.item))};
+    let fields = html! {(field("csrf",key))(field("kind",&t.kind))(field("item",&t.item))(field("revision",&t.revision.token))};
     let confirm = |nonce: &str| {
         html! {
             form.art-confirm method="post" action="/web/art/save"{
-                (&fields)(field("revision",&t.revision.to_string()))(field("nonce",nonce))
+                (&fields)(field("nonce",nonce))
                 @if !nonce.is_empty(){img.portrait[person] src=(format!("/web/art/image/{nonce}")) alt=(format!("New {label}"));}
-                p{"This changes the "(label)" for this "(edition)" for everyone in the library."}
+                p{"This changes the "(edition)" "(label)" "(t.revision.audience())"."}
                 div.row{
                     button.primary{(if nonce.is_empty(){"Restore original"}else if person{"Use portrait"}else{"Use cover"})}
                     @if source=="upload"{a href=(t.path()){"Cancel"}}
@@ -552,7 +583,7 @@ fn render(
                     }
                     details.upload-art{summary{"Upload image"}
                     form.art-upload id="upload-art" enctype="multipart/form-data" method="post" action=(format!("/web/art/upload{}",t.path())){
-                        (field("csrf",key))
+                        (field("csrf",key))(field("revision",&t.revision.token))
                         label{"JPEG, PNG or WebP up to 8 MB" input type="file" name="file" accept="image/jpeg,image/png,image/webp" required;}
                         button.primary{"Preview "(label)}
                     }
@@ -583,12 +614,13 @@ pub(super) struct Save {
     csrf: String,
     kind: String,
     item: String,
-    revision: i64,
+    #[serde(default)]
+    revision: String,
     nonce: String,
 }
 fn conflict(t: &Target) -> Response {
     (Code::CONFLICT,document("Preview expired",html!{main.message{
-        h1{"Refresh your preview"}p{"The preview expired or another change was saved. Your selection hasn’t been applied."}
+        h1{"Refresh your preview"}p{"The preview expired or the library changed. Your selection hasn’t been applied."}
         a href=(t.path()){"Choose an image"}
     }},false)).into_response()
 }
@@ -601,12 +633,12 @@ fn replace(c: &Connection, b: &Subject, photo: Option<Vec<u8>>) -> Api<()> {
     let n = if t.portrait() {
         c.execute("INSERT INTO portrait_edits(library,name,photo,revision,updated) VALUES(?1,?2,?3,1,?4)
         ON CONFLICT(library,name) DO UPDATE SET photo=excluded.photo,revision=revision+1,updated=excluded.updated WHERE revision=?5",
-        params![b.library,b.title,photo,at,t.revision])?
+        params![b.library,b.title,photo,at,t.revision.number])?
     } else {
         c.execute("INSERT INTO metadata(item,data,original,revision,updated,source,cover)
         VALUES(?1,json_object('updated',?2),'{}',1,?2,'Original',?3)
         ON CONFLICT(item) DO UPDATE SET cover=coalesce(excluded.cover,original_cover),revision=revision+1,updated=excluded.updated,
-        data=json_set(metadata.data,'$.updated',?2) WHERE revision=?4",params![t.item,at,photo,t.revision])?
+        data=json_set(metadata.data,'$.updated',?2) WHERE revision=?4",params![t.item,at,photo,t.revision.number])?
     };
     if n != 1 {
         return Err(CONFLICT);
@@ -619,7 +651,7 @@ pub(super) async fn save(State(s): State<App>, h: HeaderMap, Form(f): Form<Save>
     request(&s, raw, true, move |c, u, _| {
         let b = subject(c, u, &f.kind, &f.item)?;
         let t = &b.target;
-        if t.revision != f.revision {
+        if t.revision.token != f.revision {
             return Ok(conflict(t));
         }
         let photo = if f.nonce.is_empty() {

@@ -215,7 +215,19 @@ async fn upload_uses_device_identity_across_access_rotation_and_checks_grants_at
     .await;
     begin(t, 200).await;
     call(&p.app, "POST", "/v1/logout", t, Value::Null, 200).await;
-    assert_eq!(fs::read_dir(p.store.0.join("uploads")).unwrap().count(), 1);
+    // The managed object store is a sibling of the per-edition directories.
+    let folders = fs::read_dir(p.store.0.join("uploads"))
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            path.file_name()?
+                .to_str()?
+                .starts_with(".book-")
+                .then_some(path)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(folders.len(), 1);
+    assert!(!folders[0].join(".pending").exists());
     begin(&p.token, 200).await;
 }
 

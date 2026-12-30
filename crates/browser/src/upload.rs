@@ -1,4 +1,6 @@
 use super::*;
+mod review;
+use review::{change_destination, confirm, display};
 use serde_json::{Value, json};
 use std::{cell::RefCell, rc::Rc};
 use web_sys::{AbortController, File, FileList};
@@ -8,6 +10,8 @@ struct Transfer {
     csrf: String,
     abort: AbortController,
     key: RefCell<String>,
+    decision: RefCell<Value>,
+    pending: RefCell<Value>,
 }
 thread_local! {
     static FILES:RefCell<Vec<File>>=const {RefCell::new(Vec::new())};
@@ -74,7 +78,7 @@ fn select(list: FileList) {
     text(
         "upload-status",
         error.unwrap_or(&format!(
-            "{} selected · {:.1} MiB",
+            "{} selected ({:.1} MiB)",
             if files.len() == 1 {
                 "1 file".into()
             } else {
@@ -87,6 +91,10 @@ fn select(list: FileList) {
 }
 fn reset(msg: &str) {
     show("pick-files", true);
+    show("upload-destination", true);
+    flag("upload-title", "disabled", false);
+    flag("upload-author", "disabled", false);
+    text("cancel-book", "Cancel");
     show("upload-progress", false);
     show("upload-review", false);
     show("cancel-book", false);
@@ -98,7 +106,9 @@ fn reset(msg: &str) {
 fn release() {
     if let Some(t) = CURRENT.with_borrow_mut(Option::take) {
         t.abort.abort();
-        cancel(&t);
+        if t.pending.borrow().is_null() {
+            cancel(&t);
+        }
     }
 }
 fn cancel(t: &Transfer) {
@@ -121,8 +131,26 @@ pub(super) fn leave() {
     FILES.with_borrow_mut(Vec::clear);
 }
 type Outcome = Result<Value, &'static str>;
+const REVOKED: &str = "Upload access changed. Choose an available library.";
+const EXPIRED: &str = "This upload expired. Select your files and try again.";
 const NETWORK: &str = "Connection interrupted. Check your network and try again.";
 impl Transfer {
+    fn new(form: Element) -> Rc<Self> {
+        let t = Rc::new(Self {
+            csrf: attr(&form, "data-csrf"),
+            form,
+            key: RefCell::new(String::new()),
+            abort: AbortController::new().unwrap(),
+            decision: RefCell::new(Value::Null),
+            pending: RefCell::new(Value::Null),
+        });
+        CURRENT.with_borrow_mut(|current| *current = Some(t.clone()));
+        t
+    }
+    fn live(&self) -> bool {
+        self.form.is_connected() && !self.abort.signal().aborted()
+    }
+
     async fn post(&self, suffix: &str, body: JsValue) -> Outcome {
         let init = RequestInit::new();
         init.set_method("POST");
@@ -155,13 +183,15 @@ impl Transfer {
             .unchecked_into();
         if !r.ok() {
             return Err(match r.status() {
-                401 | 403 => {
-                    "Sign in again or ask an administrator for upload access to this library."
+                401 => "Sign in again to upload this book.",
+                403 => REVOKED,
+                404 => EXPIRED,
+                409 => "This upload changed. Check the destination and review the book again.",
+                413 => {
+                    "This book exceeds your private storage limit. Free up space or choose another library."
                 }
-                404 => "This upload expired. Select your files and try again.",
-                409 => {
-                    "This edition is already in your library, or the upload was interrupted. Check the library before trying again."
-                }
+                426 => "Update Pagehound to upload books.",
+                500..=599 if matches!(suffix, "publish" | "result") => NETWORK,
                 422 => {
                     "Pagehound couldn’t open this book. Check the audio format or choose an EPUB with readable text."
                 }
@@ -195,7 +225,9 @@ impl Transfer {
         let resp = self
             .post(
                 "",
-                json!({"files":sizes,"library":library}).to_string().into(),
+                json!({"files":sizes,"library":library,"review":true})
+                    .to_string()
+                    .into(),
             )
             .await?;
         self.key.replace(resp["id"].as_str().ok_or(NETWORK)?.into());
@@ -225,7 +257,7 @@ impl Transfer {
                 text(
                     "upload-status",
                     &format!(
-                        "Uploading · {percent}% · {:.1} of {:.1} MiB",
+                        "Uploaded {:.1} of {:.1} MiB ({percent}%)",
                         sent as f64 / 1048576.,
                         total as f64 / 1048576.
                     ),
@@ -240,41 +272,11 @@ fn action() {
     let Some(form) = get("book-upload") else {
         return;
     };
+    if get("send-book").is_some_and(|e| e.has_attribute("disabled")) {
+        return;
+    }
     if let Some(t) = CURRENT.with_borrow(Clone::clone) {
-        let val = |id| {
-            get(id)
-                .unwrap()
-                .unchecked_into::<HtmlInputElement>()
-                .value()
-        };
-        let title = val("upload-title");
-        if title.trim().is_empty() {
-            text("upload-status", "Enter a book title.");
-            return;
-        }
-        let info = json!({"title":title,"author":val("upload-author"),"restoring":get("upload-title").unwrap().has_attribute("readonly")});
-        flag("send-book", "disabled", true);
-        show("cancel-book", false);
-        text("upload-status", "Adding to your library…");
-        spawn_local(async move {
-            let result = t.post("publish", info.to_string().into()).await;
-            if !t.form.is_connected() || t.abort.signal().aborted() {
-                return;
-            }
-            match result {
-                Ok(v) => {
-                    CURRENT.with_borrow_mut(Option::take);
-                    visit(
-                        format!("/book/{}", v["item"].as_str().unwrap_or_default()),
-                        true,
-                    )
-                }
-                Err(msg) => {
-                    release();
-                    reset(msg)
-                }
-            }
-        });
+        confirm(t);
         return;
     }
     let lib = get("upload-library")
@@ -289,20 +291,14 @@ fn action() {
     if files.is_empty() {
         return;
     }
-    let t = Rc::new(Transfer {
-        csrf: attr(&form, "data-csrf"),
-        form,
-        key: RefCell::new(String::new()),
-        abort: AbortController::new().unwrap(),
-    });
-    CURRENT.with_borrow_mut(|current| *current = Some(t.clone()));
+    let t = Transfer::new(form);
     show("pick-files", false);
     show("cancel-book", true);
     show("upload-progress", true);
     set(&get("upload-progress").unwrap(), "value", "0");
     flag("send-book", "disabled", true);
     flag("upload-library", "disabled", true);
-    text("upload-status", "Uploading · 0%");
+    text("upload-status", "Uploading…");
     spawn_local(async move {
         let result = t.transfer(files, lib).await;
         if !t.form.is_connected() || t.abort.signal().aborted() {
@@ -313,44 +309,41 @@ fn action() {
                 release();
                 reset(msg)
             }
-            Ok(v) => {
-                let restoring = v["restoring"] == true;
-                for k in ["title", "author"] {
-                    flag(&format!("upload-{k}"), "readonly", restoring);
-                    get(&format!("upload-{k}"))
-                        .unwrap()
-                        .unchecked_into::<HtmlInputElement>()
-                        .set_value(v[k].as_str().unwrap_or_default())
-                }
-                let list = v["files"].as_array().unwrap();
-                listing(list.iter().filter_map(|s| s.as_str().map(String::from)));
-                text(
-                    "upload-status",
-                    if restoring {
-                        "This book was missing. Restoring it keeps the original details, bookmarks and progress."
-                    } else if list.len() > 1 {
-                        "Check the chapter order before adding this audiobook."
-                    } else {
-                        "Ready to add to your library."
-                    },
-                );
-                show("upload-progress", false);
-                show("upload-review", true);
-                flag("send-book", "disabled", false);
-                text(
-                    "send-book",
-                    if restoring {
-                        "Restore book"
-                    } else {
-                        "Add to library"
-                    },
-                );
-            }
+            Ok(v) => display(&t, v, true),
         }
     });
 }
+pub(super) fn resume() {
+    review::resume();
+}
 pub(super) fn bind() {
+    on(&win(), "pageshow", |_| review::resume());
+    on(&doc(), "keydown", |ev| {
+        if let Some(key) = ev.dyn_ref::<web_sys::KeyboardEvent>()
+            && key.key() == "Tab"
+            && let Some(node) = target(&ev)
+            && let Some(next) = match (node.id().as_str(), key.shift_key()) {
+                ("back-book", false) => get("keep-book"),
+                ("keep-book", true) => get("back-book"),
+                _ => None,
+            }
+        {
+            key.prevent_default();
+            let _ = next.unchecked_ref::<web_sys::HtmlElement>().focus();
+        }
+    });
+    on(&doc(), "close", |ev| {
+        if target(&ev).is_some_and(|e| e.id() == "upload-match")
+            && let Some(e) = get("send-book")
+        {
+            dialogs::focus(&e);
+        }
+    });
     on(&doc(), "change", |e| {
+        if target(&e).is_some_and(|e| e.id() == "upload-library") {
+            change_destination();
+            return;
+        }
         if let Some(t) = target(&e)
             && t.id() == "book-files"
             && let Some(list) = t.unchecked_into::<HtmlInputElement>().files()
@@ -377,10 +370,8 @@ pub(super) fn bind() {
         if let Some(t) = target(&ev) {
             match t.id().as_str() {
                 "send-book" => action(),
-                "cancel-book" => {
-                    release();
-                    reset("Upload canceled. Nothing was added.")
-                }
+                "keep-book" | "share-book" => review::choose(t.id() == "share-book"),
+                "cancel-book" => review::discard(),
                 _ => {}
             }
         }

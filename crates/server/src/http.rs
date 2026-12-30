@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-const SELECT: &str = "SELECT i.id,i.library,i.title,i.author,i.kind,i.tracks,i.added,coalesce((SELECT root FROM reading_copies WHERE item=i.id),(SELECT root FROM uploaded_books WHERE item=i.id),l.root),i.data FROM editions i JOIN libraries l ON l.id=i.library JOIN grants g ON g.library=i.library WHERE i.active=1 AND g.user=?1";
+const SELECT: &str = "SELECT i.id,i.library,i.title,i.author,i.kind,i.tracks,i.added,coalesce((SELECT root FROM reading_copies WHERE item=i.id),(SELECT root FROM uploaded_books WHERE item=i.id),l.root),i.data FROM editions i JOIN libraries l ON l.id=i.library JOIN library_access g ON g.library=i.library WHERE i.active=1 AND g.user=?1";
 mod books;
 mod compat;
 mod directories;
@@ -108,6 +108,23 @@ impl Server {
         write: bool,
         work: impl FnOnce(&Connection, &User) -> Api<T> + Send + 'static,
     ) -> Api<T> {
+        self.scoped(h, write, false, work).await
+    }
+    async fn listener<T: Send + 'static>(
+        &self,
+        h: &HeaderMap,
+        write: bool,
+        work: impl FnOnce(&Connection, &User) -> Api<T> + Send + 'static,
+    ) -> Api<T> {
+        self.scoped(h, write, true, work).await
+    }
+    async fn scoped<T: Send + 'static>(
+        &self,
+        h: &HeaderMap,
+        write: bool,
+        listener: bool,
+        work: impl FnOnce(&Connection, &User) -> Api<T> + Send + 'static,
+    ) -> Api<T> {
         let access = bearer(h)?;
         self.run(move |c| {
             let tx = c.transaction_with_behavior(if write {
@@ -116,6 +133,7 @@ impl Server {
                 TransactionBehavior::Deferred
             })?;
             let u = authenticate(&tx, &access)?;
+            web::libraries::restrict(&tx, &u, listener)?;
             let result = work(&tx, &u)?;
             tx.commit()?;
             Ok(result)
@@ -262,6 +280,7 @@ fn issue_tokens(c: &Connection, login: &str) -> Api<(User, String, String)> {
 
 fn issue(c: &Connection, login: &str) -> Reply {
     let (user, access, refresh) = issue_tokens(c, login)?;
+    web::libraries::restrict(c, &user, true)?;
     let Json(mut result) = account(c, &user)?;
     result["user"]["accessToken"] = json!(access);
     result["user"]["refreshToken"] = json!(refresh);
@@ -293,14 +312,14 @@ async fn refresh(State(s): State<App>, h: HeaderMap) -> Reply {
     .await
 }
 async fn logout(State(s): State<App>, h: HeaderMap) -> Api<&'static str> {
-    s.request(&h, true, |c, u| {
+    s.listener(&h, true, |c, u| {
         c.execute("DELETE FROM logins WHERE id=?", [&u.login])?;
         Ok("OK")
     })
     .await
 }
 async fn authorize(State(s): State<App>, h: HeaderMap) -> Reply {
-    s.request(&h, false, account).await
+    s.listener(&h, false, account).await
 }
 async fn status() -> Json<Value> {
     Json(

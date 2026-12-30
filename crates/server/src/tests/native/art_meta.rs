@@ -98,16 +98,30 @@ fn png() -> Vec<u8> {
 }
 
 async fn upload(p: &Pair, token: &str, area: &str, id: &str, data: &[u8], status: u16) -> Value {
+    upload_at(p, token, area, id, data, None, status).await
+}
+
+async fn upload_at(
+    p: &Pair,
+    token: &str,
+    area: &str,
+    id: &str,
+    data: &[u8],
+    revision: Option<&str>,
+    status: u16,
+) -> Value {
     let mut body = b"--art\r\nContent-Disposition: form-data; name=\"file\"; filename=\"preview.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
     body.extend_from_slice(data);
     body.extend_from_slice(b"\r\n--art--\r\n");
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method("POST")
         .uri(format!("/v1/preview/{area}/{id}"))
         .header("authorization", format!("Bearer {token}"))
-        .header("content-type", "multipart/form-data; boundary=art")
-        .body(Body::from(body))
-        .unwrap();
+        .header("content-type", "multipart/form-data; boundary=art");
+    if let Some(revision) = revision {
+        request = request.header("x-pagehound-revision", revision);
+    }
+    let request = request.body(Body::from(body)).unwrap();
     let response = p.app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), status);
     let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
@@ -293,4 +307,361 @@ async fn title_change_keeps_epub_package_description_as_a_fallback() {
     assert!(edited["description"].is_null());
     let after = command(&p, &p.token, json!({"area":"edit","id":id}), 200).await;
     assert_eq!(fields(&after)["description"], values["description"]);
+}
+
+// Change only the audience. In particular keep metadata.revision and the
+// recording identical so neither can accidentally mask a missing gate.
+async fn managed(p: &Pair) -> (rusqlite::Connection, String) {
+    let c = p.store.connect().unwrap();
+    c.execute_batch(
+        "UPDATE library_policy SET enabled=1;
+        INSERT INTO managed_editions(item,contributor,bytes)
+        SELECT id,(SELECT id FROM users WHERE username='manager'),1 FROM items WHERE kind='epub';
+        UPDATE users SET role='admin' WHERE username='reader';",
+    )
+    .unwrap();
+    for token in [&p.token, &p.reader] {
+        call(
+            &p.app,
+            "POST",
+            "/v1/session/capabilities",
+            token,
+            json!({"capabilities":["privateLibrariesV1"]}),
+            200,
+        )
+        .await;
+    }
+    let private = c.query_row("SELECT library FROM private_libraries WHERE owner=(SELECT id FROM users WHERE username='manager')",[],|r|r.get(0)).unwrap();
+    (c, private)
+}
+
+fn move_edition(c: &rusqlite::Connection, id: &str, library: &str) {
+    assert_eq!(
+        c.execute("UPDATE items SET library=? WHERE id=?", [library, id])
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn metadata_and_cover_work_cannot_cross_an_audience_revision() {
+    let p = Pair::new().await;
+    let (c, private) = managed(&p).await;
+    let id = p.e["id"].as_str().unwrap();
+    let shared = p.e["library"].as_str().unwrap();
+    move_edition(&c, id, &private);
+    let edit = json!({"area":"edit","id":id});
+    let covers = json!({"area":"covers","id":id});
+    for panel in [&edit, &covers] {
+        command(&p, &p.reader, panel.clone(), 404).await;
+    }
+    let legacy = sign_in(&p.app, "manager").await;
+    let other = legacy["accessToken"].as_str().unwrap();
+    command(&p, other, edit.clone(), 404).await;
+    let change = Pair::op(
+        &p.e,
+        "metadata",
+        0,
+        json!({"title":"Reviewed","audienceRevision":2}),
+    );
+    p.send(&change, 200).await;
+    let pending = Pair::op(
+        &p.e,
+        "metadata",
+        1,
+        json!({"title":"Private draft","audienceRevision":2}),
+    );
+    p.send(
+        &Pair::op(&p.e, "metadata", 1, json!({"title":"Old client"})),
+        409,
+    )
+    .await;
+    let form = command(&p, &p.token, edit.clone(), 200).await;
+    assert!(
+        action(&form, "save").unwrap()["confirmation"]
+            .as_str()
+            .unwrap()
+            .contains("Private")
+    );
+    let mut values = fields(&form);
+    values["title"] = json!("Private draft");
+    let save =
+        json!({"area":"edit","id":id,"action":"save","revision":form["revision"],"values":values});
+    let restore = json!({"area":"edit","id":id,"action":"restore","revision":form["revision"]});
+    let panel = command(&p, &p.token, covers.clone(), 200).await;
+    let token = panel["revision"].as_str();
+    upload(&p, &p.token, "covers", id, &png(), 409).await;
+    let preview = upload_at(&p, &p.token, "covers", id, &png(), token, 200).await;
+    let pick = action(&preview, "save").unwrap();
+    let path = format!("/v1/art/image/{}", pick["image"].as_str().unwrap());
+    jpeg(&p, &path).await;
+    get(&p.app, &path, other, 410).await;
+    get(&p.app, &path, &p.reader, 410).await;
+    let apply = json!({"area":"covers","id":id,"action":"save","revision":preview["revision"],"values":pick["values"]});
+    for library in [shared, &private] {
+        move_edition(&c, id, library);
+        for stale in [&save, &restore, &apply] {
+            command(&p, &p.token, stale.clone(), 409).await;
+        }
+        p.send(&pending, 409).await;
+        p.send(&change, 409).await; // An old successful receipt cannot bypass the gate.
+        get(&p.app, &path, &p.token, 409).await;
+        upload_at(&p, &p.token, "covers", id, &png(), token, 409).await;
+        let current = command(&p, &p.token, edit.clone(), 200).await;
+        assert_ne!(current["revision"], form["revision"]);
+        assert_eq!(fields(&current)["title"], "Reviewed");
+    }
+    p.send(
+        &Pair::op(
+            &p.e,
+            "metadata",
+            1,
+            json!({"title":"Reviewed again","audienceRevision":4}),
+        ),
+        200,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn portrait_tracks_the_author_books_even_when_the_author_remains_visible() {
+    let p = Pair::new().await;
+    let (c, private) = managed(&p).await;
+    c.execute(
+        "UPDATE items SET author=(SELECT author FROM items WHERE kind='epub') WHERE kind='audio'",
+        [],
+    )
+    .unwrap();
+    let id = p.e["contributors"][0]["id"].as_str().unwrap();
+    let panel = json!({"area":"portraits","id":id});
+    let mut page = command(&p, &p.token, panel.clone(), 200).await;
+    for status in [200, 409] {
+        let preview = upload_at(
+            &p,
+            &p.token,
+            "portraits",
+            id,
+            &png(),
+            page["revision"].as_str(),
+            200,
+        )
+        .await;
+        let pick = action(&preview, "save").unwrap();
+        let save = json!({"area":"portraits","id":id,"action":"save","revision":preview["revision"],"values":pick["values"]});
+        if status == 409 {
+            let path = format!("/v1/art/image/{}", pick["image"].as_str().unwrap());
+            move_edition(&c, p.e["id"].as_str().unwrap(), &private);
+            get(&p.app, &path, &p.token, 409).await;
+            let restore =
+                json!({"area":"portraits","id":id,"action":"restore","revision":page["revision"]});
+            command(&p, &p.token, restore, 409).await;
+            let fresh = command(&p, &p.token, panel.clone(), 200).await;
+            assert_ne!(fresh["revision"], page["revision"]);
+            move_edition(
+                &c,
+                p.e["id"].as_str().unwrap(),
+                p.e["library"].as_str().unwrap(),
+            );
+            get(&p.app, &path, &p.token, 409).await;
+        }
+        command(&p, &p.token, save, status).await;
+        page = command(&p, &p.token, panel.clone(), 200).await;
+    }
+}
+
+#[tokio::test]
+async fn private_portrait_never_follows_a_promoted_book() {
+    let p = Pair::new().await;
+    let (c, private) = managed(&p).await;
+    let item = p.e["id"].as_str().unwrap();
+    move_edition(&c, item, &private);
+    let book = p.item(&p.e).await;
+    let id = book["contributors"][0]["id"].as_str().unwrap();
+    assert_ne!(id, p.e["contributors"][0]["id"]);
+    let panel = json!({"area":"portraits","id":id});
+    let page = command(&p, &p.token, panel.clone(), 200).await;
+    let preview = upload_at(
+        &p,
+        &p.token,
+        "portraits",
+        id,
+        &png(),
+        page["revision"].as_str(),
+        200,
+    )
+    .await;
+    let pick = action(&preview, "save").unwrap();
+    command(&p,&p.token,json!({"area":"portraits","id":id,"action":"save","revision":preview["revision"],"values":pick["values"]}),200).await;
+    let photo = format!("/v1/portraits/{id}");
+    jpeg(&p, &photo).await;
+    command(&p, &p.reader, panel, 404).await;
+    get(&p.app, &photo, &p.reader, 404).await;
+    move_edition(&c, item, p.e["library"].as_str().unwrap());
+    get(&p.app, &photo, &p.reader, 404).await;
+    let shared = p.e["contributors"][0]["id"].as_str().unwrap();
+    get(&p.app, &format!("/v1/portraits/{shared}"), &p.reader, 404).await;
+}
+
+#[tokio::test]
+async fn metadata_requires_current_access_and_respects_explicit_shared_denial() {
+    let p = Pair::new().await;
+    let (c, private) = managed(&p).await;
+    let id = p.e["id"].as_str().unwrap();
+    let edit = json!({"area":"edit","id":id});
+    let covers = json!({"area":"covers","id":id});
+    c.execute_batch(
+        "UPDATE users SET role='user' WHERE username='manager';
+        INSERT INTO user_permissions(user,metadata) SELECT id,1 FROM users WHERE username='manager'
+        ON CONFLICT(user) DO UPDATE SET metadata=1;",
+    )
+    .unwrap();
+    command(&p, &p.token, edit.clone(), 200).await;
+    c.execute_batch(
+        "INSERT INTO library_permissions(user,manage_shared)
+        SELECT id,0 FROM users WHERE username='manager'
+        ON CONFLICT(user) DO UPDATE SET manage_shared=0;",
+    )
+    .unwrap();
+    command(&p, &p.token, edit.clone(), 403).await;
+    command(&p, &p.token, covers.clone(), 403).await;
+    move_edition(&c, id, &private);
+    command(&p, &p.token, edit.clone(), 200).await;
+    command(&p, &p.token, covers, 200).await;
+    command(&p, &p.reader, edit.clone(), 404).await;
+    c.execute_batch(
+        "UPDATE library_permissions SET manage_shared=1;
+        UPDATE user_permissions SET metadata=0;",
+    )
+    .unwrap();
+    command(&p, &p.token, edit.clone(), 403).await;
+    move_edition(&c, id, p.e["library"].as_str().unwrap());
+    command(&p, &p.token, edit, 403).await;
+}
+
+#[tokio::test]
+async fn private_metadata_save_and_restore_reconcile_only_the_owners_match() {
+    let p = Pair::new().await;
+    let (c, private) = managed(&p).await;
+    let id = p.e["id"].as_str().unwrap();
+    move_edition(&c, id, &private);
+    c.execute(
+        "UPDATE items SET title='River', author='Ann' WHERE kind='audio'",
+        [],
+    )
+    .unwrap();
+    let matches = |name: &str| {
+        c.prepare(
+        "SELECT 1 FROM joined_books j JOIN users u ON u.id=j.user WHERE u.username=? AND j.ebook=?",
+    ).unwrap().exists([name,id]).unwrap()
+    };
+    p.send(
+        &Pair::op(
+            &p.e,
+            "metadata",
+            0,
+            json!({"audienceRevision":2,"title":"River","author":"Ann"}),
+        ),
+        200,
+    )
+    .await;
+    assert!(matches("manager"));
+    assert!(!matches("reader"));
+    let panel = command(&p, &p.token, json!({"area":"edit","id":id}), 200).await;
+    command(
+        &p,
+        &p.token,
+        json!({"area":"edit","id":id,"revision":panel["revision"],"action":"restore"}),
+        200,
+    )
+    .await;
+    assert!(!matches("manager"));
+    assert!(!matches("reader"));
+}
+
+#[tokio::test]
+async fn web_review_and_uploaded_preview_expire_on_promotion() {
+    let p = Pair::new().await;
+    let (c, private) = managed(&p).await;
+    let id = p.e["id"].as_str().unwrap();
+    move_edition(&c, id, &private);
+    let cookie = p.open_browser().await;
+    let edit = p.browser(&format!("/edit/{id}"), &cookie, "", 200).await.1;
+    let covers = p
+        .browser(&format!("/covers/{id}"), &cookie, "", 200)
+        .await
+        .1;
+    let hidden = |html: &str, key: &str| {
+        html.split_once(&format!("name=\"{key}\" value=\""))
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let csrf = hidden(&edit, "csrf");
+    let revision = hidden(&edit, "revision");
+    assert_eq!(hidden(&covers, "revision"), revision);
+    assert!(edit.contains("only in Private"));
+    let mut body = Vec::new();
+    for (name, value) in [("csrf", &csrf), ("revision", &revision)] {
+        body.extend_from_slice(
+            format!("--art\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+                .as_bytes(),
+        );
+    }
+    body.extend_from_slice(b"--art\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.png\"\r\nContent-Type: image/png\r\n\r\n");
+    body.extend(png());
+    body.extend_from_slice(b"\r\n--art--\r\n");
+    let preview = async || {
+        let req = Request::post(format!("/web/art/upload/covers/{id}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("origin", "https://localhost")
+            .header("content-type", "multipart/form-data; boundary=art")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        p.app.clone().oneshot(req).await.unwrap()
+    };
+    let response = preview().await;
+    assert_eq!(response.status(), 200);
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 2_000_000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let nonce = hidden(&html, "nonce");
+    let image = format!("/web/art/image/{nonce}");
+    let req = Request::get(&image)
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(p.app.clone().oneshot(req).await.unwrap().status(), 200);
+    move_edition(&c, id, p.e["library"].as_str().unwrap());
+    p.browser(&image, &cookie, "", 409).await;
+    assert_eq!(preview().await.status(), 409);
+    let target = format!("csrf={csrf}&item={id}&revision={revision}");
+    for (path, values) in [
+        ("/web/metadata", "op=save"),
+        ("/web/metadata", "op=restore"),
+        ("/web/match", "query="),
+        ("/web/art/search", "kind=covers&source=open&query="),
+        ("/web/art/save", &format!("kind=covers&nonce={nonce}")),
+    ] {
+        let (_, html) = p
+            .browser(path, &cookie, &format!("{target}&{values}"), 409)
+            .await;
+        assert!(html.contains("Reload library") || html.contains("Choose an image"));
+    }
+    let edit = p.browser(&format!("/edit/{id}"), &cookie, "", 200).await.1;
+    assert!(edit.contains("for everyone in this library"));
+    let current = hidden(&edit, "revision");
+    let form = format!(
+        "csrf={csrf}&item={id}&revision={current}&op=save&title=Shared&author=Ann&subtitle=&seriesName=&sequence=&publisher=&publishedYear=&language=&isbn=&asin=&genres=&tags=&narrators=&description="
+    );
+    p.browser("/web/metadata", &cookie, &form, 303).await;
+    assert_eq!(p.item(&p.e).await["title"], "Shared");
 }
