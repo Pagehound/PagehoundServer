@@ -354,6 +354,10 @@ Use this reduction so a book has the same shape in every app. It works for the w
 2. Let `high` be the largest mean. Sort the means in ascending order and take the one at index `floor(n / 20)`. Let `low` be the smaller of that value and `high - 25.5`, which is 6 dB.
 3. The height is `0.2 + 0.8 * clamp((mean - low) / (high - low), 0, 1)`. If `high` is 0 the selection is silent and every height is 0.
 
+In the player, mark chapter starts with small round dots, 3 points wide, in a strip of 8 points above the bars. The bars keep their full height below it. Leave out a chapter at 0, a dot less than 8 points after the previous one and one within 3 points of the end. This thins only the dots, never the chapter list. Mini-players and cards have no dots.
+
+Save waveforms on disk so they appear without a connection and after a restart. Save each one that is shown, and fetch them in the background for downloaded audiobooks and books in progress. This includes accounts that can only stream. Remove them on sign-out, on an account switch and when the generation changes. Check a saved file the same way as a response.
+
 With levels `[90, 90, 180, 180]`, four bars are `[0.2, 0.2, 1, 1]`. A waveform is only a picture. Never use it to infer chapters, silence to skip or a place in the text.
 
 ### Waveform progress

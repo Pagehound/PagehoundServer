@@ -239,6 +239,33 @@ pub(super) async fn retry_waveforms(
     Ok(Redirect::to("/activity").into_response())
 }
 
+// Chapter starts in a strip above the player's bars, as in the other apps.
+// Thin only the painted dots. The chapter list always has every chapter.
+fn dots(starts: &[f64], duration: f64, gap: f64) -> Vec<f64> {
+    let mut shown: Vec<f64> = vec![];
+    for x in starts.iter().map(|s| s / duration * 100.) {
+        if (0.9..=99.1).contains(&x) && shown.last().is_none_or(|last| x - last >= gap) {
+            shown.push(x);
+        }
+    }
+    shown
+}
+pub(super) fn chapter_marks(starts: &[f64], duration: f64) -> Markup {
+    // At least 8 pixels apart, on a phone and from 520 pixels.
+    let sets =
+        [("few", 2.4), ("more", 1.55)].map(|(name, gap)| (name, dots(starts, duration, gap)));
+    html! {@if !sets[1].1.is_empty(){svg.marks aria-hidden="true"{
+        @for (name,xs) in &sets{g class=(name){@for x in xs{circle cx=(format!("{x:.2}%")) cy="2.5" r="1.5"{}}}}
+    }}}
+}
+#[test]
+fn chapter_dots_skip_the_start_and_never_touch() {
+    assert_eq!(dots(&[0., 50., 51., 53., 99.5], 100., 2.4), [50., 53.]);
+    assert_eq!(dots(&[0., 50., 51., 53.], 100., 1.), [50., 51., 53.]);
+    assert!(dots(&[0.], 100., 2.4).is_empty());
+    assert!(dots(&[0., 5.], 0., 2.4).is_empty());
+}
+
 fn meter(heights: impl ExactSizeIterator<Item = f64>, value: f64, compact: bool) -> Markup {
     use std::fmt::Write;
     let mut paths = [String::new(), String::new()];
