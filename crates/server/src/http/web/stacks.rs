@@ -86,7 +86,7 @@ pub(super) fn index(
     u: &User,
     key: &str,
     directory: Directory,
-    scope: &str,
+    q: &Options,
 ) -> Api<Markup> {
     let groups = stacks(c, u, directory)?;
     let (filter, empty) = match directory {
@@ -101,7 +101,7 @@ pub(super) fn index(
         @if directory==Directory::Collections{
             div.shelftop{
                 h1.grow{"Collections"}
-                (view::scope_filter("/collections",&Options{scope:scope.into(),..Default::default()},libraries::activated(c)? && libraries::capable(c,u)?))
+                (q.scope_label())
                 details{
                     summary.primary{"＋ New collection"}
                     form.row method="post" action="/web/change"{
@@ -118,7 +118,7 @@ pub(super) fn index(
         div.stacks{
             @for g in groups{
                 article.group{
-                    a href=(view::scoped(&format!("/library?{filter}={}",enc(&g.id)),scope)){
+                    a href=(view::scoped(&format!("/library?{filter}={}",enc(&g.id)),q.link_scope())){
                         div.pile data-size=(g.art.len()) aria-hidden="true"{
                             @if g.art.is_empty(){
                                 svg width="64" height="64" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1" fill="none" stroke-linejoin="round"{

@@ -90,6 +90,50 @@ pub(in crate::http) fn restrict(c: &Connection, u: &User, listener: bool) -> Api
     Ok(())
 }
 
+pub(super) fn scope_hint(u: &User, scope: &str) -> String {
+    digest(&format!("scope:{}:{scope}", u.login))
+}
+
+// Browsing depends on grants, not upload rights. The cookie can only select
+// an option still offered to the same login, and never overrides a URL.
+pub(super) fn scopes(c: &Connection, u: &User, q: &mut Options, saved: Option<&str>) -> Api<()> {
+    q.scopes.push(("all".into(), "All books".into()));
+    if !capable(c, u)? {
+        return Ok(());
+    }
+    let mut stmt = c.prepare(
+        "SELECT id,name FROM shared_libraries JOIN grants ON library=id
+         WHERE user=? ORDER BY name COLLATE NOCASE,id",
+    )?;
+    let shared = stmt
+        .query_map([&u.id], |r| {
+            Ok((format!("library:{}", r.get::<_, String>(0)?), r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let private = activated(c)?;
+    if private || shared.len() > 1 {
+        q.scopes.push(("shared".into(), "Shared".into()));
+    }
+    if private {
+        q.scopes.push(("private".into(), "Private".into()));
+    }
+    if q.scope.is_none()
+        && let Some(saved) = saved
+    {
+        q.scope = q
+            .scopes
+            .iter()
+            .chain(&shared)
+            .find(|(id, _)| scope_hint(u, id) == saved)
+            .map(|(id, _)| id.clone());
+    }
+    // A still-authorized deep link or selection survives losing another grant.
+    if shared.len() > 1 || shared.iter().any(|(id, _)| id == q.scope()) {
+        q.scopes.extend(shared);
+    }
+    Ok(())
+}
+
 // Scope narrows the already authorized projection. Recreate dependent views
 // in temp as well, because permanent SQLite views resolve in main.
 pub(super) fn filter(c: &Connection, scope: &str) -> Api<()> {
@@ -103,6 +147,19 @@ pub(super) fn filter(c: &Connection, scope: &str) -> Api<()> {
             WHERE library NOT IN (SELECT library FROM main.private_libraries)",
         )?,
         "" | "all" => return Ok(()),
+        _ if let Some(id) = scope.strip_prefix("library:") => {
+            // SQLite views cannot take bound parameters. Keep the ID as data.
+            c.execute(
+                "CREATE TEMP TABLE selected_library(id TEXT PRIMARY KEY)",
+                [],
+            )?;
+            c.execute("INSERT INTO selected_library VALUES(?)", [id])?;
+            c.execute_batch(
+                "CREATE TEMP VIEW library_access AS SELECT a.* FROM main.library_access a
+                 JOIN main.shared_libraries l ON l.id=a.library
+                 JOIN temp.selected_library s ON s.id=a.library",
+            )?;
+        }
         _ => return Err(BAD),
     }
     c.execute_batch(

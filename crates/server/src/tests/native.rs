@@ -7,6 +7,7 @@ mod library;
 mod manage;
 mod management;
 mod private_libraries;
+mod progress;
 mod tools;
 
 async fn sign_in(app: &Router, name: &str) -> Value {
@@ -1595,7 +1596,7 @@ async fn web_formats_count_books_and_keep_unpaired_editions_distinct() {
         );
     }
     let unknown = visit("/library?format=unknown&state=unknown").await;
-    assert!(unknown.contains("0 results") && unknown.contains(">Clear</a>"));
+    assert!(unknown.contains("0 results") && unknown.contains(">Clear filters</a>"));
     assert!(
         !unknown.contains("<span>Audiobooks</span>") && !unknown.contains("<span>Finished</span>")
     );
@@ -1752,7 +1753,9 @@ async fn web_genres_count_visible_books_and_link_both_formats() {
     assert!(shelf.contains(r#"href="/genres">Genres</a>"#));
     assert!(shelf.contains(r#"name="genre" value="Sci-Fi &amp; 文学 / #1 + 50% &lt;x&gt;""#));
     assert!(shelf.contains(r#"class="books list""#));
-    assert!(shelf.contains(&format!(r#"href="{url}">Clear filters"#)));
+    assert!(shelf.contains(&format!(
+        r#"href="{url}&amp;sort=recent&amp;view=list">Clear filters"#
+    )));
     assert_eq!(shelf.matches(r#"class="tile""#).count(), 1);
     assert_eq!(
         visit("/library?genre=MYSTERY")
@@ -1867,7 +1870,11 @@ async fn web_genre_shelf_preserves_filters_and_pages() {
     assert!(last.contains("<span>Missing ebook</span>"));
     assert!(last.contains("Volume 01") && last.contains("Page 2 of 2"));
     assert!(!last.contains(r#"name="page""#));
-    assert!(last.contains(r#"href="/library?genre=Stories">Clear filters"#));
+    assert!(
+        last.contains(
+            r#"href="/library?genre=Stories&amp;sort=added&amp;view=list">Clear filters"#
+        )
+    );
 }
 
 #[tokio::test]
@@ -2546,6 +2553,33 @@ async fn paired_web_modes_stay_in_order_in_the_reader_and_player() {
         (format!("/along/{e}?at=1"), "Read Along"),
     ] {
         let page = p.browser(&url, &cookie, "", 200).await.1;
+        if !active.is_empty() {
+            assert_eq!(page.matches(r#"class="mark-ribbon""#).count(), 1);
+            assert!(page.contains(r#"aria-label="Bookmarks" aria-controls="bookmarks""#));
+            assert_eq!(page.matches(">Add bookmark here</button>").count(), 1);
+            assert_eq!(page.contains(r#"id="page-mark""#), active != "Listen");
+            assert_eq!(page.contains(r#"id="audio-mark""#), active != "Read");
+            let sheet = page.split_once(r#"id="bookmarks""#).unwrap().1;
+            assert!(
+                sheet
+                    .split_once(r#"id="mark-actions""#)
+                    .unwrap()
+                    .1
+                    .contains(r#"id="saved-marks""#)
+            );
+            if active != "Listen" {
+                let contents = page
+                    .split_once(">Contents</summary>")
+                    .unwrap()
+                    .1
+                    .split_once("</details>")
+                    .unwrap()
+                    .0;
+                assert!(
+                    contents.contains("data-show-marks") && contents.contains("data-find-section")
+                );
+            }
+        }
         let modes = page
             .split_once("aria-label=\"Reading mode\">")
             .unwrap()

@@ -276,14 +276,22 @@ fn list(c: &Connection, u: &User) -> Reply {
 
                 _ => {}
             }
-            if matches!(state, "queued" | "running" | "paused" | "requested") {
+            if cancelable(state) {
                 action(
                     "cancel",
-                    "Cancel job",
-                    if analysis {
-                        "Cancel this analysis? Your saved places won’t change."
+                    if !analysis {
+                        "Cancel conversion"
+                    } else if state == "requested" {
+                        "Cancel request"
                     } else {
-                        "Stop this conversion for everyone? Original files and saved places will stay in place."
+                        "Cancel analysis"
+                    },
+                    if !analysis {
+                        "Stop this conversion for everyone?"
+                    } else if state == "requested" {
+                        "Cancel this request?"
+                    } else {
+                        "Cancel this analysis?"
                     },
                 );
             }

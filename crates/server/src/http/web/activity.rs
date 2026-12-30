@@ -123,20 +123,47 @@ fn completion(b: &Book, cursor: i64, pct: i64) -> f64 {
     }
     pct as f64
 }
-fn again(key: &str, audio: &str, ebook: &str, audience: &str, manage: bool) -> Markup {
+fn analysis_fields(control: &jobs::AnalysisControl) -> Markup {
+    html! {
+        (field("audience",&control.audience))
+        (field("analysis_job",&control.job))
+        (field("analysis_revision",&control.revision.to_string()))
+    }
+}
+fn again(
+    key: &str,
+    audio: &str,
+    ebook: &str,
+    control: &jobs::AnalysisControl,
+    manage: bool,
+) -> Markup {
     html! {details.again{
         summary{(if manage{"Analyze again"}else{"Request reanalysis"})}
         p{"Pagehound will match this pair again from the beginning. Existing matches stay available until the new analysis succeeds. Your places and bookmarks are kept."}
         form method="post" action="/web/work"{
-            (field("csrf",key))(field("op","start"))(field("kind","align"))(field("item",audio))(field("key",ebook))(field("audience",audience))
+            (field("csrf",key))(field("op","start"))(field("kind","align"))(field("item",audio))(field("key",ebook))(analysis_fields(control))
             button.primary{(if manage{"Start new analysis"}else{"Send request"})}
         }
     }}
 }
 pub(super) fn status(c: &Connection, u: &User, b: &Book, key: &str, q: &Options) -> Api<Markup> {
-    let row = c.query_row("SELECT id,state,progress,cursor,note FROM reader_analysis WHERE user=? AND item=? AND ebook=? ORDER BY updated DESC,rowid DESC LIMIT 1",params![u.id,b.id,q.job],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?))).optional()?;
     let ebook = other(c, u, b)?.filter(|e| e.id == q.job).ok_or(CONFLICT)?;
-    let choice = editions::choice(c, u, b, &ebook)?;
+    let choice = jobs::analysis_control(c, u, b, &ebook)?;
+    let row = c
+        .query_row(
+            "SELECT id,state,progress,cursor,note FROM reader_analysis WHERE user=? AND id=?",
+            params![u.id, choice.job],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
     let ready = jobs::map_id(c, u, &ebook, b)?.is_some();
     let analyze = rights(c, u)?.analyze;
     let request =
@@ -151,7 +178,7 @@ pub(super) fn status(c: &Connection, u: &User, b: &Book, key: &str, q: &Options)
             @let running=matches!(state.as_str(),"running"|"paused"|"queued");
             @let value=completion(b,*cursor,*progress);
             @let show_progress=running || state=="failed" && *cursor>0;
-            div data-meter=(format!("{id}-{state}")){div.row.meter-label data-live[running||state=="requested"]{
+            div data-meter=(format!("{id}-{state}-{}",choice.revision)){div.row.meter-label data-live[running||state=="requested"]{
                 span.grow{(label(state,"align"))} @if show_progress{strong{(percent(value))}}
             }
             @if show_progress{(wave(value,true))}@if (state=="queued" || state=="failed")&&!note.is_empty(){p{(note)}}}
@@ -159,7 +186,7 @@ pub(super) fn status(c: &Connection, u: &User, b: &Book, key: &str, q: &Options)
             @else if state=="mismatch"{p{"These editions don’t match closely enough. You can still read and listen separately."}}
             @if state=="failed" && rights(c,u)?.analyze {
                 form method="post" action="/web/work"{
-                    (field("csrf",key))(field("item",&b.id))(field("key",id))(field("audience",&choice))
+                    (field("csrf",key))(field("item",&b.id))(field("key",id))(analysis_fields(&choice))
                     button.primary name="op" value="resume"{"Retry"}
                 }
             }@else if request && matches!(state.as_str(),"ready"|"failed"|"mismatch"|"canceled"){
@@ -175,7 +202,7 @@ pub(super) fn status(c: &Connection, u: &User, b: &Book, key: &str, q: &Options)
         }@else{
             p{"Match the narration to the text to switch at the same passage."}
             form method="post" action="/web/work"{
-                (field("csrf",key))(field("op","start"))(field("kind","align"))(field("item",&b.id))(field("key",&q.job))(field("audience",&choice))
+                (field("csrf",key))(field("op","start"))(field("kind","align"))(field("item",&b.id))(field("key",&q.job))(analysis_fields(&choice))
                 button{(if rights(c,u)?.analyze{"Analyze editions"}else{"Request analysis"})}
             }
         }
@@ -190,7 +217,8 @@ pub(super) fn label<'a>(state: &'a str, kind: &str) -> &'a str {
         "failed" => "Needs attention",
         "paused" => "Paused",
         "canceled" => "Canceled",
-        "requested" => "Requested",
+        "requested" => "Awaiting approval",
+        "stopping" => "Stopping",
         "mismatch" => "Edition mismatch",
         "expired" | "removed" => "Removed",
         _ => state,
@@ -242,10 +270,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
         } else {
             access.convert
         };
-        let active = matches!(
-            state.as_str(),
-            "running" | "queued" | "paused" | "requested"
-        );
+        let active = jobs::cancelable(&state);
         let detail = !q.job.is_empty();
         let expired = r.get::<_, Option<i64>>(11)?.is_some_and(|v| v <= now());
         let mate = if analysis {
@@ -256,9 +281,10 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
         let choice = mate
             .as_ref()
             .filter(|_| detail)
-            .map(|e| editions::choice(c, u, &b, e))
+            .map(|e| jobs::analysis_control(c, u, &b, e))
             .transpose()?
-            .unwrap_or_default();
+            .filter(|control| control.job == id);
+        let revision = choice.as_ref().map_or(0, |control| control.revision);
         let own = analysis && s(16)? == u.id;
         let can_request = if let Some(e) = &mate {
             manage || (!libraries::private(c, &b.library)? && !libraries::private(c, &e.library)?)
@@ -304,7 +330,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                         small{(title)}
                         h2{a href=(format!("/activity?job={id}")){(b.title)}}
                     }
-                    div data-meter=(format!("{id}-{state}-{}",s(6)?)){div.row.meter-label{strong.grow{(label(&state,&kind))} @if active || checkpoint{span{(percent(value))}}}
+                    div data-meter=(format!("{id}-{state}-{}-{revision}",s(6)?)){div.row.meter-label{strong.grow{(label(&state,&kind))} @if active || checkpoint{span{(percent(value))}}}
                     @if active || checkpoint{
                         (wave(value,!detail))
                         div.row.estimate{
@@ -329,17 +355,19 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                     @if !detail{a.job-link href=(format!("/activity?job={id}")){"View details"}}
                     }
                     @if detail{
-                        @if can_request && !active && !(manage && state=="failed") && !c.prepare("SELECT 1 FROM reader_analysis WHERE user=? AND item=? AND ebook=? AND state IN ('running','queued','paused','requested','stopping')")?.exists(params![u.id,b.id,s(9)?])?{
-                            (again(key,&b.id,&s(9)?,&choice,manage))
+                        @if let Some(control)=&choice && can_request && !active && !(manage && state=="failed") && !c.prepare("SELECT 1 FROM reader_analysis WHERE user=? AND item=? AND ebook=? AND state IN ('running','queued','paused','requested','stopping')")?.exists(params![u.id,b.id,s(9)?])?{
+                            (again(key,&b.id,&s(9)?,control,manage))
                         }
-                        @if (manage && (analysis||u.download) && (active || state=="failed")) || (own && active){
+                        @if (!analysis || choice.is_some()) && ((manage && (analysis||u.download) && (active || state=="failed")) || (own && active)){
                             form.row.job-actions method="post" action="/web/work"{
                                 (field("csrf",key))(field("item",&item))(field("key",&id))
-                                @if analysis{(field("audience",&choice))}
+                                @if let Some(control)=&choice{(analysis_fields(control))}
                                 @if manage && matches!(state.as_str(),"paused"|"requested"|"failed"){
                                     button.primary name="op" value="resume"{(match state.as_str(){"requested"=>"Approve","failed"=>"Retry",_=>"Resume"})}
                                 }@else if manage {button.primary name="op" value="pause"{svg width="14" height="16" aria-hidden="true" fill="currentColor"{path d="M2 1h3v14H2zM9 1h3v14H9z"{}}"Pause"}}
-                                @if active{details{summary{(if analysis{"Cancel analysis"}else{"Cancel conversion"})}p{(if analysis{"Cancel this analysis? Your saved places won’t change."}else{"This stops the conversion for everyone. Original files and saved places are unchanged."})}button name="op" value="cancel"{"Confirm cancellation"}}}
+                                @if active{details{summary{(if !analysis{"Cancel conversion"}else if state=="requested"{"Cancel request"}else{"Cancel analysis"})}
+                                    @if !analysis{p{"This stops the conversion for everyone."}}
+                                    button name="op" value="cancel"{"Confirm cancellation"}}}
                             }
                             @if !analysis && active{small{"Resuming a conversion restarts the encoder."}}
                         }

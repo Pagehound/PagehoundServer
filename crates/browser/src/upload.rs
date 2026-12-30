@@ -94,7 +94,7 @@ fn reset(msg: &str) {
     show("upload-destination", true);
     flag("upload-title", "disabled", false);
     flag("upload-author", "disabled", false);
-    text("cancel-book", "Cancel");
+    text("cancel-book", "Cancel upload");
     show("upload-progress", false);
     show("upload-review", false);
     show("cancel-book", false);
@@ -316,6 +316,31 @@ fn action() {
 pub(super) fn resume() {
     review::resume();
 }
+fn match_entry() -> bool {
+    win()
+        .history()
+        .and_then(|h| h.state())
+        .is_ok_and(|v| v.as_string().as_deref() == Some("upload-match"))
+}
+// The match prompt has its own same-URL history entry. Back must never
+// navigate away from the staged files or recreate a discarded decision.
+pub(super) fn back() -> bool {
+    let Some(node) = get("upload-match") else {
+        return false;
+    };
+    if node.has_attribute("data-history") {
+        clear(&node, "data-history");
+        node.unchecked_ref::<web_sys::HtmlDialogElement>().close();
+        return true;
+    }
+    // Forward into an expired prompt keeps the current draft untouched.
+    if match_entry() {
+        set(&node, "data-history", "consumed");
+        return true;
+    }
+    false
+}
+
 pub(super) fn bind() {
     on(&win(), "pageshow", |_| review::resume());
     on(&doc(), "keydown", |ev| {
@@ -333,10 +358,16 @@ pub(super) fn bind() {
         }
     });
     on(&doc(), "close", |ev| {
-        if target(&ev).is_some_and(|e| e.id() == "upload-match")
-            && let Some(e) = get("send-book")
-        {
-            dialogs::focus(&e);
+        if let Some(node) = target(&ev).filter(|e| e.id() == "upload-match") {
+            if attr(&node, "data-history") == "review"
+                && !node.has_attribute("open")
+                && let Ok(history) = win().history()
+            {
+                let _ = history.back();
+            }
+            if let Some(e) = get("send-book") {
+                dialogs::focus(&e);
+            }
         }
     });
     on(&doc(), "change", |e| {

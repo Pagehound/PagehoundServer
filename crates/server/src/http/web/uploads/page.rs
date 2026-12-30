@@ -14,12 +14,7 @@ fn initial(choices: &[Value], private: bool) -> Option<&Value> {
     }
 }
 
-pub(in crate::http::web) fn page(
-    c: &Connection,
-    u: &User,
-    key: &str,
-    inside_private: bool,
-) -> Api<Markup> {
+pub(in crate::http::web) fn page(c: &Connection, u: &User, key: &str, scope: &str) -> Api<Markup> {
     compatible(c, u)?;
     let opts = libraries::options(c, u)?;
     // A lost response can be recovered after signing back in to the same
@@ -32,8 +27,18 @@ pub(in crate::http::web) fn page(
         return Err(FORBIDDEN);
     }
     let has_private = libs.iter().any(|l| l["visibility"] == "private");
-    let prefer_private = inside_private || opts["defaultPrivate"] == true;
-    let selected = initial(libs, prefer_private);
+    let named = scope.strip_prefix("library:");
+    let prefer_private = scope == "private" || (named.is_none() && opts["defaultPrivate"] == true);
+    let selected = if let Some(id) = named {
+        // The reader chose this library explicitly. Never substitute another destination.
+        Some(
+            libs.iter()
+                .find(|l| l["visibility"] == "shared" && l["id"] == id)
+                .ok_or(FORBIDDEN)?,
+        )
+    } else {
+        initial(libs, prefer_private)
+    };
     let choice = selected.and_then(|l| l["id"].as_str()).unwrap_or_default();
     let only = libs.len() == 1 && selected.is_some();
     let default_name = selected
@@ -50,7 +55,7 @@ pub(in crate::http::web) fn page(
         String::new()
     };
     Ok(html! {
-        a.back href=(if inside_private{"/library?scope=private"}else{"/library"}){"Library"}
+        a.back href=(super::super::view::scoped("/library",scope)){"Library"}
         section.book-upload{
             h1{"Upload book"}
             p.upload-fallback{"Uploads require Pagehound’s web player and a browser with JavaScript and WebAssembly enabled."}
@@ -90,7 +95,7 @@ pub(in crate::http::web) fn page(
                 ol #upload-list aria-label="Files in reading order"{}
                 div.row{
                     button.primary #send-book type="button" disabled{"Upload"}
-                    button #cancel-book type="button" hidden{"Cancel"}
+                    button #cancel-book type="button" hidden{"Cancel upload"}
                 }
                 dialog.sheet #upload-match aria-labelledby="match-heading" aria-describedby="match-title match-author match-summary"{
                     h2 #match-heading{}
@@ -105,7 +110,7 @@ pub(in crate::http::web) fn page(
                     div.row.actions{
                         button.primary #keep-book type="button" autofocus{"Keep private"}
                         button #share-book type="button"{}
-                        button #back-book type="button" data-dismiss=""{"Back"}
+                        button #back-book type="button" data-dismiss=""{"Back to review"}
                     }
                 }
             }

@@ -7,13 +7,30 @@ pub(super) struct Place {
     pub paragraph: usize,
     pub revision: i64,
     pub finished: bool,
+    pub manual: bool,
+    pub hidden: bool,
     pub updated: i64,
+}
+// Match the listener's end window on reopen, even after Mark unfinished.
+pub(super) fn at_end(seconds: f64, duration: f64) -> bool {
+    seconds >= duration || duration > 15. && duration - seconds <= 10.
+}
+impl Place {
+    pub(super) fn resume_time(&self, b: &Book) -> f64 {
+        if at_end(self.seconds, b.duration()) {
+            0.
+        } else {
+            self.seconds
+        }
+    }
 }
 pub(super) fn place(c: &Connection, u: &User, b: &Book) -> Api<Place> {
     let sql = if b.kind == "audio" {
-        "SELECT seconds,0,0,revision,finished,updated FROM places WHERE user=? AND item=?"
+        "SELECT seconds,0,0,p.revision,finished,updated,finished AND m.revision IS NOT NULL,hidden
+         FROM places p LEFT JOIN native_manual m USING(user,item,revision) WHERE user=? AND item=?"
     } else {
-        "SELECT 0,spine,paragraph,revision,finished,updated FROM reading WHERE user=? AND item=?"
+        "SELECT 0,spine,paragraph,p.revision,finished,updated,finished AND m.revision IS NOT NULL,0
+         FROM reading p LEFT JOIN native_manual m USING(user,item,revision) WHERE user=? AND item=?"
     };
     Ok(c.query_row(sql, params![u.id, b.id], |r| {
         Ok(Place {
@@ -23,6 +40,8 @@ pub(super) fn place(c: &Connection, u: &User, b: &Book) -> Api<Place> {
             revision: r.get(3)?,
             finished: r.get(4)?,
             updated: r.get(5)?,
+            manual: r.get(6)?,
+            hidden: r.get(7)?,
         })
     })
     .optional()?
@@ -37,6 +56,12 @@ pub(super) struct Action {
     inline: bool,
     stars: i64,
     base: i64,
+    generation: Option<String>,
+    both: Option<bool>,
+    pair_revision: Option<i64>,
+    other: Option<String>,
+    other_generation: Option<String>,
+    other_base: Option<i64>,
     held_revision: i64,
     seconds: f64,
     spine: usize,
@@ -51,21 +76,14 @@ fn update(c: &Connection, u: &User, b: &Book, a: &Action) -> Api<i64> {
         return Err(CONFLICT);
     }
     let finished = a.op == "finish";
-    let reset = a.op == "reset";
     if b.kind == "audio" {
         let length = b.duration();
-        let sec = if finished {
-            length
-        } else if reset {
-            0.
-        } else {
-            a.seconds
-        };
+        let sec = if finished { length } else { a.seconds };
         if !sec.is_finite() || sec < 0. || sec > length + 1. {
             return Err(BAD);
         }
         let mut rev = save(c, u, b, sec.min(length), a.base)?;
-        if (finished || reset || a.op == "unfinished") && p.finished != finished {
+        if finished && !p.finished {
             let at = now();
             if rev == p.revision {
                 rev += 1;
@@ -78,9 +96,7 @@ fn update(c: &Connection, u: &User, b: &Book, a: &Action) -> Api<i64> {
         }
         Ok(rev)
     } else {
-        let (spine, para) = if reset {
-            (0, 0)
-        } else if finished {
+        let (spine, para) = if finished {
             (p.spine, p.paragraph)
         } else {
             (a.spine, a.paragraph)
@@ -122,11 +138,29 @@ pub(super) async fn position(
     request(&s, raw, true, move |c, u, _| {
         let b = book(c, &u.id, &a.item)?;
         let next = update(c, u, &b, &a)?;
-        native::external(c, u, &b, a.base, next)?;
         let mut response = next.to_string().into_response();
+        let status = |done| header::HeaderValue::from_static(if done { "true" } else { "false" });
         if next != a.base {
+            // A pending manual form may adopt a companion revision only
+            // when this save moved it from the exact base in the form.
+            let mate = other(c, u, &b)?;
+            let before = mate.as_ref().map(|m| place(c, u, m)).transpose()?;
+            native::external(c, u, &b, a.base, next)?;
+            if let (Some(m), Some(prior)) = (mate, before) {
+                let after = place(c, u, &m)?;
+                if after.revision != prior.revision {
+                    let headers = response.headers_mut();
+                    headers.insert("x-pagehound-companion", m.id.parse().map_err(|_| BAD)?);
+                    headers.insert("x-pagehound-companion-previous", prior.revision.into());
+                    headers.insert("x-pagehound-companion-base", after.revision.into());
+                    headers.insert("x-pagehound-companion-finished", status(after.finished));
+                }
+            }
             response.extensions_mut().insert(Interaction);
         }
+        response
+            .headers_mut()
+            .insert("x-pagehound-finished", status(place(c, u, &b)?.finished));
         Ok(response)
     })
     .await
@@ -247,14 +281,14 @@ pub(super) async fn change(
                     "note"=>{
                         c.execute("UPDATE marks SET label=? WHERE id=? AND item=? AND user=?",params![label,a.key,b.id,u.id])?;
                     }
-                    "unfinished"=>{
-                        let p=place(c,u,&b)?;
-                        update(c,u,&b,&Action{base:a.base,seconds:p.seconds,spine:p.spine,paragraph:p.paragraph,op:"unfinished".into(),..Default::default()})?;
-                    }
-                    "finish" | "reset" | "save" => {
-                        update(c, u, &b, &a)?;
+                    "finish" | "unfinished" | "reset" => {
+                        let command = json!({"generation":a.generation, "action":a.op, "both":a.both,
+                            "pairRevision":a.pair_revision, "other":a.other,
+                            "otherGeneration":a.other_generation, "otherBase":a.other_base});
+                        native::progress(c,u,&b,&command,a.base)?;
                         if a.op=="finish"{dest.push_str("?notice=finished");}
                     }
+                    "save" => { update(c,u,&b,&a)?; }
                     _ => return Err(BAD),
                 }
             }

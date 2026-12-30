@@ -5,6 +5,8 @@ struct Tile {
     book: Book,
     place: Place,
     mate: Option<Book>,
+    work_state: i64,
+    edition_state: i64,
 }
 
 pub(super) fn clock(seconds: f64) -> String {
@@ -112,8 +114,9 @@ pub(super) fn scoped(url: &str, scope: &str) -> String {
         return url.to_owned();
     }
     format!(
-        "{url}{}scope={scope}",
-        if url.contains('?') { '&' } else { '?' }
+        "{url}{}scope={}",
+        if url.contains('?') { '&' } else { '?' },
+        enc(scope)
     )
 }
 fn browse(section: &str, scope: &str) -> Markup {
@@ -169,7 +172,7 @@ fn resume(b: &Book, p: &Place) -> Markup {
     let (route, label) = if b.kind == "audio" {
         (
             "listen",
-            if p.finished {
+            if at_end(p.seconds, b.duration()) {
                 "Listen again"
             } else if start {
                 "Listen"
@@ -180,7 +183,7 @@ fn resume(b: &Book, p: &Place) -> Markup {
     } else {
         (
             "read",
-            if p.finished {
+            if p.finished && !p.manual {
                 "Read again"
             } else if start {
                 "Read"
@@ -189,7 +192,7 @@ fn resume(b: &Book, p: &Place) -> Markup {
             },
         )
     };
-    html! {a.primary href=(format!("/{route}/{}",b.id)){(icon(b.kind=="audio"))(label)}}
+    html! {a.primary href=(format!("/{route}/{}",b.id)) data-start-voice[b.kind=="audio"]{(icon(b.kind=="audio"))(label)}}
 }
 fn buttons(c: &Connection, u: &User, b: &Book, p: &Place, mate: Option<&Book>) -> Api<Markup> {
     if tools::embedded(u) {
@@ -243,9 +246,12 @@ fn cards(tiles: &[Tile], list: bool) -> Markup {
                 small{
                     @if b.kind=="epub"||t.mate.is_some(){(icon(false))}
                     @if b.kind=="audio"||t.mate.is_some(){(icon(true))}
-                    @if list&&t.place.revision>0{(state(b,&t.place))}@else{(b.author)}
+                    @if list && t.work_state==2{"Finished"}
+                    @else if list && t.work_state==1{
+                        @if t.edition_state==1{(state(b,&t.place))}@else{"In progress"}
+                    }@else{(b.author)}
                 }
-                (progress(b,&t.place))
+                @if t.work_state==1 && t.edition_state==1{(progress(b,&t.place))}
             }
         }
     }}}
@@ -258,9 +264,41 @@ fn groups(c: &Connection, u: &User) -> Api<Vec<(String, String, i64)>> {
         .query_map([&u.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
-const JOINS: &str = " LEFT JOIN places p ON p.item=i.id AND p.user=?1 LEFT JOIN reading r ON r.item=i.id AND r.user=?1 ";
 fn tiles(c: &Connection, u: &User, q: &Options) -> Api<(Vec<Tile>, i64)> {
-    let filter=" AND (?2='' OR i.kind=?2
+    // Classify the visible work before matching metadata on one edition.
+    // MAX gives Finished (2) precedence over In progress (1) and Not started (0).
+    // Only Home's Continue shelf drops completed and hidden editions before grouping.
+    let sql = format!("WITH positions AS (
+        SELECT rw.item,rw.work,i.added,coalesce(p.updated,r.updated,0) opened,
+            coalesce(p.hidden,0) hidden,
+            CASE WHEN coalesce(p.finished,r.finished,0) THEN 2
+                 WHEN n.anchor->>'reset'=1 THEN 0
+                 WHEN p.seconds>0 OR r.spine>0 OR r.paragraph>0
+                    OR cast(n.anchor->>'word' AS INTEGER)>0
+                    OR (json_type(n.anchor,'$.fraction') IN ('integer','real')
+                        AND n.anchor->>'fraction' > 0 AND n.anchor->>'fraction' <= 1)
+                    OR (json_type(n.anchor,'$.total') IN ('integer','real')
+                        AND n.anchor->>'total' > 0 AND n.anchor->>'total' <= 1) THEN 1
+                 ELSE 0 END edition_state
+        FROM reader_works rw JOIN items i ON i.id=rw.item
+        LEFT JOIN places p ON p.item=rw.item AND p.user=rw.user
+        LEFT JOIN reading r ON r.item=rw.item AND r.user=rw.user
+        LEFT JOIN native_anchor n ON n.item=r.item AND n.user=r.user AND n.revision=r.revision
+        WHERE rw.user=?1
+    ), visible AS (
+        SELECT *,max(edition_state) OVER w work_state,max(opened) OVER w last_open,
+            max(added) OVER w last_added
+        FROM positions WHERE NOT ?9 OR (edition_state=1 AND NOT hidden)
+        WINDOW w AS (PARTITION BY work)
+    ) SELECT * FROM (
+        SELECT i.*,rw.work_state,rw.edition_state,rw.last_open,rw.last_added,
+            row_number() OVER (PARTITION BY rw.work ORDER BY
+                CASE WHEN ?9 THEN rw.opened END DESC,
+                (i.id IN (j.ebook,j.audio)) DESC,rw.edition_state DESC,rw.opened DESC,
+                i.kind='epub' DESC,i.id) rn
+        FROM ({SELECT}) i JOIN visible rw ON rw.item=i.id
+        LEFT JOIN joined_books j ON j.user=?1 AND j.ebook=rw.work
+        WHERE (?2='' OR i.kind=?2
         OR (j.ebook IS NOT NULL AND ?2 IN ('both','audio','epub'))
         OR (?2='missing-audio' AND i.kind='epub' AND j.ebook IS NULL)
         OR (?2='missing-ebook' AND i.kind='audio' AND j.ebook IS NULL))
@@ -273,11 +311,9 @@ fn tiles(c: &Connection, u: &User, q: &Options) -> Api<(Vec<Tile>, i64)> {
         AND (?7='' OR EXISTS(SELECT 1 FROM bylines b WHERE b.name=?7 AND b.id=i.id))
         AND (?8='' OR rw.work IN (SELECT work FROM book_genres WHERE user=?1 AND name=?8 COLLATE NOCASE))
         AND (?4='' OR EXISTS(SELECT 1 FROM shelf_books m JOIN shelves x ON x.id=m.shelf WHERE m.item=i.id AND x.library=i.library AND x.id=?4) OR EXISTS(SELECT 1 FROM membership m JOIN collections x ON x.id=m.collection WHERE x.user=?1 AND m.item=i.id AND x.id=?4))
-        AND CASE ?5 WHEN 'current' THEN coalesce(p.finished,r.finished)=0 AND coalesce(p.hidden,0)=0 AND (p.seconds>0 OR r.spine>0 OR r.paragraph>0)
-        WHEN 'finished' THEN coalesce(p.finished,r.finished)=1 WHEN 'new' THEN NOT EXISTS(SELECT 1 FROM places x WHERE x.item=j.audio AND x.user=?1 AND (x.seconds>0 OR x.finished)) AND NOT EXISTS(SELECT 1 FROM reading x WHERE x.item=j.ebook AND x.user=?1 AND (x.spine>0 OR x.paragraph>0 OR x.finished)) AND (coalesce(p.revision,r.revision,0)=0 OR (coalesce(p.seconds,0)=0 AND coalesce(r.spine,0)=0 AND coalesce(r.paragraph,0)=0 AND coalesce(r.finished,p.finished,0)=0))
-        ELSE 1 END";
-    let inner=SELECT.replace(" WHERE i.active",&format!("{JOINS} JOIN reader_works rw ON rw.user=?1 AND rw.item=i.id LEFT JOIN joined_books j ON j.user=?1 AND j.ebook=rw.work WHERE i.active")).replace("i.data FROM", "i.data,coalesce(p.updated,r.updated,0) last_open, row_number() OVER (PARTITION BY rw.work ORDER BY (i.id IN (j.ebook,j.audio)) DESC,coalesce(p.updated,r.updated,0) DESC,i.kind='epub' DESC,i.id) rn FROM")+filter;
-    let sql = format!("SELECT * FROM ({inner}) i WHERE rn=1");
+        AND CASE ?5 WHEN 'finished' THEN rw.work_state=2 WHEN 'current' THEN rw.work_state=1
+            WHEN 'new' THEN rw.work_state=0 ELSE 1 END
+    ) i WHERE rn=1");
     let p = params![
         u.id,
         q.format,
@@ -286,12 +322,13 @@ fn tiles(c: &Connection, u: &User, q: &Options) -> Api<(Vec<Tile>, i64)> {
         q.state,
         q.series,
         q.author,
-        q.genre
+        q.genre,
+        q.continuing
     ];
     let total = c.query_row(&format!("SELECT count(*) FROM ({sql})"), p, |r| r.get(0))?;
     let order = match q.sort.as_str() {
         "recent" => "last_open DESC",
-        "added" => "i.added DESC",
+        "added" => "last_added DESC",
         "author" => "i.author COLLATE NOCASE",
         _ => "i.title COLLATE NOCASE",
     };
@@ -307,9 +344,12 @@ fn tiles(c: &Connection, u: &User, q: &Options) -> Api<(Vec<Tile>, i64)> {
         u64::from(q.page) * 24
     ))?;
     let mut list = vec![];
-    for b in stmt.query_map(p, Book::from_row)? {
-        let b = b?;
+    let mut rows = stmt.query(p)?;
+    while let Some(row) = rows.next()? {
+        let b = Book::from_row(row)?;
         list.push(Tile {
+            work_state: row.get("work_state")?,
+            edition_state: row.get("edition_state")?,
             place: place(c, u, &b)?,
             mate: other(c, u, &b)?,
             book: b,
@@ -330,49 +370,137 @@ const FORMATS: &[(&str, &str)] = &[
     ("epub", "Ebooks"),
     ("audio", "Audiobooks"),
     ("both", "Both formats"),
-    ("missing-audio", "Missing audiobook"),
     ("missing-ebook", "Missing ebook"),
+    ("missing-audio", "Missing audiobook"),
 ];
 const PROGRESS: &[(&str, &str)] = &[
     ("", "Any progress"),
-    ("current", "In progress"),
     ("new", "Not started"),
+    ("current", "In progress"),
     ("finished", "Finished"),
 ];
 
-const SCOPES: &[(&str, &str)] = &[
-    ("", "All books"),
-    ("shared", "Shared"),
-    ("private", "Private"),
+const SORTS: &[(&str, &str)] = &[
+    ("title", "Title"),
+    ("author", "Author"),
+    ("recent", "Last opened"),
+    ("added", "Date added"),
 ];
-fn scope_field(scope: &str) -> Markup {
-    html! {label{"Library" select name="scope"{@for (value,title) in SCOPES{
-        option value=(value) selected[*value==scope]{(title)}
-    }}}}
-}
-pub(super) fn scope_filter(path: &str, q: &Options, enabled: bool) -> Markup {
-    html! {@if enabled {
-        details.refine{summary{(if q.scope=="private"{"Private"}else if q.scope=="shared"{"Shared"}else{"Filter"})}
-            form.filters action=(path){(scope_field(&q.scope)) button.primary{"Apply"}}
+
+impl Options {
+    // Search, filters, paging and both clear actions share the same URL state.
+    // An explicit All books link must survive another tab changing the remembered library.
+    pub(super) fn link_scope(&self) -> &str {
+        if self.scope.as_deref() == Some("all")
+            || (self.scopes.len() > 1 && self.scope().is_empty())
+        {
+            "all"
+        } else {
+            self.scope()
         }
-    }}
-}
-fn filters(q: &Options, enabled: bool) -> Markup {
-    html! {form.filters action="/library"{
-        (field("q",&q.q))(field("collection",&q.collection))(field("series",&q.series))(field("author",&q.author))
-        @if !q.genre.is_empty(){(field("genre",&q.genre))}
-        @if enabled{(scope_field(&q.scope))}
-        @for (name,label,current,values) in [
-            ("format","Format",&q.format,FORMATS),
-            ("state","Progress",&q.state,PROGRESS),
-            ("sort","Sort by",&q.sort,&[("","Title"),("author","Author"),("added","Date added"),("recent","Last opened")][..]),
-            ("view","Layout",&q.view,&[("","Covers"),("list","List")][..])
-        ]{
-            label{(label)select name=(name){@for (val,text) in values{option value=(val) selected[*val==current]{(text)}}}}
+    }
+
+    // Every change except paging starts at the first page of the new result.
+    fn library_params<'a>(
+        &'a self,
+        omit: &'a [&str],
+    ) -> impl Iterator<Item = (&'static str, &'a str)> {
+        [
+            ("genre", self.genre.as_str()),
+            ("series", &self.series),
+            ("collection", &self.collection),
+            ("author", &self.author),
+            ("q", &self.q),
+            ("scope", self.link_scope()),
+            ("format", &self.format),
+            ("state", &self.state),
+            ("sort", &self.sort),
+            ("view", &self.view),
+        ]
+        .into_iter()
+        .filter(move |(name, value)| !value.is_empty() && !omit.contains(name))
+    }
+    fn library_url(&self, omit: &[&str], page: u32) -> String {
+        let mut params = self
+            .library_params(omit)
+            .map(|(name, value)| format!("{name}={}", enc(value)))
+            .collect::<Vec<_>>();
+        if page > 0 {
+            params.push(format!("page={page}"));
         }
-        button.primary{"Apply"}
-        @if !q.scope.is_empty()|| !q.q.is_empty()|| !q.format.is_empty()|| !q.state.is_empty() || !q.sort.is_empty() || !q.collection.is_empty() {a href=(genre_url(&q.genre)){"Clear filters"}}
-    }}
+        if params.is_empty() {
+            "/library".into()
+        } else {
+            format!("/library?{}", params.join("&"))
+        }
+    }
+    fn clear_filters(&self) -> Markup {
+        html! {@if !self.format.is_empty() || !self.state.is_empty(){
+            a href=(self.library_url(&["format","state"],0)){"Clear filters"}
+        }}
+    }
+    pub(super) fn scope_label(&self) -> Markup {
+        html! {@if let Some((_, label))=self.scopes.iter().find(|(id,_)|id==self.scope()){
+            span{(label)}
+        }}
+    }
+}
+
+fn filters(path: &str, q: &Options) -> Markup {
+    let books = path == "/library";
+    let (scopes, libraries) = q.scopes.split_at(
+        q.scopes
+            .partition_point(|(id, _)| !id.starts_with("library:")),
+    );
+    let omit: &[&str] = if books {
+        &["scope", "format", "state", "sort", "view"]
+    } else {
+        &["scope"]
+    };
+    html! {
+        details.refine{
+            summary aria-label="Filters" aria-haspopup="dialog"{
+                svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke="currentColor" width="19" height="19" aria-hidden="true"{
+                    path d="M2 8h5m4 0h11M2 16h11m4 0h5"{}circle cx="9" cy="8" r="2"{}circle cx="15" cy="16" r="2"{}
+                }
+                span{"Filters"}
+            }
+            form.filters action=(path){
+                @for (name,value) in q.library_params(omit){(field(name,value))}
+                @if q.scopes.len()>1{
+                    label{"Scope" select name="scope"{
+                        @for (value,title) in scopes{
+                            option value=(value) selected[value==q.scope() || (value=="all" && q.scope().is_empty())]{(title)}
+                        }
+                        @if !libraries.is_empty(){
+                            optgroup label="Shared libraries"{
+                                @for (value,title) in libraries{
+                                    option value=(value) selected[value==q.scope()]{(title)}
+                                }
+                            }
+                        }
+                    }}
+                }
+                @if books{
+                    @for (name,label,current,values) in [
+                        ("format","Format",&q.format,FORMATS),
+                        ("state","Progress",&q.state,PROGRESS),
+                        ("sort","Sort by",&q.sort,SORTS),
+                        ("view","Layout",&q.view,&[("","Covers"),("list","List")][..])
+                    ]{
+                        label{(label)select name=(name){
+                            @if name=="sort" && (!q.series.is_empty() || !q.collection.is_empty()){
+                                option value="" selected[current.is_empty()]{(if !q.series.is_empty(){"Series order"}else{"Collection order"})}
+                            }
+                            @for (val,text) in values{option value=(val) selected[*val==current]{(text)}}
+                        }}
+                    }
+                }
+                button.primary{"Apply"}
+                @if books{(q.clear_filters())}
+            }
+        }
+    }
 }
 fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
     if home {
@@ -380,7 +508,7 @@ fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
             c,
             u,
             &Options {
-                state: "current".into(),
+                continuing: true,
                 sort: "recent".into(),
                 ..Default::default()
             },
@@ -390,6 +518,7 @@ fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
                 book: b,
                 place: p,
                 mate,
+                ..
             } = current.remove(0);
             let (recent, _) = tiles(
                 c,
@@ -422,7 +551,15 @@ fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
                             @if !chapter.is_empty(){p.chaptername{(chapter)}}
                             (progress(&b,&p))
                             p.remaining{(state(&b,&p))}
-                            div.row.actions{(buttons(c,u,&b,&p,mate.as_ref())?) a.dots aria-label="Book details" href=(format!("/book/{}",b.id)){"•••"}}
+                            div.row.actions{
+                                @if !tools::embedded(u){
+                                    @if let Some(other)=mate.as_ref(){
+                                        @let (e,a)=if b.kind=="epub"{(&b,other)}else{(other,&b)};
+                                        (handoff::modes(e,a,handoff::Mode::Book(b.kind=="epub")))
+                                    }@else{(resume(&b,&p))}
+                                }
+                                a.dots aria-label="Book details" href=(format!("/book/{}",b.id)){"•••"}
+                            }
                         }
                     }
                     @if !current.is_empty(){
@@ -472,54 +609,51 @@ fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
             })
             .ok_or(MISSING)?;
     }
-    let url = |n: u32| {
-        scoped(
-            &format!(
-                "/library?q={}&format={}&state={}&sort={}&view={}&collection={}&series={}&author={}&genre={}&page={n}",
-                enc(&q.q),
-                enc(&q.format),
-                enc(&q.state),
-                enc(&q.sort),
-                enc(&q.view),
-                enc(&q.collection),
-                enc(&q.series),
-                enc(&q.author),
-                enc(&q.genre)
-            ),
-            &q.scope,
-        )
-    };
+    let url = |n: u32| q.library_url(&[], n);
     let library = q.collection.is_empty() && q.series.is_empty() && q.genre.is_empty();
-    let filtered = !q.scope.is_empty()
+    let upload = library
+        && libraries::destinations(c, u)?
+            .as_array()
+            .is_some_and(|all| {
+                all.iter().any(|d| match q.scope() {
+                    "" => true,
+                    "private" | "shared" => d["visibility"] == q.scope(),
+                    scope => d["id"].as_str() == scope.strip_prefix("library:"),
+                })
+            });
+    let filtered = !q.scope().is_empty()
         || !q.format.is_empty()
         || !q.state.is_empty()
         || !q.sort.is_empty()
         || !q.q.is_empty()
         || !q.author.is_empty();
     Ok(html! {
-        @if !q.genre.is_empty(){a.back href=(scoped("/genres",&q.scope)){"Genres"}}
+        @if !q.genre.is_empty(){a.back href=(scoped("/genres",q.link_scope())){"Genres"}}
         div.shelftop{
             h1{(title)}
             @if !q.genre.is_empty()&&!filtered{small{(total)(if total==1{" book"}else{" books"})}}
-            @if library{(browse("Books",&q.scope))}
-            @if q.scope!="shared"{(sharing::series_action(c,u,&q.series)?)}
-            @if library && libraries::destinations(c,u)?.as_array().is_some_and(|ds|ds.iter().any(|d|q.scope!="private"||d["visibility"]=="private")) {a.upload-link href=(scoped("/upload",&q.scope)){"+ Upload book"}}
-            details.refine{summary{svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke="currentColor" width="19" height="19" aria-hidden="true"{path d="M2 8h5m4 0h11M2 16h11m4 0h5"{}circle cx="9" cy="8" r="2"{}circle cx="15" cy="16" r="2"{}}"Filter and sort"}(filters(q,libraries::activated(c)? && libraries::capable(c,u)?))}
+            @if library{(browse("Books",q.link_scope()))}
+            @if matches!(q.scope(),""|"private"){(sharing::series_action(c,u,&q.series)?)}
+            @if upload{a.upload-link href=(scoped("/upload",q.link_scope())){"+ Upload book"}}
         }
         @if filtered{
             p.row{
                 span.muted{(total)(if total==1{" result"}else{" results"}) @if !q.q.is_empty(){" for “"(q.q)"”"}}
-                @for (value, options) in [(&q.scope, SCOPES), (&q.format, FORMATS), (&q.state, PROGRESS)] {
+                (q.scope_label())
+                @if !q.author.is_empty(){span{(q.author)}}
+                @for (value, options) in [(&q.format, FORMATS), (&q.state, PROGRESS)] {
                     @if let Some((_, label)) = options.iter().find(|(key, _)| !key.is_empty() && key == value) {
                         span{(label)}
                     }
                 }
-                a href=(genre_url(&q.genre)){"Clear"}
+                (q.clear_filters())
+                @if !q.q.is_empty(){a href=(q.library_url(&["q"],0)){"Clear search"}}
             }
         }
         @if list.is_empty(){
-            @if !q.q.is_empty()|| !q.state.is_empty()|| !q.format.is_empty()|| q.page>0{p{"No books match. Try another title or clear the filters."}}
-            @else if !q.collection.is_empty(){p{"Open a book and choose this collection to add it."}a href="/library"{"Browse books"}}
+            @if !q.q.is_empty(){p{"No books match. Try another search."}}
+            @else if !q.state.is_empty()|| !q.format.is_empty()|| q.page>0{p{"No books match. Try different filters."}}
+            @else if !q.collection.is_empty(){p{"Open a book and choose this collection to add it."}a href=(scoped("/library",q.link_scope())){"Browse books"}}
             @else {p{"No books here yet."}}
         }@else{(cards(&list,q.view=="list"))}
         @if total>24 || q.page>0{nav.paging aria-label="Library pages"{
@@ -533,6 +667,91 @@ fn shelf(c: &Connection, u: &User, q: &Options, home: bool) -> Api<Markup> {
 fn controls(b: &Book, p: &Place, key: &str) -> Markup {
     html! {(field("csrf",key))(field("item",&b.id))(field("base",&p.revision.to_string()))}
 }
+
+struct ProgressForm {
+    fields: Markup,
+    companion: Option<Place>,
+}
+impl ProgressForm {
+    fn new(c: &Connection, u: &User, b: &Book, p: &Place, key: &str) -> Api<Option<Self>> {
+        use crate::catalog::recording;
+        let mate = other(c, u, b)?;
+        let m = mate.as_ref().unwrap_or(b);
+        let (e, a) = if b.kind == "epub" { (b, m) } else { (m, b) };
+        if native::blocked(c, u, e, a)? {
+            return Ok(None);
+        }
+        let companion = mate.as_ref().map(|m| place(c, u, m)).transpose()?;
+        let fields = html! {
+            (controls(b,p,key))(field("generation",&recording(&b.tracks)))
+            (field("pair_revision",&editions::pair_rev(c,&u.id,&b.id)?.to_string()))
+            @if let Some(mp)=&companion{
+                (field("other",&m.id))(field("other_generation",&recording(&m.tracks)))
+                (field("other_base",&mp.revision.to_string()))
+            }
+        };
+        Ok(Some(Self { fields, companion }))
+    }
+
+    fn submit(&self, op: &str, label: &str, both: bool) -> Markup {
+        html! {form method="post" action="/web/change" data-progress{
+            (self.fields)(field("both",if both{"true"}else{"false"}))
+            button name="op" value=(op){(label)}
+        }}
+    }
+
+    fn edition(b: &Book) -> &'static str {
+        if b.kind == "epub" {
+            "ebook"
+        } else {
+            "audiobook"
+        }
+    }
+
+    fn mark(&self, b: &Book, p: &Place, details: bool) -> Markup {
+        let status = if p.finished { "unfinished" } else { "finished" };
+        let op = if p.finished { "unfinished" } else { "finish" };
+        let mark = |prefix: &str, both: bool| {
+            let other = self.companion.as_ref().is_some_and(|mp| mp.finished);
+            html! {
+                form method="post" action="/web/change" data-progress data-mark=(prefix)
+                    data-finished=(p.finished) data-other-finished=(other) hidden[both && other != p.finished] {
+                    (self.fields)(field("both",if both{"true"}else{"false"}))
+                    button name="op" value=(op){(prefix)" "(status)}
+                }
+            }
+        };
+        html! {
+            @if self.companion.is_some() {
+                (mark(&format!("Mark {}", Self::edition(b)),false))
+                @if details { (mark("Mark both editions",true)) }
+            } @else { (mark("Mark",false)) }
+        }
+    }
+
+    fn reset(&self, b: &Book, mate: Option<&Book>) -> Markup {
+        let label = if mate.is_some() {
+            "Reset both editions".to_owned()
+        } else {
+            format!("Reset {} progress", Self::edition(b))
+        };
+        html! {details data-inline data-both[mate.is_some()] name="reset-progress"{
+            summary{span.reset-name{(label)}span.reset-back{"‹ Back to editions"}}
+            p{"Clear your place in the "(Self::edition(b))" “"(b.title)"”"
+                @if let Some(m)=mate{" and the "(Self::edition(m))" “"(m.title)"”"}
+                " on every device? Your bookmarks will stay."}
+            (self.submit("reset",&label,mate.is_some()))
+        }}
+    }
+}
+fn bookmark_ribbon() -> Markup {
+    html! {
+        a.mark-ribbon href="#bookmarks" data-show-marks title="Bookmarks" aria-label="Bookmarks" aria-controls="bookmarks" {
+            svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"{path d="M5 3h14v18l-7-4-7 4z"{}}
+        }
+    }
+}
+
 pub(super) fn bookmarks(c: &Connection, u: &User, b: &Book, key: &str) -> Api<Markup> {
     let mate = other(c, u, b)?;
     let mut st=c.prepare("SELECT m.id,label,seconds,spine,paragraph,item,x.until FROM marks m LEFT JOIN removed_marks x ON x.id=m.id WHERE user=?1 AND item IN (?2,?3) AND (x.until IS NULL OR x.until>?4) ORDER BY added DESC")?;
@@ -561,27 +780,30 @@ pub(super) fn bookmarks(c: &Connection, u: &User, b: &Book, key: &str) -> Api<Ma
         let controls = html! {(field("csrf",key))(field("item",&item))(field("key",&id))};
         marks.push(html!{div.line{
             @if r.get::<_,Option<i64>>(6)?.is_some(){
-                span.grow{"Bookmark removed"}form method="post" action="/web/change"{(controls)button name="op" value="restore"{"Undo"}}
+                span.grow{"Bookmark removed"}form id=(format!("mark-{id}")) method="post" action="/web/change"{(controls)button name="op" value="restore"{"Undo"}}
             }@else{
                 a.grow href=[(!tools::embedded(u)).then_some(to)]{(icon(audio))" "(location)@if !label.is_empty(){p{(label)}}}
-                details id=(format!("mark-{id}")){summary{"Edit"}form method="post" action="/web/change"{(controls)
+                details data-inline id=(format!("mark-{id}")){summary{"Edit" span.sr{" bookmark at "(location)}}form method="post" action="/web/change"{(controls)
                     label{"Private note" input name="label" value=(label) maxlength="100";}
                     button name="op" value="note"{"Save note"}button name="op" value="unmark"{"Remove"}
                 }}
             }
         }});
     }
-    Ok(
-        html! {details.saved #bookmarks{summary{"Bookmarks ("(marks.len())")"}
-            @if marks.is_empty(){p{"Save a passage while you read or listen. Only you can see it."}}
+    Ok(html! {details.saved #bookmarks{summary{"Bookmarks"}
+        div #mark-actions{}
+        div #mark-status role="status"{}
+        div #saved-marks{
+            @if marks.is_empty(){p{"No bookmarks yet."}}
             @for mark in marks{(mark)}
-        }},
-    )
+        }
+    }})
 }
 
 fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bool) -> Api<Markup> {
     let groups = groups(c, u)?;
     let mate = other(c, u, b)?;
+    let manual = ProgressForm::new(c, u, b, p, key)?;
     let genres = c
         .prepare(
             "SELECT min(name) FROM book_genres WHERE user=? AND item IN (?,?)
@@ -660,16 +882,11 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
                                 button{"Create and add"}
                             }
                         }
-                        form method="post" action="/web/change"{(controls(b,p,key))
-                            button name="op" value=(if p.finished{"unfinished"}else{"finish"}){(if p.finished{"Mark unfinished"}else{"Mark finished"})}
-                        }
+                        @if let Some(form)=&manual{(form.mark(b,p,true))}
                         @if u.download && !tools::embedded(u){details{summary{(Icon::Download.svg(17)) " Download"}
                             @for (index,t) in b.tracks.iter().enumerate(){a.line download href=(format!("/web/download/{}/{}",b.id,index+1)){(t.filename())}}
                         }}
                         @if metadata::can_edit(c,u,&jacket(b,mate.as_ref()).library)?{a.line href=(format!("/covers/{}",jacket(b,mate.as_ref()).id)){"Change cover"}} @if metadata::can_edit(c,u,&b.library)?{a.line href=(format!("/edit/{}",b.id)){"Edit metadata"}}
-                        @if p.revision>0{details{summary{"Reset progress"}p{"Clear this edition’s saved place on every device? Your bookmarks will stay."}
-                            form method="post" action="/web/change"{(controls(b,p,key))button name="op" value="reset"{"Reset this edition"}}
-                        }}
                     }
                 }
             }
@@ -698,12 +915,24 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
                 @if let Some(a)=audio{(activity::editions(c,u,a,key)?)}
                 details.manage-editions{summary aria-label="Manage editions"{"Manage"}
                     @for ed in &choices{
-                        p{(ed.tracks[0].filename())}
+                        div.edition-heading{
+                            strong{(if ed.kind=="audio"{"Audiobook"}else{"Ebook"})}
+                            @if ed.tracks.len()==1{small{(ed.tracks[0].filename())}}
+                            @else{small{(ed.tracks.len())" files"}}
+                        }
                         (sharing::edition_actions(c,u,ed)?)
+                        @let saved=place(c,u,ed)?;
+                        @if saved.revision>0 && let Some(form)=ProgressForm::new(c,u,ed,&saved,key)?{
+                            (form.reset(ed,None))
+                        }
                         @if u.download && !tools::embedded(u){@for (i,t) in ed.tracks.iter().enumerate(){
-                            a.line download href=(format!("/web/download/{}/{}",ed.id,i+1)){(Icon::Download.svg(17)) "Download "(t.filename())}
+                            a.line download href=(format!("/web/download/{}/{}",ed.id,i+1)){(Icon::Download.svg(17)) "Download" @if ed.tracks.len()>1{" "(t.filename())}}
                         }}
                         @if ed.kind=="audio" && rights(c,u)?.convert{a.line href=(format!("/convert/{}",ed.id)){"Convert audio"}}
+                    }
+                    @if let (Some(form),Some(m))=(&manual,&mate)
+                        && (p.revision>0 || form.companion.as_ref().is_some_and(|mp|mp.revision>0)){
+                        (form.reset(b,Some(m)))
                     }
                     @if let Some(m)=&mate && editions::can_split(c,u,b,m)?{
                         details{summary{"Separate editions"}p{
@@ -738,7 +967,7 @@ pub(super) fn listen(b: &Book, p: &Place, key: &str, q: &Options, links: Markup)
     if b.kind != "audio" {
         return Err(MISSING);
     }
-    let start = q.at.unwrap_or(if p.finished { 0. } else { p.seconds });
+    let start = q.at.unwrap_or_else(|| p.resume_time(b));
     if !start.is_finite() || start < 0. || start > b.duration() + 1. {
         return Err(BAD);
     }
@@ -770,16 +999,9 @@ pub(super) fn listen(b: &Book, p: &Place, key: &str, q: &Options, links: Markup)
             }
         }
     };
-    let mark = || {
-        html! {form.enhanced #audio-mark method="post" action="/web/change"{
-            (controls(b,p,key))(field("seconds",&start.to_string()))
-            button name="op" value="bookmark" title="Bookmark time" aria-label="Bookmark time"{
-                svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"{path d="M5 3h14v18l-7-4-7 4z"{}}
-            }
-        }}
-    };
     Ok(html! {
         div #transport data-book=(b.id) data-base=(p.revision) data-track=(track) data-length=(b.duration()) data-at=(start)
+            data-replay[q.at.is_none() && at_end(p.seconds,b.duration())]
             data-seek[q.seek || (q.at.is_some() && q.via!="along")]
             data-transient[q.via=="along" && !q.seek && (q.spine.is_some() || q.at.is_some())]{
             a.now href=(format!("/listen/{}",b.id)){(b.title)}
@@ -795,10 +1017,17 @@ pub(super) fn listen(b: &Book, p: &Place, key: &str, q: &Options, links: Markup)
                 @let _= {at+=t.secs;at};
             }
         }
-        @if q.via=="along"{(mark())}@else{
+        form #audio-mark method="post" action="/web/change"{
+            (field("csrf",key))(field("item",&b.id))
+            label{"Time in seconds" input type="number" name="seconds" min="0" max=(b.duration()) step="any" required value=(start);}
+            button.primary[q.via!="along"] name="op" value="bookmark"{(if q.via=="along"{"Add audio bookmark"}else{"Add bookmark here"})}
+            time.enhanced{(clock(start))}
+        }
+        @if q.via!="along"{
             div #handoff{
                 a.back href=(format!("/book/{}",b.id)){"Book"}
                 (links)
+                (bookmark_ribbon())
             }
             div.listening{
                 article.nowplaying{
@@ -812,13 +1041,12 @@ pub(super) fn listen(b: &Book, p: &Place, key: &str, q: &Options, links: Markup)
                             (speed())
                             button data-skip="-15" aria-label="Back 15 seconds"{"−15"}(play())
                             button data-skip="15" aria-label="Forward 15 seconds"{"+15"}
-                            (mark())
                         }
                         p #full-note role="status"{}
                     }
                 }
                 section.chapters{
-                    div.row{h2.grow{"Chapters"}a href="#bookmarks" data-show-marks{"Bookmarks"}}
+                    h2{"Chapters"}
                     @for (i,(seconds,title)) in chapters.iter().enumerate(){
                         @let end=chapters.get(i+1).map_or(b.duration(),|v|v.0);
                         a.line.chapter data-jump=(seconds) data-end=(end) data-name=(title) aria-current=[(*seconds<=start&&start<end).then_some("true")] href=(format!("/listen/{}?at={seconds}",b.id)){
@@ -869,15 +1097,24 @@ fn text_settings(sample: &str, publisher: Option<&str>) -> Markup {
     }
 }
 
-pub(super) fn read(b: &Book, p: &Place, key: &str, q: &Options, modes: Markup) -> Api<Markup> {
+pub(super) fn read(
+    c: &Connection,
+    u: &User,
+    b: &Book,
+    p: &Place,
+    key: &str,
+    q: &Options,
+    modes: Markup,
+) -> Api<Markup> {
     if b.kind != "epub" {
         return Err(MISSING);
     }
-    let mut part = q.spine.unwrap_or(if p.finished { 0 } else { p.spine });
-    if q.spine.is_none() && (p.revision == 0 || p.finished) {
+    let replay = p.finished && !p.manual;
+    let mut part = q.spine.unwrap_or(p.spine);
+    if q.spine.is_none() && (p.revision == 0 || replay) {
         part = media::first_text(b);
     }
-    let index = q.paragraph.unwrap_or(if q.spine.is_some() || p.finished {
+    let index = q.paragraph.unwrap_or(if q.spine.is_some() || replay {
         0
     } else {
         p.paragraph
@@ -900,31 +1137,34 @@ pub(super) fn read(b: &Book, p: &Place, key: &str, q: &Options, modes: Markup) -
             b.id
         )
     };
+    let manual = if part + 1 == section.toc.len() {
+        ProgressForm::new(c, u, b, p, key)?
+    } else {
+        None
+    };
     let nav = || {
         html! {nav.paging aria-label="Section navigation"{
             @if part>0{a href=(chapter(part-1)){"Previous"}}
             span{(part+1)" of "(section.toc.len())}
             @if part+1<section.toc.len(){a href=(chapter(part+1)){"Next section"}}
-            @else{form method="post" action="/web/change"{(controls(b,p,key))button name="op" value="finish"{"Mark finished"}}}
+            @else if let Some(form)=&manual{(form.mark(b,p,false))}
         }}
-    };
-    let mark = |op: &str, word: &str| {
-        html! {
-            form method="post" action="/web/change"{
-                (controls(b,p,key))(field("spine",&part.to_string()))(field("paragraph",&first.to_string()))
-                button name="op" value=(op){(word)}
-            }
-        }
     };
     Ok(html! {
         div.reader #reader data-publisher=[section.publisher.as_deref()] data-book=(b.id) data-base=(p.revision) data-spine=(part) data-first=(first) data-navigate=[(q.spine.is_some() && q.via!="along" && q.paragraph.is_none()).then_some("yes")]{
             a.back href=(format!("/book/{}",b.id)){(b.title)}
             div.tools{
-                details{summary{"Contents"}ol{
-                    @for (i,name) in section.toc.iter().enumerate(){li{a href=(chapter(i)) aria-current=[(i==part).then_some("page")]{(name)}}}
-                }}
+                details{summary{"Contents"}
+                    div.row{
+                        a href="#section-search" data-find-section{"Find in section"}
+                        a href="#bookmarks" data-show-marks{"Bookmarks"}
+                    }
+                    ol{
+                        @for (i,name) in section.toc.iter().enumerate(){li{a href=(chapter(i)) aria-current=[(i==part).then_some("page")]{(name)}}}
+                    }
+                }
                 (text_settings(section.text.first().map(String::as_str).unwrap_or(&b.title), section.publisher.as_deref()))
-                details open[!needle.is_empty()]{summary{"Find in section"}
+                details #section-search open[!needle.is_empty()]{summary{"Find in section"}
                     form.row{(field("spine",&part.to_string()))label{"Search this section" input name="find" value=(q.find) required maxlength="120";}button{"Find"}}
                     @if !needle.is_empty(){
                         @let mut count=0;
@@ -943,8 +1183,13 @@ pub(super) fn read(b: &Book, p: &Place, key: &str, q: &Options, modes: Markup) -
                     button #from-here hidden{"Listen from here"}
                     span #gap role="status"{}
                 }
-                (mark("bookmark",if q.via=="along"{"Bookmark page"}else{"Bookmark"}))
-                a href="#bookmarks" data-show-marks{"Bookmarks"}small #read-note role="status"{}
+                (bookmark_ribbon())
+                form #page-mark method="post" action="/web/change"{
+                    (field("csrf",key))(field("item",&b.id))(field("spine",&part.to_string()))(field("paragraph",&first.to_string()))
+                    button.primary name="op" value="bookmark"{"Add bookmark here"}
+                    small{"Section "(part+1)", paragraph "(first+1)}
+                }
+                small #read-note role="status"{}
             }
             article.prose{
                 h1{(title)}
@@ -1027,23 +1272,6 @@ pub(super) fn render(
     if q.q.len() > 512 || q.find.len() > 512 {
         return Err(BAD);
     }
-    let enabled = libraries::activated(c)? && libraries::capable(c, u)?;
-    if !matches!(q.scope.as_str(), "" | "all" | "private" | "shared") {
-        return Err(BAD);
-    }
-    if q.scope == "all" {
-        q.scope.clear();
-    }
-    if !q.scope.is_empty() && !enabled {
-        return Err(FORBIDDEN);
-    }
-    if matches!(
-        path,
-        "/library" | "/series" | "/genres" | "/collections" | "/authors"
-    ) || path.starts_with("/author/")
-    {
-        libraries::filter(c, &q.scope)?;
-    }
     let (title, body) = match path {
         "/" => ("Continue".to_owned(), shelf(c, u, &q, true)?),
         "/library" if !q.genre.is_empty() => {
@@ -1053,7 +1281,8 @@ pub(super) fn render(
                 |r| r.get(0),
             )?;
             let Some(name) = name else {
-                let body = html! {h1{"Genre unavailable"}a href="/genres"{"Browse genres"}};
+                q.genre.clear();
+                let body = html! {h1{"Genre unavailable"}a href=(scoped("/genres",q.link_scope())){"Browse genres"}};
                 let mut page = shell(c, u, key, path, &q, "Genre unavailable", body)?;
                 *page.status_mut() = Code::NOT_FOUND;
                 return Ok(page);
@@ -1065,11 +1294,11 @@ pub(super) fn render(
         "/authors" => (
             "Authors".into(),
             html! {
-                div.shelftop{h1{"Library"}(browse("Authors",&q.scope))(scope_filter(path,&q,enabled))}
+                div.shelftop{h1{"Library"}(browse("Authors",q.link_scope()))(q.scope_label())}
                 div.photos{@for a in author_cards(c,u)?{
                     @let id=a["id"].as_str().unwrap_or_default();
                     @let name=a["name"].as_str().unwrap_or_default();
-                    a href=(scoped(&format!("/author/{id}"),&q.scope)){
+                    a href=(scoped(&format!("/author/{id}"),q.link_scope())){
                         @if !a["imagePath"].is_null(){img.face alt="" loading="lazy" src=(format!("/web/photo/{id}"));}
                         @else{span.face aria-hidden="true"{(name.chars().next().unwrap_or('?'))}}
                         (name)
@@ -1080,15 +1309,15 @@ pub(super) fn render(
         "/series" => (
             "Series".into(),
             html! {
-                div.shelftop{h1{"Library"}(browse("Series",&q.scope))(scope_filter(path,&q,enabled))}
-                (stacks::index(c,u,key,Directory::Series,&q.scope)?)
+                div.shelftop{h1{"Library"}(browse("Series",q.link_scope()))(q.scope_label())}
+                (stacks::index(c,u,key,Directory::Series,&q)?)
             },
         ),
         "/genres" => (
             "Genres".into(),
             html! {
-                div.shelftop{h1{"Library"}(browse("Genres",&q.scope))(scope_filter(path,&q,enabled))}
-                (stacks::index(c,u,key,Directory::Genres,&q.scope)?)
+                div.shelftop{h1{"Library"}(browse("Genres",q.link_scope()))(q.scope_label())}
+                (stacks::index(c,u,key,Directory::Genres,&q)?)
             },
         ),
         _ if path.starts_with("/portraits/") || path.starts_with("/covers/") => {
@@ -1099,38 +1328,32 @@ pub(super) fn render(
             let id = &path[8..];
             let a = directories::lookup(c, u, id)?;
             let name = a["name"].as_str().unwrap_or_default();
-            let (list, total) = tiles(
-                c,
-                u,
-                &Options {
-                    author: name.to_string(),
-                    ..Default::default()
-                },
-            )?;
+            q.author = name.to_string();
+            let (list, total) = tiles(c, u, &q)?;
             (
                 name.into(),
                 html! {
-                    a.back href=(scoped("/authors",&q.scope)){"Authors"}
+                    a.back href=(scoped("/authors",q.link_scope())){"Authors"}
                     article.feature{
                         @if !a["imagePath"].is_null(){img.face alt="" src=(format!("/web/photo/{id}"));}
                         div{h1{(name)}p{(a["description"].as_str().unwrap_or_default())}
                         @if metadata::can_edit(c,u,a["libraryId"].as_str().unwrap_or_default())?{a href=(format!("/portraits/{id}")){(if a["imagePath"].is_null(){"Find portrait"}else{"Change portrait"})}}}
                     }
-                    h2{"Books"}
-                    (cards(&list,false))
-                    @if total>24{a.line href=(scoped(&format!("/library?author={}",enc(name)),&q.scope)){"All books"}}
+                    div.row{h2{"Books"}(q.scope_label())}
+                    (cards(&list,q.view=="list"))
+                    @if total>24{a.line href=(q.library_url(&[],0)){"All books"}}
                 },
             )
         }
         "/activity" => ("Activity".into(), activity::page(c, u, key, &q)?),
         "/collections" => (
             "Collections".to_owned(),
-            stacks::index(c, u, key, Directory::Collections, &q.scope)?,
+            stacks::index(c, u, key, Directory::Collections, &q)?,
         ),
         "/epub" => ("Convert to EPUB".into(), import::page(c, u, key, &q)?),
         "/upload" => (
             "Upload book".into(),
-            uploads::page(c, u, key, q.scope == "private")?,
+            uploads::page(c, u, key, q.link_scope())?,
         ),
         "/add-reader" => ("Add reader".into(), members::add_reader(c, u, key, &q)?),
         "/admin" => (
@@ -1206,7 +1429,7 @@ pub(super) fn shell(
                         ("/library","Library",Icon::Library),
                         ("/collections","Collections",Icon::Collections)
                     ]{
-                        a href=(scoped(url,if url=="/"{""}else{&q.scope})) aria-label=(label) title=(label) aria-current=[(active==url).then_some("page")]{
+                        a href=(scoped(url,if url=="/"{""}else{q.link_scope()})) aria-label=(label) title=(label) aria-current=[(active==url).then_some("page")]{
                             (icon.svg(22)) span{(label)}
                         }
                     }
@@ -1215,10 +1438,19 @@ pub(super) fn shell(
                 details.quicksearch{
                     summary #find aria-haspopup="dialog" aria-label="Search library"{svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"{circle cx="10" cy="10" r="7"{}path d="m15 15 6 6"{}}"Search"}
                     form.search action="/library" role="search"{
-                        @if !q.scope.is_empty(){(field("scope",&q.scope))}
+                        @if path=="/library" || path.starts_with("/author/"){
+                            @for (name,value) in q.library_params(&["q"]){(field(name,value))}
+                        }@else if !q.link_scope().is_empty(){(field("scope",q.link_scope()))}
                         label.sr for="query"{"Search books, authors and collections"}
                         input #query type="search" name="q" value=(q.q) placeholder="Search your library" maxlength="160";
                         button aria-label="Search" {svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"{circle cx="10" cy="10" r="7"{}path d="m15 15 6 6"{}}}
+                    }
+                }
+                div.filter-slot{
+                    @if path=="/library" || path.starts_with("/author/"){
+                        (filters("/library",q))
+                    }@else if matches!(path,"/authors"|"/series"|"/genres"|"/collections") && q.scopes.len()>1{
+                        (filters(path,q))
                     }
                 }
                 @if admin(u) || access.install || access.invite || access.convert {

@@ -15,6 +15,12 @@ CREATE TABLE IF NOT EXISTS native_anchor(
  user TEXT REFERENCES users, item TEXT REFERENCES items, revision INTEGER NOT NULL, anchor TEXT NOT NULL,
  PRIMARY KEY(user,item)
 ) STRICT;
+-- Like the anchor, a manual finish belongs to exactly one saved position.
+-- A fresh observation from any writer supersedes it by advancing revision.
+CREATE TABLE IF NOT EXISTS native_manual(
+ user TEXT REFERENCES users, item TEXT REFERENCES items, revision INTEGER NOT NULL,
+ PRIMARY KEY(user,item)
+) STRICT;
 CREATE TABLE IF NOT EXISTS native_mark(
  id TEXT PRIMARY KEY REFERENCES marks ON DELETE CASCADE, anchor TEXT NOT NULL
 ) STRICT;

@@ -510,6 +510,9 @@ async fn browser_requires_review_supports_lookup_and_uses_explicit_defaults() {
             .await
             .contains(&format!("data-default=\"{}\"", p.private))
     );
+    let named = read("/upload?scope=library%3As2").await;
+    assert!(named.contains(r#"data-default="s2""#));
+    assert!(named.contains(r#"href="/library?scope=library%3As2""#));
     p.c.execute_batch(
         "DELETE FROM grants WHERE library='s2';
         UPDATE library_policy SET enabled=2;",

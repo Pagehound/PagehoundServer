@@ -20,7 +20,7 @@ Sharing makes the reviewed editions available to current and future members of t
 
 ## In your browser and apps
 
-The web interface uses cookies for sign-in and sessions. Reader settings such as font and text size use browser storage. Day & Night mode estimates sunrise and sunset from the browser’s time zone without requesting your location. A session cookie remembers whether to show the light or dark style.
+The web interface uses cookies for sign-in and sessions. Reader settings such as font and text size use browser storage. Day & Night mode estimates sunrise and sunset from the browser’s time zone without requesting your location. Session cookies remember the light or dark style and your selected library. The library preference uses an opaque value tied to your sign-in.
 
 Connected apps request books, artwork and audio using your account permissions. They can send progress and other changes back to the server, including after a period offline. They may keep their own copies. Check each app’s privacy policy for details.
 

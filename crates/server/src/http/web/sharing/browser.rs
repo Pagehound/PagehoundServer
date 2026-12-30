@@ -65,7 +65,7 @@ pub(in crate::http::web) fn edition_actions(c: &Connection, u: &User, ed: &Book)
             a.line href=(path(Action::MoveBack,&ed.id)){"Move "(format_name(ed))" back to Private"}
         }
         @if allowed.contains(&"withdraw"){
-            a.line href=(path(Action::Withdraw,&ed.id)){"Withdraw "(format_name(ed))" from shared library"}
+            a.line href=(path(Action::Withdraw,&ed.id)){"Withdraw "(format_name(ed))" from "(review::shared_name(c,u,&ed.library)?)}
         }
         @if allowed.contains(&"delete_private"){
             a.line href=(path(Action::DeletePrivate,&ed.id)){"Delete "(format_name(ed))" from Private"}
@@ -119,7 +119,7 @@ fn row(ed: &Edition, share: bool, name: &str) -> Markup {
     }
 }
 
-fn review_page(review: &Review, key: &str, back: &str) -> Markup {
+fn review_page(review: &Review, key: &str, back: &str, choose_url: Option<String>) -> Markup {
     let withdrawal = format!("Withdraw from {}?", review.name);
     let (title, button) = match review.action {
         Action::Share => ("Review sharing", format!("Share with {}", review.name)),
@@ -138,6 +138,9 @@ fn review_page(review: &Review, key: &str, back: &str) -> Markup {
                     (row(ed,review.action==Action::Share,&review.name))
                 }
             }
+            @if let Some(url)=choose_url {
+                a.destination href=(url){"Change library"}
+            }
             @if review.can_confirm {
                 p #impact{(review.message)}
                 form.row.actions method="post" action="/web/sharing/confirm"{
@@ -150,6 +153,14 @@ fn review_page(review: &Review, key: &str, back: &str) -> Markup {
                 div.row.actions{a.primary.secondary href=(back){"Close"}}
             }
         }
+    }
+}
+
+fn picker_url(f: &Selection) -> String {
+    if f.series.is_empty() {
+        path(Action::Share, &f.item)
+    } else {
+        format!("/sharing?action=share&series={}", enc(&f.series))
     }
 }
 
@@ -168,11 +179,7 @@ fn choose(c: &Connection, u: &User, f: &mut Selection, back: &str) -> Api<Option
             Ok(None)
         }
         _ => {
-            let url = if f.series.is_empty() {
-                path(Action::Share, &f.item)
-            } else {
-                format!("/sharing?action=share&series={}", enc(&f.series))
-            };
+            let url = picker_url(f);
             Ok(Some(html! {
                 section.panel{
                     h1{"Choose a shared library"}
@@ -206,7 +213,13 @@ async fn open(State(s): State<App>, h: HeaderMap, Query(mut f): Query<Selection>
             picker
         } else {
             match preview(c,u,&f) {
-                Ok(review) => review_page(&review,key,&back),
+                Ok(review) => {
+                    let choose_url = if f.action==Action::Share && libraries::destinations(c,u)?
+                        .as_array().ok_or(FORBIDDEN)?.iter().filter(|lib| lib["visibility"]=="shared").nth(1).is_some() {
+                        Some(picker_url(&f))
+                    } else { None };
+                    review_page(&review,key,&back,choose_url)
+                },
                 Err(Error(code @ (Code::PAYLOAD_TOO_LARGE|Code::CONFLICT|Code::FORBIDDEN)))
                     if f.action==Action::MoveBack && actions(c,u,&f.item)?.contains(&"withdraw") => {
                     let reason = match code {

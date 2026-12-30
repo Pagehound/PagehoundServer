@@ -3,6 +3,7 @@
 mod appearance;
 mod dialogs;
 mod follow;
+mod progress;
 mod ratings;
 mod typography;
 mod upload;
@@ -63,6 +64,7 @@ fn value(sel: &str, val: &str) {
 }
 fn note(e: &Element, msg: &str) {
     if e.id() == "transport"
+        && e.is_connected()
         && let Some(n) = get("full-note")
     {
         n.set_text_content(Some(msg))
@@ -72,6 +74,9 @@ fn note(e: &Element, msg: &str) {
     }
 }
 async fn post_to(path: &str, body: &str) -> Result<String, JsValue> {
+    post_with_headers(path, body).await.map(|(text, _)| text)
+}
+async fn post_with_headers(path: &str, body: &str) -> Result<(String, web_sys::Headers), JsValue> {
     let init = RequestInit::new();
     init.set_method("POST");
     init.set_body_opt_str(Some(body));
@@ -83,20 +88,21 @@ async fn post_to(path: &str, body: &str) -> Result<String, JsValue> {
         .await?
         .dyn_into()?;
     if response.status() == 409 {
-        return Ok("conflict".into());
+        return Ok(("conflict".into(), response.headers()));
     }
     if !response.ok() {
         return Err(JsValue::NULL);
     }
-    JsFuture::from(response.text()?)
+    let text = JsFuture::from(response.text()?)
         .await?
         .as_string()
-        .ok_or(JsValue::NULL)
+        .ok_or(JsValue::NULL)?;
+    Ok((text, response.headers()))
 }
 // Serialize saves per open book. When the network lags, retain the most
 // recent unsent position and send it with the returned revision.
 fn save(e: &Element, fields: String) {
-    if e.has_attribute("data-conflict") {
+    if e.has_attribute("data-conflict") || e.has_attribute("data-draining") {
         return;
     }
     if e.has_attribute("data-saving") {
@@ -108,25 +114,27 @@ fn save(e: &Element, fields: String) {
     }
     let Some(view) = get("view") else { return };
     let key = attr(&view, "data-csrf");
-    let e = e.clone();
-    let book = attr(&e, "data-book");
-    set(&e, "data-saving", "");
-    spawn_local(async move {
+    let book = attr(e, "data-book");
+    set(e, "data-saving", "");
+    progress::start_save(e, async move |e| {
         let mut fields = fields;
-        loop {
+        let saved = loop {
             let base = attr(&e, "data-base");
             let form = format!("item={book}&csrf={key}&base={base}&{fields}");
-            match post_to("/web/position", &form).await {
-                Ok(rev) if rev.parse::<u64>().is_ok() => {
+            match post_with_headers("/web/position", &form).await {
+                Ok((rev, headers))
+                    if rev.parse::<u64>().is_ok() && attr(&e, "data-base") == base =>
+                {
+                    if e.is_connected() {
+                        progress::advance(&book, &base, &rev, &headers);
+                    }
                     set(&e, "data-base", &rev);
                     set(&e, "data-last", &fields);
-                    value(
-                        &format!("form:has(input[name=item][value=\"{book}\"]) input[name=base]"),
-                        &rev,
-                    );
+                    clear(&e, "data-blocked");
                     note(&e, "Saved");
                     if fields == "op=finish"
                         && e.is_connected()
+                        && !e.has_attribute("data-draining")
                         && sound().is_some_and(|a| a.ended())
                     {
                         ratings::after_playback(&e, &book);
@@ -138,7 +146,7 @@ fn save(e: &Element, fields: String) {
                         &e,
                         "Your place changed on another device. Reload to continue from there.",
                     );
-                    break;
+                    break false;
                 }
                 Err(_) => {
                     if e.id() == "reader" {
@@ -148,27 +156,33 @@ fn save(e: &Element, fields: String) {
                         &e,
                         "Couldn’t save your place. Check the connection and sign-in.",
                     );
-                    break;
+                    break false;
                 }
             }
             if !e.has_attribute("data-pending") {
-                break;
+                break true;
             }
             fields = attr(&e, "data-pending");
             clear(&e, "data-pending");
             if fields == attr(&e, "data-last") {
-                break;
+                break true;
             }
-        }
+        };
         clear(&e, "data-pending");
         clear(&e, "data-saving");
-        if e.is_connected() && e.has_attribute("data-destination") {
+        if e.is_connected()
+            && e.has_attribute("data-destination")
+            && !e.has_attribute("data-draining")
+        {
             let url = attr(&e, "data-destination");
             clear(&e, "data-destination");
-            if !e.has_attribute("data-conflict") && !e.has_attribute("data-dirty") {
-                visit(url, true);
+            let play = e.has_attribute("data-play-destination");
+            clear(&e, "data-play-destination");
+            if saved {
+                visit_link(url, true, play);
             }
         }
+        saved
     })
 }
 fn sound() -> Option<HtmlMediaElement> {
@@ -178,25 +192,30 @@ fn remember_audio(finish: bool) {
     let (Some(e), Some(a)) = (get("transport"), sound()) else {
         return;
     };
-    if !e.has_attribute("data-played") || e.has_attribute("data-switch") {
+    if !e.has_attribute("data-played")
+        || e.has_attribute("data-switch")
+        || e.has_attribute("data-draining")
+    {
         return;
     }
     let Some(track) = get(&format!("track-{}", attr(&e, "data-track"))) else {
         return;
     };
     let at = (num(&track, "data-start") + a.current_time()).min(num(&e, "data-length"));
-    value("#audio-mark input[name=seconds]", &at.to_string());
     if finish {
         clear(&e, "data-played");
         save(&e, "op=finish".into())
     } else {
-        save(&e, format!("seconds={at:.3}"))
+        save(&e, format!("seconds={at}"))
     }
 }
 fn jump(at: f64, play: bool) {
     let (Some(e), Some(a)) = (get("transport"), sound()) else {
         return;
     };
+    if e.has_attribute("data-draining") {
+        return;
+    }
     let at = at.clamp(0., num(&e, "data-length"));
     let mut i = 0;
     while get(&format!("track-{}", i + 1)).is_some_and(|n| num(&n, "data-start") <= at) {
@@ -226,6 +245,13 @@ fn media(ev: Event) {
     let (Some(e), Some(a)) = (get("transport"), sound()) else {
         return;
     };
+    if e.has_attribute("data-draining") {
+        if !a.paused() {
+            let _ = a.pause();
+        }
+        transport();
+        return;
+    }
     transport();
     match ev.type_().as_str() {
         "playing" => {
@@ -272,12 +298,6 @@ fn media(ev: Event) {
             if !a.paused() {
                 follow::tick()
             }
-            if let Some(t) = get(&format!("track-{}", attr(&e, "data-track"))) {
-                value(
-                    "#audio-mark input[name=seconds]",
-                    &(num(&t, "data-start") + a.current_time()).to_string(),
-                );
-            }
             let now = js_sys::Date::now();
             if !a.paused() && now - num(&e, "data-when") > 12000. {
                 set(&e, "data-when", &now.to_string());
@@ -293,7 +313,7 @@ fn media(ev: Event) {
 }
 fn mark_read() {
     let Some(e) = get("reader") else { return };
-    if e.has_attribute("data-dirty") {
+    if e.has_attribute("data-dirty") && !e.has_attribute("data-draining") {
         clear(&e, "data-dirty");
         save(
             &e,
@@ -307,7 +327,9 @@ fn mark_read() {
 }
 fn scroll() {
     let Some(e) = get("reader") else { return };
-    if get("bookmarks").is_some_and(|el| el.has_attribute("open")) {
+    if e.has_attribute("data-draining")
+        || get("bookmarks").is_some_and(|el| el.has_attribute("open"))
+    {
         return;
     }
     if let Some(f) = get("follow")
@@ -340,7 +362,7 @@ fn scroll() {
     let para = lo.min(paras.length() - 1).to_string();
     if attr(&e, "data-first") != para {
         set(&e, "data-first", &para);
-        value("#reader input[name=paragraph]", &para);
+        page_mark(&e);
         if get("follow").is_some() {
             follow::away();
             return;
@@ -362,6 +384,15 @@ fn configure() {
     follow::configure();
     upload::resume();
     typography::restore();
+    // Preserve the server-rendered forms (including the no-script inputs)
+    // across updates to the saved list. Read Along offers both locations.
+    if let Some(actions) = get("mark-actions") {
+        for id in ["page-mark", "audio-mark"] {
+            if let Some(form) = get(id) {
+                let _ = actions.append_child(&form);
+            }
+        }
+    }
     if let (Some(dock), Some(e)) = (get("dock"), get("transport")) {
         if !dock.contains(Some(&e)) {
             let _ = dock.append_child(&e);
@@ -420,15 +451,60 @@ async fn load_view(
     }
     Ok((next, view))
 }
-async fn navigate(url: &str, push: bool, navigation: bool) -> Result<(), JsValue> {
+// Only these two URLs carry a mounted player's clock. Times chosen
+// explicitly (bookmarks, choice screens) must survive a full navigation.
+fn without_clock(url: &str) -> &str {
+    if let Some((path, _)) = url.split_once("?via=player&at=") {
+        path
+    } else if let Some((path, _)) = url.split_once("&at=")
+        && path.ends_with("?via=read")
+    {
+        path
+    } else {
+        url
+    }
+}
+
+async fn navigate(url: &str, push: bool, navigation: bool, play: bool) -> Result<(), JsValue> {
     let old = get("view").ok_or(JsValue::NULL)?;
-    let (next, view) = load_view(url, &old, navigation).await?;
+    let visible = without_clock(url);
+    let source = get("transport");
+    let (mut next, mut view) = load_view(url, &old, navigation).await?;
+    // A checkpoint can be rejected or the pairing changed during fetch.
+    // Never attach the discarded clock to a fresh server revision. Fetch
+    // the matching passage and player together from the saved position.
+    if visible != url
+        && old.is_connected()
+        && !source.is_some_and(|live| {
+            live.is_connected()
+                && !live.has_attribute("data-conflict")
+                && (visible.ends_with("?via=read")
+                    || next.get_element_by_id("transport").is_some_and(|incoming| {
+                        attr(&incoming, "data-book") == attr(&live, "data-book")
+                    }))
+        })
+    {
+        (next, view) = load_view(visible, &old, navigation).await?;
+    }
     if !old.is_connected() {
         return Ok(());
     }
-    if let Some(player) = next.get_element_by_id("transport") {
+    if !navigation && get("bookmarks").is_some_and(|el| el.has_attribute("open")) {
+        // A Read Along turn started just before the sheet opened. Never
+        // replace an in-progress note. The next tick can retry the turn.
+        if let Some(f) = get("follow") {
+            clear(&f, "data-turn");
+        }
+        return Ok(());
+    }
+    // Only a deliberate Listen / Read Along choice may start a recording.
+    // A choice screen or an unavailable match has no incoming transport.
+    let incoming = next.get_element_by_id("transport");
+    let start_audio = play && incoming.is_some();
+    if let Some(player) = incoming {
         if let Some(live) = get("transport")
             && attr(&live, "data-book") == attr(&player, "data-book")
+            && !(start_audio && live.has_attribute("data-conflict"))
         {
             let playing = sound().is_some_and(|a| !a.paused());
             // Reading in Keep together can commit a new listening place.
@@ -437,6 +513,7 @@ async fn navigate(url: &str, push: bool, navigation: bool) -> Result<(), JsValue
             let base = attr(&player, "data-base");
             let resume = !playing
                 && !live.has_attribute("data-saving")
+                && !live.has_attribute("data-draining")
                 && !live.has_attribute("data-conflict")
                 && !player.has_attribute("data-transient")
                 && matches!((base.parse::<u64>(), attr(&live,"data-base").parse::<u64>()),
@@ -446,15 +523,61 @@ async fn navigate(url: &str, push: bool, navigation: bool) -> Result<(), JsValue
                 clear(&live, "data-last");
                 note(&live, "");
             }
-            if resume || player.has_attribute("data-seek") {
+            // An ended audio element replays only its loaded file. The server
+            // also treats a pause in the final seconds as a book-level end.
+            let replay = start_audio
+                && !playing
+                && !player.has_attribute("data-transient")
+                && !live.has_attribute("data-draining")
+                && (sound().is_some_and(|a| a.ended())
+                    || (player.has_attribute("data-replay")
+                        && base == attr(&live, "data-base")
+                        && !live.has_attribute("data-saving")));
+            if resume || replay || player.has_attribute("data-seek") {
                 // Previewing a mapped passage must not overwrite the last played place.
                 if !playing {
                     clear(&live, "data-played");
                     clear(&live, "data-track-played");
                 }
-                jump(num(&player, "data-at"), playing)
+                let at = if replay && !resume && !player.has_attribute("data-seek") {
+                    0.
+                } else {
+                    num(&player, "data-at")
+                };
+                jump(at, playing)
             }
             player.remove()
+        } else if start_audio {
+            // The new transport is inside the incoming view. Keep a different
+            // recording mounted until its last position is acknowledged.
+            if let (Some(live), Some(audio)) = (get("transport"), sound()) {
+                if live.has_attribute("data-draining") {
+                    playback_blocked(&live, "Saving your place. Try again in a moment.");
+                    return Ok(());
+                }
+                if live.has_attribute("data-switch") && !live.has_attribute("data-conflict") {
+                    playback_blocked(&live, "Track unavailable. Retry or close this player.");
+                    return Ok(());
+                }
+                audio.pause()?;
+                remember_audio(false);
+                set(&live, "data-draining", "");
+                let saved = progress::drained(&live).await;
+                clear(&live, "data-draining");
+                if !old.is_connected() || !live.is_connected() {
+                    return Ok(());
+                }
+                // A conflict is a definitive rejection. Keep the other
+                // device's position and let the user switch recordings.
+                if !saved && !live.has_attribute("data-conflict") {
+                    playback_blocked(
+                        &live,
+                        "Couldn’t save your place. Retry or close this player.",
+                    );
+                    return Ok(());
+                }
+                live.remove();
+            }
         } else {
             return Err(JsValue::NULL);
         }
@@ -462,9 +585,6 @@ async fn navigate(url: &str, push: bool, navigation: bool) -> Result<(), JsValue
     upload::leave();
     old.replace_with_with_node_1(&view)?;
     if push {
-        let visible = url
-            .split_once("?via=player&at=")
-            .map_or(url, |(path, _)| path);
         win()
             .history()?
             .push_state_with_url(&JsValue::NULL, "", Some(visible))?
@@ -472,27 +592,71 @@ async fn navigate(url: &str, push: bool, navigation: bool) -> Result<(), JsValue
     doc().set_title(&next.title());
     win().scroll_to_with_x_and_y(0., 0.);
     configure();
+    if start_audio
+        && let (Some(e), Some(audio)) = (get("transport"), sound())
+        && audio.paused()
+        && !e.has_attribute("data-draining")
+        && !e.has_attribute("data-conflict")
+    {
+        let result = match audio.play() {
+            Ok(promise) => JsFuture::from(promise).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = result
+            && e.is_connected()
+            && audio.paused()
+            && js_sys::Reflect::get(&err, &"name".into())
+                .ok()
+                .and_then(|v| v.as_string())
+                .as_deref()
+                == Some("NotAllowedError")
+        {
+            note(&e, "Press Play to start listening.");
+        }
+    }
     Ok(())
 }
 fn visit(url: String, push: bool) {
+    visit_link(url, push, false)
+}
+fn visit_link(url: String, push: bool, play: bool) {
     mark_read();
-    if let Some(reader) = get("reader") {
-        clear(&reader, "data-destination");
+    if let Some(player) = get("transport") {
+        clear(&player, "data-destination");
         if push
-            && (url.starts_with("/switch/") || url.starts_with("/along/"))
-            && reader.has_attribute("data-saving")
+            && player.has_attribute("data-saving")
+            && sound().is_some_and(|a| a.paused())
+            && (url.starts_with("/read/")
+                || url.starts_with("/switch/") && url.contains("via=read"))
+            && current_recording(&player)
         {
-            set(&reader, "data-destination", &url);
+            set(&player, "data-destination", &url);
             return;
         }
     }
-    if push && sound().is_none() {
-        let _ = win().location().assign(&url);
+    if let Some(reader) = get("reader") {
+        clear(&reader, "data-destination");
+        clear(&reader, "data-play-destination");
+        if push
+            && (url.starts_with("/switch/")
+                || url.starts_with("/along/")
+                || url.starts_with("/book/"))
+            && reader.has_attribute("data-saving")
+        {
+            set(&reader, "data-destination", &url);
+            if play {
+                set(&reader, "data-play-destination", "");
+            }
+            return;
+        }
+    }
+    if push && !play && sound().is_none() {
+        let _ = win().location().assign(without_clock(&url));
         return;
     }
     spawn_local(async move {
-        if navigate(&url, push, true).await.is_err() {
-            let _ = win().location().assign(&url);
+        if navigate(&url, push, true, play).await.is_err() {
+            let _ = win().location().assign(without_clock(&url));
         }
     })
 }
@@ -507,25 +671,18 @@ fn click(ev: Event) {
     if dialogs::click(&t, &m) || ratings::click(&t, &m) || typography::step(&t) {
         return;
     }
-    if t.id() == "open-marks"
+    if let Ok(Some(opener)) = t.closest("[data-show-marks]")
         && let Some(list) = get("bookmarks")
     {
-        dialogs::bookmarks(&list, &t);
-
-        if let Some(edit) = get(&attr(&t, "data-mark")) {
+        m.prevent_default();
+        dialogs::bookmarks(&list, &opener);
+        if let Some(edit) = get(&attr(&opener, "data-mark")) {
             set(&edit, "open", "");
             edit.scroll_into_view();
             if let Ok(Some(input)) = edit.query_selector("input[name=label]") {
                 let _ = input.unchecked_into::<HtmlInputElement>().focus();
             }
         }
-        return;
-    }
-    if let Ok(Some(opener)) = t.closest("[data-show-marks]")
-        && let Some(el) = get("bookmarks")
-    {
-        m.prevent_default();
-        dialogs::bookmarks(&el, &opener);
         return;
     }
     if t.id() == "return-voice" || t.id() == "from-here" {
@@ -538,7 +695,12 @@ fn click(ev: Event) {
     if attr(&t, "class") == "toggle"
         && let Some(a) = sound()
     {
-        if a.paused() {
+        if get("transport").is_some_and(|e| e.has_attribute("data-draining")) {
+            return;
+        }
+        if a.ended() {
+            jump(0., true);
+        } else if a.paused() {
             let _promise = a.play();
         } else {
             let _ = a.pause();
@@ -592,10 +754,15 @@ fn click(ev: Event) {
         return;
     }
     if sound().is_none()
-        && let Ok(Some(link)) = t.closest(".readerlinks a[href]")
+        && let Ok(Some(link)) =
+            t.closest(".readerlinks a[href], #reader > a.back, a[data-start-voice]")
     {
         m.prevent_default();
-        visit(attr(&link, "href"), true);
+        visit_link(
+            attr(&link, "href"),
+            true,
+            link.has_attribute("data-start-voice"),
+        );
         return;
     }
     if let (Some(a), Some(e)) = (sound(), get("transport")) {
@@ -625,6 +792,8 @@ fn click(ev: Event) {
                 // Read along can open between position saves. Locate the text at the
                 // live clock without making the incoming page seek the active player.
                 if attr(&link, "data-voice-book") == attr(&e, "data-book")
+                    && !e.has_attribute("data-conflict")
+                    && !a.ended()
                     && (!a.paused() || get("handoff").is_some())
                     && let Some(at) = follow::current()
                 {
@@ -641,18 +810,22 @@ fn click(ev: Event) {
                     );
                 }
                 if link.has_attribute("data-switch-read")
+                    && !e.has_attribute("data-conflict")
+                    && !a.ended()
                     && let Some(at) = follow::current()
                 {
                     url.push_str(&format!("&at={at}"))
                 }
                 if link.has_attribute("data-read-only")
                     || link.has_attribute("data-switch-read")
-                    || url.starts_with("/switch/") && url.ends_with("via=read")
+                    || url.starts_with("/switch/")
+                        && url.ends_with("via=read")
+                        && current_recording(&e)
                 {
                     let _ = a.pause();
                     remember_audio(false);
                 }
-                visit(url, true)
+                visit_link(url, true, link.has_attribute("data-start-voice"))
             }
         }
     }
@@ -674,6 +847,7 @@ pub fn start() {
     }
     dialogs::bind();
     upload::bind();
+    on(&doc(), "submit", progress::submit);
     on(&doc(), "click", click);
     on(&doc(), "error", |ev| {
         if let Some(e) = target(&ev)
@@ -828,6 +1002,9 @@ pub fn start() {
         }
     });
     on(&win(), "popstate", |_| {
+        if upload::back() {
+            return;
+        }
         if let Ok(url) = win().location().href() {
             visit(url, false)
         }
@@ -903,11 +1080,54 @@ fn replace_panel(old: &Element, text: &str) -> Result<(), JsValue> {
     old.replace_with_with_node_1(&el)?;
     Ok(())
 }
+fn page_mark(reader: &Element) {
+    value(
+        "#page-mark input[name=paragraph]",
+        &attr(reader, "data-first"),
+    );
+    if let Some(mark) = get("page-mark")
+        && let Ok(Some(location)) = mark.query_selector("small")
+    {
+        location.set_text_content(Some(&format!(
+            "Section {}, paragraph {}",
+            num(reader, "data-spine") + 1.,
+            num(reader, "data-first") + 1.
+        )));
+    }
+}
+
 fn bookmark(t: &Element) {
     let Some(view) = get("view") else { return };
     let Ok(Some(form)) = t.closest("form") else {
         return;
     };
+    let Some(panel) = get("saved-marks") else {
+        return;
+    };
+    if panel.has_attribute("aria-busy") {
+        return;
+    }
+    // Read the clock on activation, including between timeupdate events.
+    if form.id() == "audio-mark" {
+        let (Some(player), Some(at)) = (get("transport"), follow::current()) else {
+            return;
+        };
+        if player.has_attribute("data-switch") {
+            if let Some(status) = get("mark-status") {
+                status.set_text_content(Some("Wait for the track to load, then try again."));
+            }
+            return;
+        }
+        value(
+            "#audio-mark input[name=seconds]",
+            &at.min(num(&player, "data-length")).to_string(),
+        );
+    } else if form.id() == "page-mark"
+        && let Some(reader) = get("reader")
+    {
+        page_mark(&reader);
+    }
+    set(&panel, "aria-busy", "true");
     let op = attr(t, "value");
     let mut body = format!("op={op}");
     if let Ok(inputs) = form.query_selector_all("input") {
@@ -920,24 +1140,26 @@ fn bookmark(t: &Element) {
             ));
         }
     }
-    let Some(panel) = get("bookmarks") else {
-        return;
-    };
     let item = form
         .query_selector("input[name=item]")
         .ok()
         .flatten()
         .map(|el| attr(&el, "value"))
         .unwrap_or_default();
+    let key = form
+        .query_selector("input[name=key]")
+        .ok()
+        .flatten()
+        .map(|el| attr(&el, "value"));
     spawn_local(async move {
-        let mut target = String::new();
+        let mut target = key.map(|id| format!("mark-{id}")).unwrap_or_default();
         let ok = if op == "bookmark" {
             body.push_str("&inline=true");
             if let Ok(id) = post_to("/web/change", &body).await {
                 target = format!("mark-{id}");
                 view.is_connected()
                     && panel.is_connected()
-                    && refresh_panel(&format!("/book/{item}"), "bookmarks")
+                    && refresh_panel(&format!("/book/{item}"), "saved-marks")
                         .await
                         .is_ok()
                     && get(&target).is_some()
@@ -949,10 +1171,14 @@ fn bookmark(t: &Element) {
                 .await
                 .is_ok_and(|text| replace_panel(&panel, &text).is_ok())
         };
+        clear(&panel, "aria-busy");
         if !view.is_connected() {
             return;
         }
-        let Some(note) = get("feedback") else { return };
+        let open = get("bookmarks").is_some_and(|el| el.has_attribute("open"));
+        let Some(note) = get(if open { "mark-status" } else { "feedback" }) else {
+            return;
+        };
         clear(&note, "hidden");
         note.set_text_content(Some(if ok {
             match op.as_str() {
@@ -964,15 +1190,30 @@ fn bookmark(t: &Element) {
         } else {
             "Couldn't update bookmarks. Please try again."
         }));
-        if ok && let Ok(btn) = doc().create_element("button") {
+        if ok
+            && (!open || op == "bookmark")
+            && let Ok(btn) = doc().create_element("button")
+        {
             btn.set_text_content(Some(if op == "bookmark" {
                 "Add a note"
             } else {
                 "View bookmarks"
             }));
-            set(&btn, "id", "open-marks");
-            set(&btn, "data-mark", &target);
+            set(&btn, "type", "button");
+            set(&btn, "data-show-marks", "");
+            if op == "bookmark" {
+                set(&btn, "data-mark", &target);
+            }
             let _ = note.append_child(&btn);
+        } else if ok
+            && open
+            && let Some(row) = get(&target)
+            && let Ok(Some(control)) = row.query_selector("summary,button")
+        {
+            dialogs::focus(&control);
+        }
+        if open {
+            return;
         }
         let stamp = js_sys::Date::now().to_string();
         set(&note, "data-stamp", &stamp);
@@ -1005,10 +1246,40 @@ fn paint_seek(el: &Element) {
     }
     set(el, "aria-valuetext", &stamp(seconds));
 }
+fn current_recording(player: &Element) -> bool {
+    let book = attr(player, "data-book");
+    get("follow").is_some()
+        || doc()
+            .query_selector(".detail")
+            .ok()
+            .flatten()
+            .is_some_and(|d| attr(&d, "data-edition") == book || attr(&d, "data-companion") == book)
+        || doc()
+            .query_selector(".modes [data-voice-book]")
+            .ok()
+            .flatten()
+            .is_some_and(|link| attr(&link, "data-voice-book") == book)
+}
+
+fn playback_blocked(player: &Element, message: &str) {
+    set(player, "data-blocked", "");
+    note(player, message);
+    transport();
+}
+
 fn transport() {
     let (Some(a), Some(e), Some(at)) = (sound(), get("transport"), follow::current()) else {
         return;
     };
+    if let Some(dock) = get("dock") {
+        let inside_book =
+            get("reader").is_some() || doc().query_selector(".detail").ok().flatten().is_some();
+        if a.paused() && inside_book && !current_recording(&e) && !e.has_attribute("data-blocked") {
+            set(&dock, "hidden", "");
+        } else {
+            clear(&dock, "hidden");
+        }
+    }
     if e.has_attribute("data-switch") {
         return;
     }
@@ -1053,5 +1324,9 @@ fn transport() {
             clear(&n, "aria-current")
         }
     });
-    value("#audio-mark input[name=seconds]", &at.to_string());
+    if let Some(mark) = get("audio-mark")
+        && let Ok(Some(time)) = mark.query_selector("time")
+    {
+        time.set_text_content(Some(&stamp(at)));
+    }
 }

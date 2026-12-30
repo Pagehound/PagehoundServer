@@ -36,13 +36,20 @@ pub(super) async fn activity(State(s): State<App>, h: HeaderMap) -> Reply {
         let at = now();
         while let Some(row) = rows.next()? {
             let text = |name: &str| row.get::<_, String>(name);
-            jobs.push(json!({
+            let mut entry = json!({
                 "id":text("id")?, "item":text("item")?,
                 "ebook":row.get::<_,Option<String>>("ebook")?.unwrap_or_default(),
                 "kind":text("kind")?, "state":job_state(&text("state")?),
                 "progress":row.get::<_,i64>("progress")?, "updated":row.get::<_,i64>("updated")?,
                 "expired":row.get::<_,Option<i64>>("expires")?.is_some_and(|t|t<=at)
-            }));
+            });
+            if entry["kind"] == "align" {
+                entry["revision"] = json!(rev(c, "analysis", &u.id, &text("item")?)?);
+                if let Some(cause) = jobs::analysis_issue(&text("state")?, &text("note")?).0 {
+                    entry["cause"] = json!(cause);
+                }
+            }
+            jobs.push(entry);
         }
         Ok(Json(json!({"jobs":jobs})))
     })
@@ -64,11 +71,12 @@ pub(super) async fn author(State(s): State<App>, h: HeaderMap, Path(id): Path<St
 
 pub(super) fn job(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<Option<Value>> {
     let rev = rev(c, "analysis", &u.id, &a.id)?;
-    Ok(c.query_row("SELECT id,state,progress,note,cursor FROM reader_analysis WHERE user=? AND kind='align' AND item=? AND ebook=? ORDER BY updated DESC,rowid DESC LIMIT 1",
-        params![u.id,a.id,e.id],|r| job_data(r,rev)).optional()?)
+    let analyze = rights(c, u)?.analyze;
+    Ok(c.query_row("SELECT id,state,progress,note,cursor,owner=user FROM reader_analysis WHERE user=? AND kind='align' AND item=? AND ebook=? ORDER BY updated DESC,rowid DESC LIMIT 1",
+        params![u.id,a.id,e.id],|r| job_data(r,rev,analyze)).optional()?)
 }
 
-fn job_data(r: &rusqlite::Row<'_>, rev: i64) -> rusqlite::Result<Value> {
+fn job_data(r: &rusqlite::Row<'_>, rev: i64, analyze: bool) -> rusqlite::Result<Value> {
     let state = r.get::<_, String>(1)?;
     let name = job_state(&state);
     let progress = r.get::<_, i64>(2)?;
@@ -76,6 +84,7 @@ fn job_data(r: &rusqlite::Row<'_>, rev: i64) -> rusqlite::Result<Value> {
     Ok(
         json!({"id":r.get::<_,String>(0)?,"state":name,"progress":progress,
         "note":note,"cause":cause,"revision":rev,
+        "canCancel":jobs::cancelable(&state) && (analyze || r.get::<_,bool>(5)?),
         "checkpoint":{"cursor":r.get::<_,i64>(4)?,"progress":progress}}),
     )
 }
@@ -129,7 +138,7 @@ pub(super) fn current(c: &Connection, u: &User, b: &Book) -> Api<Value> {
         .optional()?
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
     Ok(
-        json!({"revision":p.revision,"seconds":p.seconds,"spine":spine,"paragraph":p.paragraph,"updated":p.updated,"finished":p.finished,"anchor":anchor}),
+        json!({"revision":p.revision,"seconds":p.seconds,"spine":spine,"paragraph":p.paragraph,"updated":p.updated,"finished":p.finished,"manual":p.manual,"anchor":anchor}),
     )
 }
 fn text(value: &Value) -> String {
@@ -197,7 +206,7 @@ fn describe(c: &Connection, u: &User, b: &Book, opening: Option<&Opening>) -> Ap
         "series":series["name"].as_str().unwrap_or_default(),"number":series["sequence"].as_str().unwrap_or_default(),
         "description":b.info["description"].as_str().unwrap_or_default(),"genres":names(&b.info["genres"]),
         "narrators":b.info["narrators"].as_array().cloned().unwrap_or_default(),"metadataRevision":metadata,
-        "tracks":tracks,"chapters":chapters,"place":current(c,u,b)?,"held":held,
+        "tracks":tracks,"chapters":chapters,"place":current(c,u,b)?,"held":held,"progressActionsV1":true,
         "pair":null,"previous":null,"tied":false,"pairRevision":editions::pair_rev(c,&u.id,&b.id)?,"mapId":null,"analysis":null,
         "rating":ratings::get(c,u,b)?.unwrap_or_default(),"ratingRevision":rev(c,"rating",&u.id,&b.id)?,
         "bookmarks":marks(c,u,b,mr)?,"bookmarksRevision":mr,"follow":"ask","followRevision":0
@@ -398,17 +407,19 @@ impl Catalogs {
         }
         // Same newest-job ordering and public fields as job(). A pair and its
         // permissions cannot change without expiring the opening.
+        let analyze = rights(c, u)?.analyze;
         let mut stmt = c.prepare(
-            "SELECT w.id,w.state,w.progress,w.note,w.cursor,w.item
+            "SELECT w.id,w.state,w.progress,w.note,w.cursor,w.owner=w.user,w.item
             FROM reader_analysis w JOIN joined_books j ON j.audio=w.item AND j.ebook=w.ebook AND j.user=w.user
             WHERE j.user=? AND w.kind='align' ORDER BY w.updated DESC,w.rowid DESC",
         )?;
         let mut rows = stmt.query([&u.id])?;
         while let Some(r) = rows.next()? {
-            let audio: String = r.get(5)?;
+            let audio: String = r.get(6)?;
             if !view.jobs.contains_key(&audio) {
                 let rev = view.clocks.get(&audio).map_or(0, |v| v.0);
-                view.jobs.insert(audio, job_data(r, rev)?.to_string());
+                view.jobs
+                    .insert(audio, job_data(r, rev, analyze)?.to_string());
             }
         }
         let mut cache = self.0.lock().map_err(|_| BUSY)?;
@@ -497,7 +508,7 @@ fn page(c: &Connection, u: &User, q: Page, cache: &Catalogs) -> Reply {
         format!(
             "{n}-{}",
             digest(&format!(
-                "catalog-3/{}/{}/{}/{}/{n}",
+                "catalog-4/{}/{}/{}/{}/{n}",
                 v["instance"], v["generation"], u.id, v["privateLibrariesV1"]
             ))
         )

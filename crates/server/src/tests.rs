@@ -1425,6 +1425,29 @@ async fn distinct_recordings_and_shared_directories_respect_grants() {
     get("/api/collections/group", &dev, 200).await;
 }
 
+fn web_analysis_form(page: &str, op: &str) -> String {
+    let form = page
+        .split("<form ")
+        .skip(1)
+        .filter_map(|s| s.split_once("</form>").map(|(form, _)| form))
+        .find(|form| form.contains("name=\"analysis_revision\""))
+        .expect("missing analysis controls");
+    assert!(form.contains(&format!("name=\"op\" value=\"{op}\"")));
+    let mut fields = form
+        .split("<input type=\"hidden\" name=\"")
+        .skip(1)
+        .map(|field| {
+            let (key, rest) = field.split_once("\" value=\"").unwrap();
+            let (value, _) = rest.split_once('"').unwrap();
+            format!("{key}={value}")
+        })
+        .collect::<Vec<_>>();
+    if op != "start" {
+        fields.push(format!("op={op}"));
+    }
+    fields.join("&")
+}
+
 #[tokio::test]
 async fn browser_sign_in_cookie_scope_and_optimistic_progress() {
     let (_d, s, root) = setup();
@@ -1997,19 +2020,25 @@ async fn browser_sign_in_cookie_scope_and_optimistic_progress() {
             200
         );
     }
-    let start = format!("op=start&item={audio}&key={epub}&kind=align");
-    assert_eq!(change("/web/work", &start).await, 303);
-    assert_eq!(change("/web/work", &start).await, 409);
+    let controls = async |job: &str, op: &str| {
+        let path = if op == "start" {
+            format!("/book/{audio}")
+        } else {
+            format!("/activity?job={job}")
+        };
+        web_analysis_form(&visit(&path, cookie, "", "").await.2, op)
+    };
+    let submit = async |form: &str| visit("/web/work", cookie, form, origin).await.0;
+    let start = controls("", "start").await;
+    assert_eq!(submit(&start).await, 303);
+    assert_eq!(submit(&start).await, 409);
     let id = db
         .query_row("SELECT id FROM work WHERE kind='align'", [], |r| {
             r.get::<_, String>(0)
         })
         .unwrap();
     for op in ["pause", "resume"] {
-        assert_eq!(
-            change("/web/work", &format!("op={op}&item={audio}&key={id}")).await,
-            303
-        );
+        assert_eq!(submit(&controls(&id, op).await).await, 303);
     }
     // A failed recognition keeps the checkpoint, even when the job is retried.
     db.execute(
@@ -2025,10 +2054,7 @@ async fn browser_sign_in_cookie_scope_and_optimistic_progress() {
         assert!(failure.contains(&id) && !failure.contains("Analyze again"));
         assert!(failure.contains(&format!("{id}-failed")) && failure.contains("66%"));
     }
-    assert_eq!(
-        change("/web/work", &format!("op=resume&item={audio}&key={id}")).await,
-        303
-    );
+    assert_eq!(submit(&controls(&id, "resume").await).await, 303);
     assert!(
         db.prepare("SELECT 1 FROM work WHERE id=? AND state='queued' AND cursor=1 AND progress=66")
             .unwrap()
@@ -2055,16 +2081,14 @@ async fn browser_sign_in_cookie_scope_and_optimistic_progress() {
                 .contains("Analyze again")
         );
     }
-    assert_eq!(change("/web/work", &start).await, 303);
-    assert_eq!(change("/web/work", &start).await, 409);
+    let start = controls("", "start").await;
+    assert_eq!(submit(&start).await, 303);
+    assert_eq!(submit(&start).await, 409);
     let fresh: String = db
         .query_row("SELECT id FROM work WHERE state='queued'", [], |r| r.get(0))
         .unwrap();
     assert_ne!(fresh, id);
-    assert_eq!(
-        change("/web/work", &format!("op=cancel&item={audio}&key={fresh}")).await,
-        303
-    );
+    assert_eq!(submit(&controls(&fresh, "cancel").await).await, 303);
     assert!(
         db.prepare(
             "SELECT 1 FROM cues c JOIN work w ON w.id=c.job WHERE w.state='ready' AND c.job=?"
@@ -2073,7 +2097,7 @@ async fn browser_sign_in_cookie_scope_and_optimistic_progress() {
         .exists([&id])
         .unwrap()
     );
-    assert_eq!(change("/web/work", &start).await, 303);
+    assert_eq!(submit(&controls("", "start").await).await, 303);
     let id: String = db
         .query_row("SELECT id FROM work WHERE state='queued'", [], |r| r.get(0))
         .unwrap();

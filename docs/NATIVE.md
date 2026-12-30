@@ -108,7 +108,7 @@ Each edition includes `seriesList`, an ordered array of objects with string fiel
 Count a reciprocal pair once per group, including when only its audio edition belongs to the group. Keep both edition IDs for edits. Shared collections are read-only.
 
 - `GET /v1/authors/{id}` accepts a contributor ID. It returns `id`, `name`, `libraryId`, `description` and `portrait` as strings. Use the authenticated portrait path when present. Authors outside the current grants return 404.
-- `GET /v1/activity` returns `jobs` in website order, up to 80. Each entry has `id`, audio `item`, optional companion `ebook` (empty for conversions), `kind` (align, m4b, mp3 or opus), `state`, integer percent `progress`, `updated` in Unix milliseconds and boolean `expired`. States include requested, queued, running, paused, stopping, canceled, failed, expired and complete. A mismatch appears as failed. Use the current catalog job ID and revision for analysis changes. Refresh Activity separately from catalog deltas.
+- `GET /v1/activity` returns `jobs` in website order, up to 80. Each entry has `id`, audio `item`, optional companion `ebook` (empty for conversions), `kind` (align, m4b, mp3 or opus), `state`, integer percent `progress`, `updated` in Unix milliseconds and boolean `expired`. States include requested, queued, running, paused, stopping, canceled, failed, expired and complete. Alignment jobs include a per-reader `revision` and optional `cause`. A mismatch appears as failed with `cause: "mismatch"`. Match the job ID and revision to the current edition before showing controls or sending changes. If an older server omits the revision, fetch the item and use its current analysis revision. Refresh Activity separately from catalog deltas.
 
 Both endpoints require a normal session. Older servers return 404.
 
@@ -256,11 +256,18 @@ Use the current edition generation for all edition writes. Include the companion
 | analysis | analysis.revision | action start, pause, resume, retry, cancel, again or approve. Include pairRevision and the current job ID in job when present. The receipt includes job. |
 | follow | followRevision | mode ask, apart or together and pairRevision. Standalone editions support apart and ask. |
 | finishPreference | finishRevision | item is the authenticated user ID. Send markRead as a boolean. |
+| progress | place.revision | Manual status or reset. Send action, both and pairRevision. Include otherGeneration and otherBase when paired. |
 | place | place.revision | Direct coordinates and finished. For a pair include pairRevision, otherBase for the companion place, mapId and followRevision. |
 | resolve | place.revision | held is the candidate ID. Send heldRevision from the candidate and choice keep or accept. |
 | import | place.revision | Direct coordinates and pairRevision. See migration below. |
 
 When the catalog shows no companion, omit `otherBase`, `otherGeneration` and pair consent from a new place or rating. A zero revision still identifies a paired write. This distinction lets readers save progress while another edition is temporarily unavailable. Keep any older paired operation intact for review if the pair changes.
+
+Use `progress` only when the current editions advertise `progressActionsV1: true`. The account and catalog advertise the same capability. Check again before replaying offline edits. Pause the affected player and save pending changes before capturing revisions. Send `finish` or `unfinished` to change status without moving the saved page or playback time. Send `reset` to clear a confirmed place and keep bookmarks. A boolean `both` is required. Set it to true only for an explicit choice of both paired editions. The response includes the updated place and any changed companion place. A finished ebook with `place.manual` reopens at its saved anchor. Playback at a natural end restarts from the beginning.
+
+Deploy the server first. Older clients can still send `place` actions that finish or reset both editions and may restart a manually finished ebook. Never translate a queued single-edition change into a legacy paired action. Keep incompatible edits for review.
+
+For requested, queued, running or paused jobs, `analysis.canCancel` on an edition tells the reader whether cancellation is available. Only the requester or an authorized analysis manager can cancel a visible job. A false value overrides role defaults. When absent, offer cancellation only to managers with analysis permission. A request awaiting approval uses **Cancel request**. After approval use **Cancel analysis**.
 
 Use zero-based reading order, excluding non-linear EPUB entries. An anchor may contain the generation, a version 1 global word, a bounded Readium locator, chapter fraction and context. A web place outside the linear spine has a null spine and needs review. Audio uses absolute seconds. If a track is supplied, its zero-based index, digest and offset must agree with the timestamp. Anchors have a 16 KiB limit.
 

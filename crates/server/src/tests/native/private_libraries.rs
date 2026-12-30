@@ -234,14 +234,6 @@ async fn analysis_checks_both_audiences_even_on_receipt_replay() {
 
 #[tokio::test]
 async fn web_analysis_form_expires_on_an_audience_change() {
-    fn field<'a>(html: &'a str, name: &str) -> &'a str {
-        html.split_once(&format!("name=\"{name}\" value=\""))
-            .unwrap()
-            .1
-            .split('"')
-            .next()
-            .unwrap()
-    }
     let mut p = Pair::new().await;
     p.join().await;
     let c = activate(&p);
@@ -250,17 +242,12 @@ async fn web_analysis_form_expires_on_an_audience_change() {
         [],
     )
     .unwrap();
-    let (audio, ebook) = (p.a["id"].as_str().unwrap(), p.e["id"].as_str().unwrap());
+    let audio = p.a["id"].as_str().unwrap();
+    let ebook = p.e["id"].as_str().unwrap();
     let cookie = p.open_browser().await;
     let path = format!("/book/{audio}");
     let html = p.browser(&path, &cookie, "", 200).await.1;
-    let post = |html: &str| {
-        format!(
-            "csrf={}&op=start&kind=align&item={audio}&key={ebook}&audience={}",
-            field(html, "csrf"),
-            field(html, "audience")
-        )
-    };
+    let post = |html: &str| web_analysis_form(html, "start");
     c.execute(
         "UPDATE managed_editions SET revision=revision+1 WHERE item=?",
         [ebook],
@@ -270,6 +257,71 @@ async fn web_analysis_form_expires_on_an_audience_change() {
     let refreshed = p.browser(&path, &cookie, "", 200).await.1;
     p.browser("/web/work", &cookie, &post(&refreshed), 303)
         .await;
+}
+
+#[tokio::test]
+async fn web_analysis_controls_expire_on_approval_pause_resume_and_replacement() {
+    let mut p = Pair::new().await;
+    p.join().await;
+    let owner = p.open_browser_as("reader").await;
+    let manager = p.open_browser().await;
+    let book = format!("/book/{}", p.a["id"].as_str().unwrap());
+    let post = async |cookie: &str, form: &str, code| {
+        p.browser("/web/work", cookie, form, code).await;
+    };
+    let form = async |cookie: &str, path: &str, op: &str| {
+        web_analysis_form(&p.browser(path, cookie, "", 200).await.1, op)
+    };
+    post(&owner, &form(&owner, &book, "start").await, 303).await;
+    let job = p.item(&p.a).await["analysis"].clone();
+    let id = job["id"].as_str().unwrap();
+    let activity = format!("/activity?job={id}");
+    let request = p.browser(&activity, &owner, "", 200).await.1;
+    assert!(request.contains("Cancel request"));
+    let cancel = web_analysis_form(&request, "cancel");
+    post(&manager, &form(&manager, &activity, "resume").await, 303).await;
+    post(&owner, &cancel, 409).await;
+    let approved = p.browser(&activity, &owner, "", 200).await.1;
+    assert!(approved.contains("Cancel analysis"));
+    let cancel = web_analysis_form(&approved, "cancel");
+    let missing = cancel.split("&analysis_revision=").next().unwrap();
+    post(&owner, &format!("{missing}&op=cancel"), 409).await;
+    for op in ["pause", "resume"] {
+        post(&manager, &form(&manager, &activity, op).await, 303).await;
+    }
+    post(&owner, &cancel, 409).await;
+    let live = p.item(&p.a).await["analysis"].clone();
+    assert_eq!(live["id"], id);
+    assert_eq!(live["state"], "queued");
+    let cancel = form(&owner, &activity, "cancel").await;
+    assert!(cancel.contains(&format!("analysis_revision={}", live["revision"])));
+    // Progress alone doesn't stale the controls.
+    p.store
+        .connect()
+        .unwrap()
+        .execute("UPDATE work SET progress=7 WHERE id=?", [id])
+        .unwrap();
+    post(&owner, &cancel, 303).await;
+
+    // The original detail URL can still be visited after replacement,
+    // but even a fresh revision cannot authorize a different job.
+    let again = form(&manager, &activity, "start").await;
+    post(&manager, &again, 303).await;
+    let new = p.item(&p.a).await["analysis"].clone();
+    let fresh = new["id"].as_str().unwrap();
+    assert_ne!(fresh, id);
+    let latest = format!("/activity?job={fresh}");
+    let cancel = form(&manager, &latest, "cancel").await;
+    let wrong = cancel.replace(
+        &format!("analysis_job={fresh}"),
+        &format!("analysis_job={id}"),
+    );
+    post(&manager, &wrong, 409).await;
+    post(&manager, &cancel, 303).await;
+    post(&manager, &again, 409).await;
+    let old = p.browser(&activity, &manager, "", 200).await.1;
+    assert!(!old.contains("analysis_revision"));
+    assert_eq!(p.item(&p.a).await["analysis"]["id"], fresh);
 }
 
 fn early_analysis_schema(c: &rusqlite::Connection) {
@@ -383,4 +435,60 @@ async fn direct_edits_during_a_suspended_pair_do_not_affect_its_returning_compan
     assert_eq!(text["place"]["revision"], 0);
     assert_eq!(audio["ratingRevision"], 1);
     assert_eq!(audio["place"]["seconds"], 1.0);
+}
+
+#[tokio::test]
+async fn cancellation_is_scoped_to_the_visible_job_and_current_reader() {
+    let mut p = Pair::new().await;
+    p.join().await;
+    p.store
+        .user("peer", PASSWORD, &["Shelf".into()], true)
+        .unwrap();
+    let login = sign_in(&p.app, "peer").await;
+    let peer = login["accessToken"].as_str().unwrap();
+    let start = Pair::op(&p.a, "analysis", 0, json!({"action":"start"}));
+    let job = call(&p.app, "POST", "/v1/change", &p.reader, start, 200).await;
+    let item_url = format!("/v1/items/{}", p.a["id"].as_str().unwrap());
+    for (token, allowed) in [(peer, false), (&p.reader, true), (&p.token, true)] {
+        let item = get(&p.app, &item_url, token, 200).await;
+        let task = &item["analysis"];
+        assert_eq!(task["canCancel"], allowed);
+        assert!(task.get("owner").is_none());
+        let list = get(&p.app, "/v1/catalog", token, 200).await;
+        assert_eq!(list["progressActionsV1"], true);
+        for edition in list["items"].as_array().unwrap() {
+            assert_eq!(edition["analysis"], *task);
+        }
+        let activity = get(&p.app, "/v1/activity", token, 200).await;
+        let row = &activity["jobs"][0];
+        assert_eq!(row["id"], job["job"]);
+        assert_eq!(row["revision"], task["revision"]);
+        assert!(row.get("owner").is_none());
+        if !allowed {
+            let cancel = Pair::op(
+                &item,
+                "analysis",
+                task["revision"].as_i64().unwrap(),
+                json!({"action":"cancel","job":task["id"]}),
+            );
+            call(&p.app, "POST", "/v1/change", token, cancel, 403).await;
+        }
+    }
+    let approve = Pair::op(
+        &p.a,
+        "analysis",
+        1,
+        json!({"action":"approve","job":job["job"]}),
+    );
+    p.send(&approve, 200).await;
+    let active = get(&p.app, &item_url, &p.reader, 200).await;
+    assert_eq!(active["analysis"]["canCancel"], true);
+    let cancel = Pair::op(
+        &active,
+        "analysis",
+        2,
+        json!({"action":"cancel","job":job["job"]}),
+    );
+    call(&p.app, "POST", "/v1/change", &p.reader, cancel, 200).await;
+    assert_eq!(p.item(&p.e).await["analysis"]["canCancel"], false);
 }

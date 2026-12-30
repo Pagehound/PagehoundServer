@@ -4,11 +4,14 @@ use super::*;
 use catalog::{current, pair};
 use change::{check, coordinates};
 pub(super) mod previous;
+mod progress;
+pub(in crate::http::web) use progress::apply as progress;
 
 fn same_place(a: &Value, b: &Value) -> bool {
-    ["seconds", "spine", "paragraph", "finished", "anchor"]
-        .iter()
-        .all(|field| a[*field] == b[*field])
+    (a["manual"] == true) == (b["manual"] == true)
+        && ["seconds", "spine", "paragraph", "finished", "anchor"]
+            .iter()
+            .all(|field| a[*field] == b[*field])
 }
 
 fn set(c: &Connection, u: &User, b: &Book, target: &Value, history: bool) -> Api<i64> {
@@ -17,29 +20,63 @@ fn set(c: &Connection, u: &User, b: &Book, target: &Value, history: bool) -> Api
     if same_place(&before, target) {
         return Ok(base);
     }
-    let next = base + 1;
-    let at = now();
-    let finished = target["finished"].as_bool().ok_or(BAD)?;
+    let mut p = Place {
+        revision: base + 1,
+        updated: now(),
+        finished: target["finished"].as_bool().ok_or(BAD)?,
+        manual: target["manual"] == true,
+        ..Default::default()
+    };
     if b.kind == "audio" {
-        let sec = normalized(target["seconds"].as_f64().ok_or(BAD)?, b.duration())?;
+        p.seconds = normalized(target["seconds"].as_f64().ok_or(BAD)?, b.duration())?;
+    } else {
+        p.spine = profiles::raw(c, b, target["spine"].as_i64().ok_or(BAD)?)? as usize;
+        p.paragraph = target["paragraph"].as_u64().ok_or(BAD)? as usize;
+    }
+    write(c, u, b, &p, Some(&target["anchor"]), history)?;
+    Ok(p.revision)
+}
+
+fn write(
+    c: &Connection,
+    u: &User,
+    b: &Book,
+    p: &Place,
+    anchor: Option<&Value>,
+    history: bool,
+) -> Api<()> {
+    if b.kind == "audio" {
         c.execute("INSERT INTO places(user,item,seconds,revision,started,updated,finished,finished_at) VALUES(?1,?2,?3,?4,?5,?5,?6,?7)
             ON CONFLICT(user,item) DO UPDATE SET seconds=excluded.seconds,revision=excluded.revision,updated=excluded.updated,
-            finished=excluded.finished,finished_at=excluded.finished_at,hidden=0",
-            params![u.id,b.id,sec,next,at,finished,finished.then_some(at)])?;
+            finished=excluded.finished,finished_at=excluded.finished_at,hidden=?8",
+            params![u.id,b.id,p.seconds,p.revision,p.updated,p.finished,p.finished.then_some(p.updated),p.hidden])?;
         if history {
             c.execute(
                 "INSERT INTO events(user,item,revision,seconds,updated) VALUES(?,?,?,?,?)",
-                params![u.id, b.id, next, sec, at],
+                params![u.id, b.id, p.revision, p.seconds, p.updated],
             )?;
         }
     } else {
-        let spine = profiles::raw(c, b, target["spine"].as_i64().ok_or(BAD)?)?;
-        let para = target["paragraph"].as_i64().ok_or(BAD)?;
         c.execute("INSERT INTO reading VALUES(?,?,?,?,?,?,?) ON CONFLICT(user,item) DO UPDATE SET spine=excluded.spine,paragraph=excluded.paragraph,
-            revision=excluded.revision,updated=excluded.updated,finished=excluded.finished",params![u.id,b.id,spine,para,next,at,finished])?;
+            revision=excluded.revision,updated=excluded.updated,finished=excluded.finished",params![u.id,b.id,p.spine as i64,p.paragraph as i64,p.revision,p.updated,p.finished])?;
     }
-    c.execute("INSERT INTO native_anchor VALUES(?,?,?,?) ON CONFLICT(user,item) DO UPDATE SET revision=excluded.revision,anchor=excluded.anchor",params![u.id,b.id,next,target["anchor"].to_string()])?;
-    Ok(next)
+    if let Some(anchor) = anchor {
+        c.execute("INSERT INTO native_anchor VALUES(?,?,?,?) ON CONFLICT(user,item) DO UPDATE SET revision=excluded.revision,anchor=excluded.anchor",params![u.id,b.id,p.revision,anchor.to_string()])?;
+    } else {
+        // A status-only change carries the exact stored anchor, if current.
+        // A prior web or listening session may have superseded an older one.
+        c.execute(
+            "UPDATE native_anchor SET revision=? WHERE user=? AND item=? AND revision=?",
+            params![p.revision, u.id, b.id, p.revision - 1],
+        )?;
+    }
+    if p.manual && p.finished {
+        c.execute(
+            "INSERT OR REPLACE INTO native_manual VALUES(?,?,?)",
+            params![u.id, b.id, p.revision],
+        )?;
+    }
+    Ok(())
 }
 
 fn migration(c: &Connection, u: &User, b: &Book, m: &Book, f: &Value, revision: i64) -> Api<()> {
@@ -267,6 +304,7 @@ fn receipt(c: &Connection, u: &User, b: &Book, mate: &Book, prior: i64) -> Api<V
 }
 
 fn mark(target: &mut Value, b: &Book, finished: bool) {
+    target["manual"] = json!(false);
     target["finished"] = json!(finished);
     if !finished {
         target["spine"] = json!(0);
@@ -470,7 +508,7 @@ pub(in crate::http) fn external(
     }
     if b.kind == "audio" {
         let p = place(c, u, b)?;
-        if p.seconds >= b.duration() || (b.duration() > 15. && b.duration() - p.seconds <= 10.) {
+        if at_end(p.seconds, b.duration()) {
             c.execute("UPDATE places SET finished=1,finished_at=coalesce(finished_at,?) WHERE user=? AND item=?",params![now(),u.id,b.id])?;
         }
     }
@@ -528,8 +566,7 @@ pub(in crate::http::web) fn resolve(
                 "DELETE FROM native_tie WHERE user=? AND audio=?",
                 params![u.id, b.id],
             )?;
-            let end =
-                seconds >= b.duration() || b.duration() > 15. && b.duration() - seconds <= 10.;
+            let end = at_end(seconds, b.duration());
             set(
                 c,
                 u,

@@ -12,11 +12,22 @@ pub(super) fn focus(e: &Element) {
 }
 
 fn present(content: &Element, title: &str, opener: &Element) -> Result<(), JsValue> {
+    // Contents can lead to Find or Bookmarks. Return focus to Contents when
+    // that task closes, without keeping a second modal underneath it.
+    let opener = if let Some(d) = opener.closest("dialog.temporary")? {
+        let original =
+            js_sys::Reflect::get(&d, &"pagehoundOpener".into())?.dyn_into::<Element>()?;
+        d.unchecked_ref::<HtmlDialogElement>().close();
+        restore(&d);
+        original
+    } else {
+        opener.clone()
+    };
     let dialog = doc()
         .create_element("dialog")?
         .dyn_into::<HtmlDialogElement>()?;
     // The opener may be a reader toolbar link, far from the saved list.
-    js_sys::Reflect::set(&dialog, &"pagehoundOpener".into(), opener)?;
+    js_sys::Reflect::set(&dialog, &"pagehoundOpener".into(), &opener)?;
     dialog.set_class_name("sheet temporary");
     set(&dialog, "aria-label", title);
     let x = doc().create_element("button")?;
@@ -53,6 +64,9 @@ fn restore(d: &Element) {
                     .reset();
             }
         }
+        if let Ok(Some(step)) = content.query_selector("details[data-inline][open]") {
+            clear(&step, "open");
+        }
         clear(&content, "data-sheet");
         clear(&content, "open");
         let _ = d.replace_with_with_node_1(&content);
@@ -67,6 +81,7 @@ fn restore(d: &Element) {
 pub(super) fn bookmarks(el: &Element, opener: &Element) {
     if !el.has_attribute("data-sheet") && present(el, "Bookmarks", opener).is_err() {
         set(el, "open", "");
+        el.scroll_into_view();
     }
 }
 pub(super) fn click(t: &Element, m: &MouseEvent) -> bool {
@@ -83,10 +98,25 @@ pub(super) fn click(t: &Element, m: &MouseEvent) -> bool {
         appearance::open(&dialog);
         return true;
     }
+    if let Ok(Some(link)) = t.closest("[data-find-section]")
+        && let Some(find) = get("section-search")
+    {
+        m.prevent_default();
+        if present(&find, "Find in section", &link).is_err() {
+            set(&find, "open", "");
+        }
+        if let Ok(Some(q)) = find.query_selector("input[name=find]") {
+            focus(&q);
+        }
+        return true;
+    }
     if let Ok(Some(s)) = t.closest("summary")
         && let Some(content) = s.parent_element()
     {
-        if content.has_attribute("open") {
+        if content.has_attribute("open")
+            || content.has_attribute("data-inline")
+            || content.closest("dialog").ok().flatten().is_some()
+        {
             return false;
         }
         let label = s
@@ -145,11 +175,14 @@ pub(super) fn bind() {
                     d.unchecked_into::<HtmlDialogElement>().close()
                 }
                 let mut url = format!("/library?q={query}");
-                if let Ok(Some(scope)) = form.query_selector("input[name=scope]") {
-                    let value = scope.unchecked_into::<HtmlInputElement>().value();
-                    if matches!(value.as_str(), "private" | "shared") {
-                        url.push_str("&scope=");
-                        url.push_str(&value);
+                if let Ok(fields) = form.query_selector_all("input[type=hidden][name]") {
+                    for i in 0..fields.length() {
+                        let field = fields.item(i).unwrap().unchecked_into::<HtmlInputElement>();
+                        url.push_str(&format!(
+                            "&{}={}",
+                            String::from(js_sys::encode_uri_component(&field.name())),
+                            String::from(js_sys::encode_uri_component(&field.value()))
+                        ));
                     }
                 }
                 visit(url, true)

@@ -10,7 +10,7 @@ fn receipt_hash(c: &Connection, u: &User, f: &Value, kind: &str, key: &str) -> A
     let legacy = editions::legacy(c)?;
     let paired = matches!(
         kind,
-        "join" | "separate" | "place" | "import" | "follow" | "rating" | "analysis"
+        "join" | "separate" | "place" | "progress" | "import" | "follow" | "rating" | "analysis"
     );
     let pair = paired
         .then(|| editions::pair_rev(c, &u.id, key))
@@ -53,7 +53,9 @@ fn record(c: &Connection, u: &User, f: Value) -> Reply {
         if kind == "metadata" {
             metadata::check_edit(c, u, &b, &f)?;
         }
-        if matches!(kind, "import" | "join" | "separate" | "analysis" | "follow")
+        let paired_progress = kind == "progress" && (f["otherBase"].is_i64() || f["both"] == true);
+        if (paired_progress
+            || matches!(kind, "import" | "join" | "separate" | "analysis" | "follow"))
             && editions::hidden_pair(c, &u.id, key)?
         {
             return Err(CONFLICT);
@@ -61,6 +63,7 @@ fn record(c: &Connection, u: &User, f: Value) -> Reply {
         // A direct observation can still be saved on the available
         // edition. Never turn an old two-sided operation into a partial edit.
         if (matches!(kind, "import" | "follow" | "analysis")
+            || paired_progress
             || matches!(kind, "place" | "rating")
                 && (f["otherBase"].is_i64() || f["consent"] == true))
             && editions::suspended(c, &u.id, key)?
@@ -110,7 +113,8 @@ fn record(c: &Connection, u: &User, f: Value) -> Reply {
         let fingerprint = receipt_hash(c, u, &f, kind, key)?;
         // Unscoped receipts predate private editions. Honor a pending
         // shared retry only while its original companion is still valid.
-        let previous = hash == digest(&f.to_string())
+        let previous = kind != "progress"
+            && hash == digest(&f.to_string())
             && editions::legacy(c)?
             && (!matches!(kind, "place" | "import" | "analysis" | "follow" | "rating")
                 || (!editions::suspended(c, &u.id, key)?
@@ -157,6 +161,9 @@ pub(super) fn check(base: i64, current: i64) -> Api<()> {
     }
 }
 fn edit(c: &Connection, u: &User, b: &Book, f: &Value, kind: &str, base: i64) -> Api<Value> {
+    if kind == "progress" {
+        return positions::progress(c, u, b, f, base);
+    }
     let pair_rev = editions::pair_rev(c, &u.id, &b.id)?;
     if matches!(kind, "analysis" | "follow" | "rating") {
         check(f["pairRevision"].as_i64().ok_or(CONFLICT)?, pair_rev)?;

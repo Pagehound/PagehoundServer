@@ -44,6 +44,7 @@ fn modes_at(e: &Book, a: &Book, active: Mode, page: Option<(usize, usize)>) -> M
                     span aria-current="page" title=(label){(content)}
                 }@else{
                     a.preferred[mode==preferred] href=(url) title=(label) aria-label=(label)
+                        data-start-voice[mode!=Read]
                         data-voice-book=[(mode==Along).then_some(&a.id)]
                         data-switch-read[mode==Read && active==Listen]
                         data-read-only[mode==Read && active==Along]{(content)}
@@ -68,7 +69,7 @@ pub(super) fn summary(c: &Connection, u: &User, e: &Book, a: &Book) -> Api<Marku
     Ok(html! {
         details{summary{"Your place"}
             a.line href=(format!("/read/{}",e.id)){"Reading · section "(ep.spine+1)}
-            a.line href=(format!("/listen/{}?at={}",a.id,ap.seconds)){"Listening · "(view::clock(ap.seconds))}
+            a.line href=(format!("/listen/{}?at={}",a.id,ap.resume_time(a))){"Listening · "(view::clock(ap.resume_time(a)))}
             @if let Some((part,para))=native::web_cue(c,e,&id,ap.seconds)?{a.line href=(format!("/read/{}?spine={part}&paragraph={para}",e.id)){"Read from narration"}}
             @if let Some(at)=native::web_page(c,u,e,a,&id)?{a.line href=(format!("/listen/{}?at={at}",a.id)){"Listen from the page"}}
             a.line href="/settings"{"Switching preferences"}
@@ -126,7 +127,7 @@ pub(super) fn switch(
                             mp.spine + 1,
                             view::clock(sec)
                         ),
-                        (sec - p.seconds).abs() > 12.,
+                        (sec - p.resume_time(a)).abs() > 12.,
                     )
                 })
             };
@@ -137,8 +138,8 @@ pub(super) fn switch(
                     a.back href=(format!("/book/{}",b.id)){(b.title)}
                     h1{"Where would you like to continue?"}
                     p{"Your reading and listening places differ. You can return to either from the book."}
-                    a.line href=(url){(label)" · "(age(mp.updated))}
-                    a.line href=(if reading{format!("/read/{}",b.id)}else{format!("/listen/{}?at={}",b.id,p.seconds)}){(if reading{format!("Resume reading · section {}",p.spine+1)}else{format!("Resume listening · {}",view::clock(p.seconds))})" · "(age(p.updated))}
+                    a.line data-start-voice[!reading] href=(url){(label)" · "(age(mp.updated))}
+                    a.line data-start-voice[!reading] href=(if reading{format!("/read/{}",b.id)}else{format!("/listen/{}?at={}",b.id,p.resume_time(b))}){(if reading{format!("Resume reading · section {}",p.spine+1)}else{format!("Resume listening · {}",view::clock(p.resume_time(b)))})" · "(age(p.updated))}
                     a.line href="/settings"{"Change how you switch"}
                 }});
             }
@@ -197,19 +198,19 @@ pub(super) fn along(c: &Connection, u: &User, e: &Book, key: &str, q: &Options) 
         && !native::tied(c, u, e, &a, &id)?
         && !ap.finished
         && let Some(sec) = native::web_page(c, u, e, &a, &id)?
-        && (sec - ap.seconds).abs() >= 0.001
+        && (sec - ap.resume_time(&a)).abs() >= 0.001
     {
         return Ok(
             html! {section.panel{a.back href=(format!("/book/{}",e.id)){(e.title)}h1{"Where should narration start?"}
-                a.line href=(format!("/along/{}?at={sec}",e.id)){"From section "(ep.spine+1)" · "(age(ep.updated))}
-                a.line href=(format!("/along/{}?at={}",e.id,ap.seconds)){"From "(view::clock(ap.seconds))" · "(age(ap.updated))}
+                a.line data-start-voice href=(format!("/along/{}?at={sec}",e.id)){"From section "(ep.spine+1)" · "(age(ep.updated))}
+                a.line data-start-voice href=(format!("/along/{}?at={}",e.id,ap.resume_time(&a))){"From "(view::clock(ap.resume_time(&a)))" · "(age(ap.updated))}
             }},
         );
     }
     // Chapter turns and the currently playing track also carry a time.
     // Only a manually selected position may seek a mounted player.
     let seek = q.via != "player" && q.spine.is_none() && q.at.is_some();
-    let at = q.at.unwrap_or(ap.seconds);
+    let at = q.at.unwrap_or_else(|| ap.resume_time(&a));
     let spot = native::web_cue(c, e, &id, at)?;
     let part = q.spine.or(spot.map(|x| x.0)).unwrap_or(ep.spine);
     let para = q
@@ -229,7 +230,7 @@ pub(super) fn along(c: &Connection, u: &User, e: &Book, key: &str, q: &Options) 
     };
     Ok(html! {
         div #follow data-away[q.spine.is_some()&&q.at.is_none()] data-match=(json!(ranges)) data-highlight[highlight]{
-            (view::read(e,&ep,key,&reader,modes_at(e,&a,Mode::Along,Some((part,para))))?)
+            (view::read(c,u,e,&ep,key,&reader,modes_at(e,&a,Mode::Along,Some((part,para))))?)
             (view::listen(&a,&ap,key,&Options{at:q.at,spine:q.spine,via:"along".into(),seek,..Default::default()},html!{})?)
         }
         (view::bookmarks(c,u,e,key)?)
@@ -267,6 +268,6 @@ pub(super) fn reader(
         html! {}
     };
     Ok(html! {
-        (view::read(b,p,key,q,links)?)(view::bookmarks(c,u,b,key)?)
+        (view::read(c,u,b,p,key,q,links)?)(view::bookmarks(c,u,b,key)?)
     })
 }

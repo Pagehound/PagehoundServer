@@ -103,7 +103,7 @@ pub(super) fn display(t: &Transfer, v: Value, focus: bool) {
     show("upload-destination", true);
     show("upload-review", !existing);
     show("cancel-book", true);
-    text("cancel-book", "Cancel");
+    text("cancel-book", "Cancel upload");
     lock(false);
     let (action, message) = if picker().value().is_empty() {
         flag("send-book", "disabled", true);
@@ -156,7 +156,12 @@ fn prompt(v: &Value) {
     let duplicate = matched["duplicate"] == true;
     let theirs = if audio { "audiobook" } else { "ebook" };
     let title = string(&matched["title"]);
-    text("match-heading", &format!("{name} has the {theirs}"));
+    let heading = if duplicate {
+        format!("{name} already has this {theirs}")
+    } else {
+        format!("{name} has the {theirs}")
+    };
+    text("match-heading", &heading);
     text("match-title", title);
     text("match-author", string(&matched["author"]));
     text("match-lettering", title);
@@ -171,7 +176,7 @@ fn prompt(v: &Value) {
         &format!("/web/cover/{}", string(&matched["item"])),
     );
     if duplicate {
-        text("match-summary", "The files are identical.");
+        text("match-summary", "");
         text("share-book", "Open shared edition");
     } else {
         let yours = if audio { "ebook" } else { "audiobook" };
@@ -180,6 +185,14 @@ fn prompt(v: &Value) {
         text("share-book", &format!("Share with {name}"));
     }
     if dialog().show_modal().is_ok() {
+        if match_entry()
+            || win()
+                .history()
+                .and_then(|h| h.push_state_with_url(&"upload-match".into(), "", None))
+                .is_ok()
+        {
+            set(&dialog(), "data-history", "review");
+        }
         dialogs::focus(&get("keep-book").unwrap());
     } else {
         text(
@@ -207,6 +220,11 @@ pub(super) fn choose(share: bool) {
     } else {
         "share"
     };
+    // Committing is not a dismissal. A late history.back() would
+    // race a fast response and take the reader away from the new book.
+    if dialog().has_attribute("data-history") {
+        set(&dialog(), "data-history", "consumed");
+    }
     dialog().close();
     commit(t, &decision, action);
 }
@@ -419,14 +437,19 @@ fn forget(t: &Transfer) {
 fn finish(t: &Transfer, v: &Value) {
     forget(t);
     CURRENT.with_borrow_mut(Option::take);
-    visit(format!("/book/{}", string(&v["item"])), true);
+    let url = format!("/book/{}", string(&v["item"]));
+    let replaced = match_entry()
+        && win()
+            .history()
+            .and_then(|h| h.replace_state_with_url(&JsValue::NULL, "", Some(&url)))
+            .is_ok();
+    visit(url, !replaced);
 }
 fn uncertain() {
     lock(true);
     flag("send-book", "disabled", false);
-    show("cancel-book", true);
+    show("cancel-book", false);
     text("send-book", "Check upload");
-    text("cancel-book", "Dismiss");
     restore_focus(None);
     text(
         "upload-status",
@@ -458,7 +481,7 @@ fn check_result(t: Rc<Transfer>, pending: Value) {
                 if msg == EXPIRED && t.decision.borrow().is_object() {
                     lock(false);
                     show("cancel-book", true);
-                    text("cancel-book", "Cancel");
+                    text("cancel-book", "Cancel upload");
                     text("send-book", &format!("Add to {}", name()));
                     text(
                         "upload-status",
@@ -500,20 +523,19 @@ pub(super) fn resume() {
 }
 
 pub(super) fn discard() {
-    let pending = if let Some(t) = CURRENT.with_borrow(Clone::clone) {
-        let pending = !t.pending.borrow().is_null();
-        forget(&t);
-        pending
-    } else {
-        false
-    };
-    release();
+    // The only safe next step for a disconnected publication is Check upload.
+    if CURRENT.with_borrow(|v| v.as_ref().is_some_and(|t| !t.pending.borrow().is_null())) {
+        return;
+    }
+    leave();
+    for id in ["book-files", "upload-title", "upload-author"] {
+        input(id).set_value("");
+    }
+    text("upload-list", "");
     if let Some(form) = get("book-upload") {
         set_library(&attr(&form, "data-default"));
     }
-    reset(if pending {
-        "Check your library before uploading again."
-    } else {
-        "Upload canceled. Nothing was added."
-    });
+    reset("Upload canceled.");
+    text("send-book", "Upload");
+    let _ = input("book-files").focus();
 }

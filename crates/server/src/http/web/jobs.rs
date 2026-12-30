@@ -31,6 +31,37 @@ pub(super) struct CommandForm {
     bitrate: String,
     channels: i64,
     audience: String,
+    analysis_job: String,
+    analysis_revision: Option<i64>,
+}
+
+pub(super) struct AnalysisControl {
+    pub job: String,
+    pub revision: i64,
+    pub audience: String,
+}
+
+// Use the same visible job and per-reader state clock as the item API.
+// Progress ticks don't invalidate controls. A pause and resume do, even
+// when the final state and job ID look identical to the original form.
+pub(super) fn analysis_control(
+    c: &Connection,
+    u: &User,
+    audio: &Book,
+    ebook: &Book,
+) -> Api<AnalysisControl> {
+    let (job, revision) = c.query_row(
+        "SELECT coalesce((SELECT id FROM reader_analysis WHERE user=?1 AND item=?2 AND ebook=?3
+            ORDER BY updated DESC,rowid DESC LIMIT 1),''),
+            coalesce((SELECT rev FROM native_versions WHERE kind='analysis' AND user=?1 AND item=?2),0)",
+        params![u.id, audio.id, ebook.id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(AnalysisControl {
+        job,
+        revision,
+        audience: editions::choice(c, u, audio, ebook)?,
+    })
 }
 
 pub(super) async fn submit(
@@ -40,21 +71,25 @@ pub(super) async fn submit(
 ) -> Api<Response> {
     let raw = validate(&s, &h, &f.csrf)?;
     let target = request(&s, raw, true, move |c, u, _| {
-        // A browser can keep a form open while another client moves an
-        // edition. A job control identifies the job, a new start the ebook.
-        if libraries::activated(c)? || !f.audience.is_empty() {
-            let align = if f.op == "start" {
-                f.kind == "align"
-            } else {
-                c.prepare("SELECT 1 FROM reader_analysis WHERE id=? AND item=? AND user=?")?
+        // Check inside the same writer as apply(). A job control names the
+        // job in key, while a start names the ebook and may replace a job.
+        let align = if f.op == "start" {
+            f.kind == "align"
+        } else {
+            f.analysis_revision.is_some()
+                || c.prepare("SELECT 1 FROM reader_analysis WHERE id=? AND item=? AND user=?")?
                     .exists(params![f.key, f.item, u.id])?
-            };
-            if align {
-                let audio = book(c, &u.id, &f.item)?;
-                let ebook = other(c, u, &audio)?.ok_or(CONFLICT)?;
-                if editions::choice(c, u, &audio, &ebook)? != f.audience {
-                    return Err(CONFLICT);
-                }
+        };
+        if align {
+            let audio = book(c, &u.id, &f.item)?;
+            let ebook = other(c, u, &audio)?.ok_or(CONFLICT)?;
+            let current = analysis_control(c, u, &audio, &ebook)?;
+            if current.audience != f.audience
+                || current.job != f.analysis_job
+                || Some(current.revision) != f.analysis_revision
+                || (f.op != "start" && current.job != f.key)
+            {
+                return Err(CONFLICT);
             }
         }
         let job = apply(c, u, f)?;
@@ -103,6 +138,10 @@ pub(super) fn audience(c: &Connection, b: &Book) -> Api<String> {
         ])
         .to_string(),
     ))
+}
+
+pub(super) fn cancelable(state: &str) -> bool {
+    matches!(state, "requested" | "running" | "queued" | "paused")
 }
 
 fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
@@ -189,7 +228,7 @@ fn apply(c: &Connection, u: &User, f: CommandForm) -> Api<String> {
     let next = match (f.op.as_str(), state.as_str()) {
         ("pause", "running" | "queued") => "paused",
         ("resume", "paused" | "requested" | "failed") => "queued",
-        ("cancel", "requested" | "running" | "queued" | "paused") => "canceled",
+        ("cancel", s) if cancelable(s) => "canceled",
         ("discard", "ready") if kind != "align" => "expired",
         _ => return Err(CONFLICT),
     };

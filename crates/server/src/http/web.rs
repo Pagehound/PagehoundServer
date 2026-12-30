@@ -38,6 +38,7 @@ use editions::*;
 pub(super) use uploads::Uploads;
 
 const COOKIE: &str = "__Host-pagehound";
+const SCOPE_COOKIE: &str = "__Host-pagehound-scope";
 const FORBIDDEN: Error = Error(Code::FORBIDDEN);
 const CONFLICT: Error = Error(Code::CONFLICT);
 
@@ -264,6 +265,16 @@ fn cookie(h: &HeaderMap) -> Option<String> {
     named_cookie(h, COOKIE)
 }
 fn named_cookie(h: &HeaderMap, name: &str) -> Option<String> {
+    let v = unique_cookie(h, name)?;
+    let body = if name == COOKIE {
+        v.strip_prefix("t-").unwrap_or(v)
+    } else {
+        v
+    };
+    (body.len() == 72 && body.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+        .then(|| v.to_owned())
+}
+fn unique_cookie<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut cookies = h
         .get_all(header::COOKIE)
         .iter()
@@ -272,15 +283,7 @@ fn named_cookie(h: &HeaderMap, name: &str) -> Option<String> {
         .filter_map(|pair| pair.trim().split_once('='))
         .filter(|(k, _)| *k == name);
     let (_, v) = cookies.next()?;
-    let body = if name == COOKIE {
-        v.strip_prefix("t-").unwrap_or(v)
-    } else {
-        v
-    };
-    (cookies.next().is_none()
-        && body.len() == 72
-        && body.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
-    .then(|| v.to_owned())
+    cookies.next().is_none().then_some(v)
 }
 fn token() -> String {
     format!("{}{}", id(), id())
@@ -496,7 +499,11 @@ fn enc(s: &str) -> String {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Options {
-    scope: String,
+    scope: Option<String>,
+    #[serde(skip)]
+    scopes: Vec<(String, String)>,
+    #[serde(skip)]
+    continuing: bool,
     job: String,
     via: String,
     series: String,
@@ -516,6 +523,14 @@ struct Options {
     view: String,
     notice: String,
     find: String,
+}
+impl Options {
+    fn scope(&self) -> &str {
+        match self.scope.as_deref() {
+            None | Some("all") => "",
+            Some(scope) => scope,
+        }
+    }
 }
 #[derive(Clone)]
 struct Interaction;
@@ -542,21 +557,69 @@ async fn page(
     h: HeaderMap,
     method: Method,
     OriginalUri(uri): OriginalUri,
-    Query(q): Query<Options>,
+    Query(mut q): Query<Options>,
 ) -> Api<Response> {
     let Some(raw) = cookie(&h) else {
         return signin_page(&s, &h, Code::OK, "").await;
     };
     let path = uri.path().to_owned();
+    let navigation = method == Method::GET && navigated(&h);
+    let saved = unique_cookie(&h, SCOPE_COOKIE).map(str::to_owned);
     let result = request(&s, raw, false, move |c, u, key| {
-        view::render(c, u, key, &path, q)
+        let listing = matches!(
+            path.as_str(),
+            "/library" | "/series" | "/genres" | "/collections" | "/authors"
+        ) || path.starts_with("/author/");
+        let remember = listing && navigation && q.scope.is_some();
+        if listing || !q.scope().is_empty() {
+            libraries::scopes(c, u, &mut q, saved.as_deref())?;
+            if !q.scope().is_empty() && !q.scopes.iter().any(|(id, _)| id == q.scope()) {
+                if q.scope().starts_with("library:") {
+                    let body = html! {main.message{
+                        h1{"Library unavailable"}
+                        a href="/library?scope=all"{"Browse all books"}
+                    }};
+                    return Ok((
+                        Code::NOT_FOUND,
+                        document("Library unavailable", body, false),
+                    )
+                        .into_response());
+                }
+                return Err(match q.scope() {
+                    "private" | "shared" => FORBIDDEN,
+                    _ => BAD,
+                });
+            }
+            if listing {
+                libraries::filter(c, q.scope())?;
+            }
+        }
+        let selection = remember.then(|| {
+            if q.scope().is_empty() {
+                "; Max-Age=0".into()
+            } else {
+                libraries::scope_hint(u, q.scope())
+            }
+        });
+        let mut response = view::render(c, u, key, &path, q)?;
+        if let Some(value) = selection
+            && response.status().is_success()
+        {
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                format!("{SCOPE_COOKIE}={value}; Path=/; HttpOnly; Secure; SameSite=Lax")
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        Ok(response)
     })
     .await;
     match result{
         Err(Error(Code::UNAUTHORIZED))=>signin_page(&s,&h,Code::OK,"").await,
         Err(Error(Code::NOT_FOUND))=>Ok((Code::NOT_FOUND,document("Unavailable",html!{main.message{h1{"Book unavailable"}p{"This book has moved or you no longer have access."}a href="/library"{"Back to library"}}},false)).into_response()),
         Ok(mut res)=>{
-            if method == Method::GET && navigated(&h) {
+            if navigation {
                 res.extensions_mut().insert(Interaction);
             }
             Ok(res)

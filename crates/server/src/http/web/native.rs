@@ -10,7 +10,7 @@ mod positions;
 pub(crate) mod profiles;
 pub(super) use catalog::{follow, map_id};
 pub(super) use maps::web_ranges;
-pub(super) use positions::{blocked, resolve, tied, web_cue, web_page};
+pub(super) use positions::{blocked, progress, resolve, tied, web_cue, web_page};
 pub(in crate::http) use positions::{external, hold};
 pub(in crate::http) fn routes() -> Router<App> {
     Router::new()
@@ -235,6 +235,7 @@ fn account_info(c: &Connection, u: &User) -> Api<Value> {
     let mut v = identity(c)?;
     let capable = libraries::capable(c, u)?;
     v["privateLibrariesV1"] = json!(capable);
+    v["progressActionsV1"] = json!(true);
     if capable {
         v["uploadOptions"] = libraries::options(c, u)?;
     }

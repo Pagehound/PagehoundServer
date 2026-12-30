@@ -92,13 +92,16 @@ pub(super) fn tick() {
         e.set_text_content(None)
     }
     if part.to_string() != attr(&reader, "data-spine") {
+        if get("bookmarks").is_some_and(|el| el.has_attribute("open")) {
+            return;
+        }
         set(&f, "data-turn", "");
         let url = format!(
             "/along/{}?at={at}&spine={part}&paragraph={para}",
             attr(&reader, "data-book")
         );
         spawn_local(async move {
-            if navigate(&url, false, false).await.is_err() {
+            if navigate(&url, false, false, false).await.is_err() {
                 clear(&f, "data-turn");
                 away();
                 if let Some(e) = get("gap") {
@@ -116,7 +119,7 @@ pub(super) fn tick() {
         each("[data-voice]", |e| clear(&e, "data-voice"));
         set(&p, "data-voice", "");
         set(&reader, "data-first", &para.to_string());
-        value("#reader input[name=paragraph]", &para.to_string());
+        page_mark(&reader);
         let rect = p.get_bounding_client_rect();
         if rect.top() < 110.
             || rect.bottom()
