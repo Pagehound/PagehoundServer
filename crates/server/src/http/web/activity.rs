@@ -145,7 +145,7 @@ pub(super) fn time_left(seconds: f64) -> String {
 fn waveforms(s: &Status) -> Markup {
     let failed = s.failed.len();
     html! {@if s.total>0{section.waveforms data-live[s.live()]{
-        div data-meter=(format!("waveforms-{}",s.live())){
+        div data-meter=(format!("waveforms-{}-{failed}-{}",s.live(),s.retrying.len())){
             div.row.meter-label{
                 strong.grow{"Audiobook waveforms"}
                 span{@if s.ready==s.total{"All "(s.total)" ready"}@else{(s.ready)" of "(s.total)" ready"}}
@@ -189,7 +189,7 @@ fn wave_task(s: &Status, item: &str, key: &str, analyze: bool) -> Markup {
         }
         @match state{
             Wave::Failed(at)=>{
-                p{"Couldn’t read the audio. Check that its file is available. Pagehound will try again "(retry_time(*at))"."}
+                p{"Couldn’t read the audio. Check that its file is available. Pagehound will queue another try "(retry_time(*at))"."}
                 @if analyze{form method="post" action="/web/waveforms"{(field("csrf",key))(field("item",item))button{"Try again"}}}
             }
             Wave::Waiting if s.resting=>p{"It will start during the analysis hours set in Administration."},
@@ -200,16 +200,23 @@ fn wave_task(s: &Status, item: &str, key: &str, analyze: bool) -> Markup {
 }
 // A drive that goes offline fails many books at once. Give them one entry.
 const LISTED: usize = 3;
-fn failures(s: &Status, key: &str, analyze: bool) -> Markup {
+fn failures(s: &Status, listed: &[Entry], key: &str, analyze: bool) -> Markup {
+    // Books with their own entry below keep their title there.
+    let rest: Vec<_> = s
+        .failed
+        .iter()
+        .filter(|(id, _)| listed.iter().all(|e| &e.item != id))
+        .collect();
+    let all: String = s.failed.iter().map(|(id, _)| id.as_str()).collect();
     html! {section.job.failures{
         div.job-body{
-            h2{(s.failed.len())" books couldn’t be read"}
+            h2 data-meter=(format!("failures-{}",digest(&all))){(s.failed.len())" books couldn’t be read"}
             div.task{
-                p{"Pagehound needs their audio to draw a waveform. Check that the files are available. It will try again within a day."}
+                p{"Pagehound needs their audio to draw a waveform. Check that the files are available. It will queue another try after a day."}
                 @if analyze{form method="post" action="/web/waveforms"{(field("csrf",key))(field("item",""))button{"Try all again"}}}
-                details{summary{"Show books"}
-                    @for (item,title) in &s.failed{a.line href=(format!("/book/{item}")){(title)}}
-                }
+                @if !rest.is_empty(){details{summary{"Show books"}
+                    @for (item,title) in &rest{a.line href=(format!("/book/{item}")){(title)}}
+                }}
             }
         }
     }}
@@ -577,7 +584,8 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
             .unwrap_or(named.len())
     });
     for entry in &mut books {
-        let task = wave_task(&waves, &entry.item, key, access.analyze);
+        // One retry covers them all when they share an entry.
+        let task = wave_task(&waves, &entry.item, key, access.analyze && !many);
         // Lead with the reason that the book is near the top.
         if named.contains(&&entry.item) {
             entry.tasks.insert(0, task);
@@ -593,7 +601,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
             @if waves.total>0{p{"Nothing else is running."}}
             @else{p{"No jobs here yet. Open a book to analyze its editions or convert audio."}}
         }
-        @if many && drawing==0{(failures(&waves,key,access.analyze))}
+        @if many && drawing==0{(failures(&waves,&books,key,access.analyze))}
         @for (i,e) in books.iter().enumerate(){
             @let url=format!("/book/{}",e.item);
             section.job data-live[e.active]{
@@ -603,7 +611,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                     @for task in &e.tasks{(task)}
                 }
             }
-            @if many && i+1==drawing{(failures(&waves,key,access.analyze))}
+            @if many && i+1==drawing{(failures(&waves,&books,key,access.analyze))}
         }
     }})
 }

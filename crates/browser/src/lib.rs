@@ -1233,6 +1233,13 @@ fn replace_panel(old: &Element, text: &str) -> Result<(), JsValue> {
             }
             return Ok(());
         }
+        // The panel itself has focus after a chosen control disappeared.
+        if old.matches(":focus")? {
+            old.replace_with_with_node_1(&el)?;
+            set(&el, "tabindex", "-1");
+            dialogs::focus(&el);
+            return Ok(());
+        }
         if let Some(focused) = old.query_selector(":focus")? {
             let key = control_key(&focused);
             old.replace_with_with_node_1(&el)?;

@@ -8,9 +8,18 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Comman
             ("convert", "discard") => control(c, u, &f),
             ("activity", "") => list(c, u),
             ("activity", "retry-waveforms") => {
-                f.only(&[])?;
-                native::waveforms::retry(c, u, "")?;
-                Ok(manage::changed("Those books are next in line."))
+                f.only(&["item"])?;
+                // One book, or every failed recording when there is no item.
+                let item = f.get("item");
+                if !item.is_empty() {
+                    book(c, &u.id, item)?;
+                }
+                native::waveforms::retry(c, u, item)?;
+                Ok(manage::changed(if item.is_empty() {
+                    "Those books are next in line."
+                } else {
+                    "That book is next in line."
+                }))
             }
             ("activity", "pause" | "resume" | "cancel" | "discard") => control(c, u, &f),
             _ => Err(BAD),
@@ -347,7 +356,12 @@ fn list(c: &Connection, u: &User) -> Reply {
         }
         let mut actions = vec![];
         if access.analyze && !waves.failed.is_empty() {
-            actions.push(json!({"id":"retry-waveforms","label":"Try again","values":{}}));
+            let label = if waves.failed.len() == 1 {
+                "Try again"
+            } else {
+                "Try all again"
+            };
+            actions.push(json!({"id":"retry-waveforms","label":label,"values":{}}));
         }
         sections.insert(
             0,

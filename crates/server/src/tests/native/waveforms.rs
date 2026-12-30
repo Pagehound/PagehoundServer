@@ -228,6 +228,21 @@ async fn activity_lists_each_book_once_with_its_waveform() {
     // Only someone who can start analysis may ask for another try.
     let retry = json!({"area":"activity","action":"retry-waveforms","values":{}});
     call(&p.app, "POST", "/v1/manage", &p.reader, retry.clone(), 403).await;
+    // An item retries that book alone, and only one that this account can open.
+    let one =
+        |item: &str| json!({"area":"activity","action":"retry-waveforms","values":{"item":item}});
+    call(&p.app, "POST", "/v1/manage", &p.token, one("nothing"), 404).await;
+    call(&p.app, "POST", "/v1/manage", &p.token, one("busy"), 200).await;
+    let v = get(&p.app, "/v1/activity", &p.token, 200).await;
+    assert_eq!(v["waveforms"]["failed"][0]["item"], "broken");
+    call(&p.app, "POST", "/v1/manage", &p.token, one("broken"), 200).await;
+    let v = get(&p.app, "/v1/activity", &p.token, 200).await;
+    assert_eq!(v["waveforms"]["retrying"], json!(["broken"]));
+    c.execute(
+        "UPDATE native_waveforms SET tried=? WHERE item='broken'",
+        [storage::now()],
+    )
+    .unwrap();
     let csrf = page.split_once("data-csrf=\"").unwrap().1;
     let csrf = csrf.split_once('"').unwrap().0;
     let form = format!("csrf={csrf}&item=broken");
@@ -346,9 +361,37 @@ async fn many_failures_share_one_entry_and_one_retry() {
         )
         .unwrap();
     }
+    c.execute(
+        "INSERT INTO work(id,owner,item,kind,state,bitrate,channels,updated)
+         SELECT 'copy',id,'n2','m4b','ready',0,2,1 FROM users WHERE username='manager'",
+        [],
+    )
+    .unwrap();
     let cookie = p.open_browser().await;
     let page = p.browser("/activity", &cookie, "", 200).await.1;
     assert!(activity(&page).contains("5 books couldn’t be read"));
+    // The one with a job has its own entry, and is not named twice.
+    assert_eq!(activity(&page).matches(">n2</a>").count(), 1);
+    assert_eq!(activity(&page).matches(">n3</a>").count(), 1);
+    // A refresh compares these keys. They must change with the failures.
+    let keys = |page: &str| -> Vec<String> {
+        let parts = page.split("data-meter=\"").skip(1);
+        parts
+            .map(|s| s.split_once('"').unwrap().0.to_owned())
+            .filter(|k| k.starts_with("waveforms") || k.starts_with("failures"))
+            .collect()
+    };
+    let before = keys(&page);
+    recordings(&p, &[("n6", "n6", 60.)]);
+    c.execute(
+        "INSERT INTO native_waveforms(item,generation,tried) VALUES('n6','x',?)",
+        [storage::now()],
+    )
+    .unwrap();
+    let page = p.browser("/activity", &cookie, "", 200).await.1;
+    let after = keys(&page);
+    assert_eq!((before.len(), after.len()), (2, 2));
+    assert!(before[0] != after[0] && before[1] != after[1]);
     assert_eq!(page.matches("action=\"/web/waveforms\"").count(), 1);
     let csrf = page.split_once("data-csrf=\"").unwrap().1;
     let csrf = csrf.split_once('"').unwrap().0;
@@ -361,10 +404,10 @@ async fn many_failures_share_one_entry_and_one_retry() {
     .await;
     let v = get(&p.app, "/v1/activity", &p.token, 200).await;
     assert_eq!(v["waveforms"]["failed"], json!([]));
-    assert_eq!(v["waveforms"]["waiting"], 6);
+    assert_eq!(v["waveforms"]["waiting"], 7);
     // Asking for all of them again must not flood the page either.
     let page = p.browser("/activity", &cookie, "", 200).await.1;
-    assert!(!activity(&page).contains("<section class=\"job\""));
+    assert_eq!(activity(&page).matches("<section class=\"job\"").count(), 1);
 }
 
 #[tokio::test]

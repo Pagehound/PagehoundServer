@@ -59,8 +59,8 @@ pub(super) fn index_next(c: &Connection) -> Result<bool> {
             if levels.is_some() {
                 // Short clips mostly measure how long the decoder takes to start.
                 c.execute(
-                    "UPDATE waveform_pass SET speed=CASE WHEN speed=0 THEN ?1
-                     WHEN ?2<600 THEN speed ELSE speed*0.7+?1*0.3 END",
+                    "UPDATE waveform_pass SET speed=CASE WHEN ?2<600 THEN speed
+                     WHEN speed=0 THEN ?1 ELSE speed*0.7+?1*0.3 END",
                     [
                         b.duration() / since.elapsed().as_secs_f64().max(0.001),
                         b.duration(),
