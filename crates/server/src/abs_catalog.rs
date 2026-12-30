@@ -154,10 +154,11 @@ impl Store {
         // that will publish the records, after reading all images.
         let tx = dest.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("http/catalog.sql"))?;
-        let lib: String =
-            tx.query_row("SELECT id FROM libraries WHERE name=? AND id NOT IN (SELECT library FROM private_libraries)", [library], |r| {
-                r.get(0)
-            })?;
+        let lib: String = tx.query_row(
+            "SELECT id FROM libraries WHERE name=? AND id IN (SELECT id FROM mounted_libraries)",
+            [library],
+            |r| r.get(0),
+        )?;
         for (name, bio, image, asin) in profiles {
             let photo = image.as_ref().and_then(|p| pictures.get(p));
             tx.execute(
@@ -169,6 +170,7 @@ impl Store {
         }
         for (original, rel, size, data, cover, external) in prepared {
             let key:String=tx.query_row("SELECT id FROM items WHERE library=? AND active=1 AND json_array_length(tracks)=1
+                AND digest NOT LIKE 'copy:%' AND id NOT IN (SELECT item FROM pinned_media)
                 AND json_extract(tracks,'$[0].rel')=? AND json_extract(tracks,'$[0].bytes')=?",
                 params![lib,rel.to_str(),size],|r|r.get(0)).context("item does not match the scanned path and size")?;
             matched+=tx.execute("INSERT INTO metadata VALUES(?1,?2,?2,1,?3,'Audiobookshelf',?4,?4) ON CONFLICT(item) DO NOTHING",params![key,data.to_string(),now(),cover])?;

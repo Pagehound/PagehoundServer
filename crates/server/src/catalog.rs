@@ -20,6 +20,10 @@ use std::{
 };
 use walkdir::WalkDir;
 
+#[cfg(test)]
+mod moves;
+mod pins;
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Track {
     pub rel: String,
@@ -84,9 +88,11 @@ impl Book {
         })
     }
 }
-pub const SELECT: &str = "SELECT i.id,i.library,i.title,i.author,i.kind,i.tracks,i.added,l.root,'{}' FROM items i JOIN libraries l ON l.id=i.library JOIN grants g ON g.library=i.library WHERE i.active=1 AND g.user=?1";
+pub const SELECT: &str = "SELECT i.id,i.library,i.title,i.author,i.kind,i.tracks,i.added,
+    coalesce((SELECT root FROM pinned_media WHERE item=i.id),l.root),'{}'
+    FROM items i JOIN libraries l ON l.id=i.library JOIN grants g ON g.library=i.library WHERE i.active=1 AND g.user=?1";
 
-fn stamp(m: &Metadata) -> String {
+pub(crate) fn stamp(m: &Metadata) -> String {
     format!(
         "{}:{}:{}:{}:{}:{}:{}",
         m.dev(),
@@ -188,6 +194,8 @@ impl Track {
         Ok(format!("{:x}", hash.finalize()))
     }
     pub fn file(&self, root: &str) -> Result<File> {
+        // A library marker must never resolve relative to the server process.
+        ensure!(Path::new(root).is_absolute(), "missing media root");
         let f = open(Path::new(root), &self.rel)?;
         if self.stamp.starts_with("sealed:") {
             f.lock_shared()?;
@@ -366,7 +374,7 @@ fn inspect_file(
     Ok(t)
 }
 
-fn track_digest(f: &mut impl Read, len: u64) -> Result<String> {
+pub(crate) fn track_digest(f: &mut impl Read, len: u64) -> Result<String> {
     track_hashes(f, len, None)
 }
 fn track_hashes(f: &mut impl Read, len: u64, mut exact: Option<&mut Sha256>) -> Result<String> {
@@ -510,7 +518,7 @@ impl Store {
         lock.try_lock().context("scan already in progress")?;
         let mut c = self.connect()?;
         let libraries = c
-            .prepare("SELECT id,root FROM shared_libraries")?
+            .prepare("SELECT id,root FROM mounted_libraries")?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut report = Report::default();
@@ -533,9 +541,28 @@ impl Store {
                 );
             }
         }
+        if !preview {
+            pins::refresh(&mut c)?;
+        }
         Ok(report)
     }
 }
+
+pub(crate) fn scan_entry(entry: &walkdir::DirEntry) -> bool {
+    if entry.file_type().is_dir()
+        && entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".pagehound-delete-")
+    {
+        eprintln!(
+            "Skipped a Pagehound deletion folder. Check for unfinished cleanup before removing it."
+        );
+        return false;
+    }
+    true
+}
+
 fn scan_root(
     c: &mut Connection,
     lib: &str,
@@ -551,7 +578,8 @@ fn scan_root(
     let mut absent = HashMap::<String, Vec<(usize, HashSet<String>)>>::new();
     {
         let mut q =
-            c.prepare("SELECT id,digest,tracks,active FROM items WHERE library=? AND active<>0 AND digest NOT LIKE 'copy:%'")?;
+            c.prepare("SELECT id,digest,tracks,active FROM items WHERE library=? AND active<>0 AND digest NOT LIKE 'copy:%'
+                AND id NOT IN (SELECT item FROM pinned_media)")?;
         for result in q.query_map([lib], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -588,6 +616,8 @@ fn scan_root(
     for entry in WalkDir::new(root)
         .follow_links(false)
         .follow_root_links(false)
+        .into_iter()
+        .filter_entry(scan_entry)
     {
         let entry = entry.context("directory read failed")?;
         if !entry.file_type().is_file() {
@@ -687,19 +717,33 @@ fn scan_root(
         return Ok(());
     }
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Registration can change during the filesystem walk. The same path
+    // re-added under a new library ID must start with its own fresh scan.
+    if !tx
+        .prepare("SELECT 1 FROM mounted_libraries WHERE id=? AND root=?")?
+        .exists(params![lib, root.to_str().context("expected UTF-8 root")?])?
+    {
+        return Ok(());
+    }
     for (digest, title, author, kind, tracks) in found {
-        // Check again inside the writer transaction. A managed copy may have
-        // taken over an unavailable mount while the scan was reading tags.
-        if tx.prepare_cached("SELECT 1 FROM items WHERE library=?1 AND active IN (1,2) AND
-            (digest='copy:upload:'||?2 OR (json_array_length(?3)=1 AND digest='copy:'||json_extract(?3,'$[0].digest')))")?
-            .exists(params![lib,digest,tracks])? {
+        // A move or upload can have claimed the same recording during the
+        // walk. A local duplicate must never take over a pinned source.
+        if tx
+            .prepare_cached(
+                "SELECT 1 FROM items WHERE library=?1 AND active IN (1,2) AND
+            ((digest=?2 AND id IN (SELECT item FROM pinned_media)) OR digest='copy:upload:'||?2
+            OR (json_array_length(?3)=1 AND digest='copy:'||json_extract(?3,'$[0].digest')))",
+            )?
+            .exists(params![lib, digest, tracks])?
+        {
             existing.remove(&digest);
             continue;
         }
         if let Some(prev) = existing.remove(&digest) {
             tx.execute(
-                "UPDATE items SET tracks=?,title=?,author=?,active=1 WHERE id=? AND (active<>1 OR tracks<>?)",
-                params![tracks, title, author, prev, tracks],
+                "UPDATE items SET tracks=?1,title=?2,author=?3,active=1 WHERE id=?4 AND library=?5 AND digest=?6
+                 AND active<>0 AND (active<>1 OR tracks<>?1) AND id NOT IN (SELECT item FROM pinned_media)",
+                params![tracks, title, author, prev, lib, digest],
             )?;
         } else {
             tx.execute(
@@ -714,8 +758,9 @@ fn scan_root(
         let replaced = paths[&retired].iter().any(|p| observed.contains(p));
         let active = if replaced { 0 } else { 2 };
         if tx.execute(
-            "UPDATE items SET active=? WHERE id=? AND digest NOT LIKE 'copy:%'",
-            params![active, retired],
+            "UPDATE items SET active=? WHERE id=? AND library=? AND active<>0 AND digest NOT LIKE 'copy:%'
+             AND id NOT IN (SELECT item FROM pinned_media)",
+            params![active, retired, lib],
         )? == 0
         {
             continue;

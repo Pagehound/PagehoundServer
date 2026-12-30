@@ -1,3 +1,4 @@
+pub(crate) mod originals;
 pub(crate) mod uploads;
 use age::secrecy::SecretString;
 use anyhow::{Context, Result, ensure};
@@ -25,32 +26,49 @@ pub fn id() -> String {
 
 #[derive(Clone)]
 pub struct Store(pub PathBuf);
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 const CORE: &str = include_str!("schema.sql");
 
+// Each block also runs on its own during initial creation. On upgrade the
+// writer transaction covers the version recheck and all outstanding blocks.
+fn migration(block: &str) -> &str {
+    block
+        .split_once("BEGIN IMMEDIATE;")
+        .expect("migration transaction")
+        .1
+        .trim_end()
+        .strip_suffix("COMMIT;")
+        .expect("migration commit")
+}
+
 fn upgrade(c: &Connection) -> Result<()> {
-    if c.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? != 4 {
+    let version = |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
+    if !matches!(version(c)?, 4 | 5) {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
-    if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? == 4 {
+    let current = version(&tx)?;
+    if matches!(current, 4 | 5) {
         ensure!(
             !tx.prepare(
-                "SELECT 1 FROM libraries WHERE name LIKE '@pagehound/%' OR root LIKE 'private:%'"
+                "SELECT 1 FROM libraries WHERE root LIKE 'uploads:%' OR root LIKE 'retired:%'"
             )?
             .exists([])?,
-            "reserved private library namespace in use"
+            "reserved shared library namespace in use"
         );
-        let (_, migration) = CORE.split_once("-- Version 5.").expect("v5 migration");
-        let (_, migration) = migration
-            .split_once("BEGIN IMMEDIATE;")
-            .expect("v5 transaction");
-        tx.execute_batch(
-            migration
-                .trim_end()
-                .strip_suffix("COMMIT;")
-                .expect("transaction"),
-        )?;
+        let (previous, v6) = CORE.split_once("-- Version 6.").expect("v6 migration");
+        if current == 4 {
+            ensure!(
+                !tx.prepare(
+                    "SELECT 1 FROM libraries WHERE name LIKE '@pagehound/%' OR root LIKE 'private:%'"
+                )?
+                .exists([])?,
+                "reserved private library namespace in use"
+            );
+            let (_, v5) = previous.split_once("-- Version 5.").expect("v5 migration");
+            tx.execute_batch(migration(v5))?;
+        }
+        tx.execute_batch(migration(v6))?;
         ensure!(
             !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
             "invalid migrated references"
@@ -59,6 +77,12 @@ fn upgrade(c: &Connection) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+
+fn discard_cleanup(c: &Connection) -> Result<()> {
+    c.execute_batch("DELETE FROM original_deletions; DELETE FROM edition_trash;")?;
+    Ok(())
+}
+
 impl Store {
     pub fn new(path: &Path, create: bool) -> Result<Self> {
         if create && !path.exists() {
@@ -103,6 +127,8 @@ impl Store {
             c.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? == SCHEMA_VERSION,
             "unsupported backup"
         );
+        // Even an archive made by another installer cannot schedule deletes.
+        discard_cleanup(&c)?;
         ensure!(
             c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? == "ok",
             "database integrity check failed"
@@ -160,12 +186,19 @@ impl Store {
         let mut c = self.connect()?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         {
-            let mut q = tx.prepare("SELECT root FROM shared_libraries")?;
-            for existing in q.query_map([], |r| r.get::<_, String>(0))? {
-                let other = PathBuf::from(existing?);
+            let mut q = tx.prepare(
+                "SELECT root,'library folders must not overlap' FROM mounted_libraries
+                 UNION SELECT root,'folder reserved by moved books' FROM pinned_media JOIN items ON id=item WHERE active<>0
+                 UNION SELECT root,'folder reserved for pending file deletion' FROM original_deletions",
+            )?;
+            for existing in
+                q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            {
+                let (path, reason) = existing?;
+                let other = PathBuf::from(path);
                 ensure!(
                     !root.starts_with(&other) && !other.starts_with(&root),
-                    "library folders must not overlap"
+                    "{reason}"
                 );
             }
         }
@@ -203,7 +236,7 @@ impl Store {
         for library in libraries {
             ensure!(
                 tx.execute(
-                    "INSERT INTO grants SELECT ?,id FROM libraries WHERE name=? AND id NOT IN (SELECT library FROM private_libraries)",
+                    "INSERT INTO grants SELECT ?,id FROM libraries WHERE name=? AND id IN (SELECT id FROM shared_libraries)",
                     params![user, library]
                 )? == 1,
                 "unknown library"
@@ -348,17 +381,21 @@ impl Store {
         }
         Ok(pending)
     }
-    pub fn backup(&self, dest: &Path, pass: String) -> Result<()> {
-        ensure!(pass.len() >= 12, "use a passphrase of at least 12 bytes");
+    fn snapshot(&self) -> Result<NamedTempFile> {
         let src = self.connect()?;
         let temp = NamedTempFile::new_in(&self.0)?;
-        {
-            let mut out = Connection::open(temp.path())?;
-            let _pin = uploads::pin(self)?;
-            Backup::new(&src, &mut out)?.run_to_completion(128, Duration::from_millis(10), None)?;
-            self.pack_editions(&out)?;
-            uploads::pack(self, &out)?;
-        }
+        let mut out = Connection::open(temp.path())?;
+        let _pin = uploads::pin(self)?;
+        Backup::new(&src, &mut out)?.run_to_completion(128, Duration::from_millis(10), None)?;
+        discard_cleanup(&out)?;
+        self.pack_editions(&out)?;
+        uploads::pack(self, &out)?;
+        Ok(temp)
+    }
+
+    pub fn backup(&self, dest: &Path, pass: String) -> Result<()> {
+        ensure!(pass.len() >= 12, "use a passphrase of at least 12 bytes");
+        let temp = self.snapshot()?;
         let dir = dest
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -392,4 +429,92 @@ pub fn hash_password(pass: &str) -> Result<String> {
         .hash_password(pass.as_bytes(), &SaltString::generate(&mut OsRng))
         .map(|h| h.to_string())
         .map_err(|_| anyhow::anyhow!("password hashing failed"))
+}
+
+#[cfg(test)]
+mod migrations {
+    use super::*;
+
+    const RECORDS: &str = "
+        INSERT INTO libraries VALUES('s','Household','/unmounted');
+        INSERT INTO users(id,username,hash,download) VALUES('u','reader','synthetic',0);
+        INSERT INTO grants VALUES('u','s');
+        INSERT INTO items VALUES('i','s','d',1,0,'Tree','Writer','epub','[]');
+        INSERT INTO places(user,item,seconds,revision,started,updated) VALUES('u','i',3,4,0,0);";
+
+    #[test]
+    fn both_legacy_versions_upgrade_atomically_live_and_on_restore() -> Result<()> {
+        for marker in ["-- Version 5.", "-- Version 6."] {
+            let dir = tempfile::tempdir()?;
+            let store = Store::new(&dir.path().join("state"), true)?;
+            let stage = NamedTempFile::new_in(&store.0)?;
+            let c = Connection::open(stage.path())?;
+            c.execute_batch(CORE.split_once(marker).unwrap().0)?;
+            c.execute_batch(RECORDS)?;
+            let old = c.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?;
+            if old == 5 {
+                c.execute("UPDATE library_policy SET enabled=1", [])?;
+            }
+            // A failure late in v6 also rolls back the preceding v5 migration.
+            c.execute("CREATE TABLE edition_trash(x)", [])?;
+            assert!(upgrade(&c).is_err());
+            assert_eq!(
+                c.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+                old
+            );
+            assert_eq!(c.table_exists(None, "private_libraries")?, old == 5);
+            assert!(!c.table_exists(None, "pinned_media")?);
+            c.execute("DROP TABLE edition_trash", [])?;
+            drop(c);
+            store.install(stage)?;
+            let db = store.connect()?;
+            assert!(
+                db.prepare("SELECT 1 FROM mounted_libraries WHERE id='s'")?
+                    .exists([])?
+            );
+            assert_eq!(
+                db.prepare("SELECT 1 FROM private_libraries WHERE owner='u'")?
+                    .exists([])?,
+                old == 5
+            );
+            assert!(
+                db.prepare(
+                    "SELECT 1 FROM places p JOIN library_access g ON g.user=p.user
+                WHERE p.item='i' AND p.revision=4 AND g.library='s'"
+                )?
+                .exists([])?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn neither_backup_nor_install_inherits_cleanup_work() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(&dir.path().join("state"), true)?;
+        store.init()?;
+        let c = store.connect()?;
+        c.execute_batch(RECORDS)?;
+        const PENDING: &str = "
+            INSERT INTO original_deletions VALUES('intent','i','/unmounted','{}','1:2','batch');
+            INSERT INTO edition_trash VALUES('old.epub');";
+        let pending = |db: &Connection| {
+            db.query_row(
+                "SELECT (SELECT count(*) FROM original_deletions)+(SELECT count(*) FROM edition_trash)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        c.execute_batch(PENDING)?;
+        let archive = store.snapshot()?;
+        assert_eq!(pending(&c)?, 2);
+        let copy = Connection::open(archive.path())?;
+        assert_eq!(pending(&copy)?, 0);
+        copy.execute_batch(PENDING)?;
+        drop(copy);
+        let other = Store::new(&dir.path().join("other"), true)?;
+        other.install(archive)?;
+        assert_eq!(pending(&other.connect()?)?, 0);
+        Ok(())
+    }
 }

@@ -1,6 +1,6 @@
 # Running Pagehound
 
-Pagehound runs with a local SQLite database and read-only media folders. It needs no upstream library services. To build and run it with Docker Compose, follow the [quick start](../README.md#run-it-with-docker-compose). This build uses schema version 5. It upgrades version 4 state and backups automatically. Back up before the first start. Versions 1 through 3 are unsupported.
+Pagehound runs with a local SQLite database and optional media folders. It needs no upstream library services. To build and run it with Docker Compose, follow the [quick start](../README.md#run-it-with-docker-compose). This build uses schema version 6. It upgrades version 4 and 5 databases and backups automatically. Older releases cannot open an upgraded database. Back up before the first start. Versions 1 through 3 are unsupported.
 
 ## Build and initialize on Linux
 
@@ -63,6 +63,17 @@ Sign in at `/` with your existing account. On a new installation, promote an ena
 - **Convert audio.** Managers with downloads enabled can choose **More options → Convert audio**. Keep an M4B copy under Editions or export a chaptered recording to MP3 or Opus files in a ZIP. The default, **Match source**, targets the recording’s average audio bitrate, weighted by track length. If a track has no bitrate metadata, Pagehound estimates it from file size and duration. MP3 uses the nearest supported rate. Other formats limit the rate to what the encoder supports. Conversions re-encode the audio, so file size and quality can change. Choose a fixed rate under **Audio settings** or set a server default under **Administration → Conversion**. Existing fixed defaults stay in effect. Resuming an audio conversion restarts the encoder. Originals stay in place.
 - **Add an EPUB.** Under **Administration → Conversion**, choose **Convert a DRM-free ebook to EPUB**. Preview a reflowable MOBI or AZW3 file from a mounted library, then accept the new edition or discard it. A preview expires after an hour. Accepted copies live under the private state directory.
 - **Choose a theme.** Use **Account → Appearance** for Paper & Ink or an installed theme. Choose Light, Dark, System, Day & Night or High contrast. Day & Night estimates sunrise and sunset from the browser time zone without requesting location. Unknown zones use 6 am and 6 pm local time. The same account choices apply on the web and in compatible Pagehound apps. An open web page checks for changes when you return to it and every 30 seconds while visible. It leaves an open theme picker alone. The server sends the saved colors on the first paint. Day & Night remembers only light or dark in a secure session cookie. Before the first estimate, it follows the system. Administrators control installation for managers and readers under **Permissions**. Administrators install themes under **Administration → Themes**. Other users with installation permission use **Server tools → Install a theme**. Installers can search Open VSX or upload a permitted VSIX or JSON color theme. Pagehound imports colors only and never runs extension code.
+
+### Managing shared libraries
+
+Open **Administration → Libraries → Add library**. Enter a name and select the members. New libraries accept uploads and books moved from another library. To scan a new folder, register it with `library-add` instead. Adjust membership under **Administration → Users**.
+
+The trash icon opens a review before deletion. For libraries with books, choose one of the following actions.
+
+- **Move to another library** keeps book IDs, saved places and files. The destination’s members get access. Resolve duplicate editions first. Keep the old folder mounted. Pagehound checks moved files there and reserves the folder, but stops discovering new files in it.
+- **Remove from Pagehound** retires the editions. Uploaded files enter the normal cleanup queue with a 24-hour recovery period. Pagehound keeps mounted originals unless you turn on **Delete original files** and confirm the file count. The switch requires every scanned file to be available, writable and safe to remove. Read-only mounts keep their original files. Other files and folders stay in place.
+
+Both actions remove the old library's grants, shared collections and library-specific author profiles. Pending file deletions appear under **Libraries**. Retry after the files become available. To cancel pending original deletions, choose **Keep originals**. If a file has already moved into staging, use the listed staging path to recover it. Files already deleted cannot be recovered here. Restoring a backup discards pending deletions. Back up mounted media separately.
 
 ### Private and shared libraries
 

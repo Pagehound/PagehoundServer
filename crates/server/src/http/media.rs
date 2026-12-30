@@ -546,11 +546,8 @@ fn embedded(b: &Book) -> Result<Vec<u8>> {
     };
     Ok(data)
 }
-fn sidecar(b: &Book) -> Result<Vec<u8>> {
-    let (folder, name) = b.tracks[0]
-        .rel
-        .rsplit_once('/')
-        .context("no media folder")?;
+pub(super) fn sidecar(root: &str, rel: &str) -> Result<Vec<u8>> {
+    let (folder, name) = rel.rsplit_once('/').context("no media folder")?;
     let stem = name.rsplit_once('.').map_or(name, |(base, _)| base);
     for name in [
         &format!("{stem}.jpg"),
@@ -562,7 +559,7 @@ fn sidecar(b: &Book) -> Result<Vec<u8>> {
         "folder.jpg",
     ] {
         if let Ok(file) =
-            crate::catalog::open(std::path::Path::new(&b.root), &format!("{folder}/{name}"))
+            crate::catalog::open(std::path::Path::new(root), &format!("{folder}/{name}"))
         {
             let mut bytes = vec![];
             file.take(MAX_ART as u64 + 1).read_to_end(&mut bytes)?;
@@ -571,10 +568,34 @@ fn sidecar(b: &Book) -> Result<Vec<u8>> {
     }
     anyhow::bail!("no sidecar")
 }
-pub(super) fn artwork(b: &Book) -> Result<Vec<u8>> {
-    embedded(b)
-        .and_then(thumbnail)
-        .or_else(|_| sidecar(b).and_then(thumbnail))
+// A moved book can keep its cover, but no longer discovers new files
+// beside its tracks. The same rule applies to exported audio.
+pub(super) enum ArtSource {
+    Mounted,
+    Fixed(Option<Vec<u8>>),
+}
+impl ArtSource {
+    pub(super) fn read(c: &Connection, id: &str) -> rusqlite::Result<Self> {
+        c.query_row(
+            "SELECT p.cover FROM items i
+            LEFT JOIN pinned_media p ON p.item=i.id
+            WHERE i.id=? AND (p.item IS NOT NULL
+             OR EXISTS(SELECT 1 FROM uploaded_books WHERE item=i.id)
+             OR EXISTS(SELECT 1 FROM reading_copies WHERE item=i.id))",
+            [id],
+            |r| Ok(Self::Fixed(r.get(0)?)),
+        )
+        .optional()
+        .map(|v| v.unwrap_or(Self::Mounted))
+    }
+    pub(super) fn artwork(self, b: &Book) -> Result<Vec<u8>> {
+        embedded(b).and_then(thumbnail).or_else(|_| match self {
+            Self::Mounted => {
+                sidecar(&b.root, &b.tracks.first().context("no tracks")?.rel).and_then(thumbnail)
+            }
+            Self::Fixed(cover) => cover.context("no cover"),
+        })
+    }
 }
 pub(crate) fn thumbnail(data: Vec<u8>) -> Result<Vec<u8>> {
     ensure!(data.len() <= MAX_ART, "large cover");
@@ -610,6 +631,7 @@ pub(super) struct CoverRequest {
     book: Book,
     guard: CoverGuard,
     override_image: Option<Vec<u8>>,
+    art: ArtSource,
 }
 struct CoverGuard {
     user: String,
@@ -688,6 +710,7 @@ pub(super) fn original_cover_request(c: &Connection, u: &User, item: &str) -> Ap
         book,
         guard,
         override_image: None,
+        art: ArtSource::read(c, item)?,
     })
 }
 pub(super) fn cover_request(c: &Connection, u: &User, item: &str) -> Api<CoverRequest> {
@@ -702,7 +725,7 @@ pub(super) fn cover_request(c: &Connection, u: &User, item: &str) -> Api<CoverRe
     Ok(request)
 }
 
-async fn original_cover(s: &App, b: Book, guard: &CoverGuard) -> Api<Vec<u8>> {
+async fn original_cover(s: &App, b: Book, guard: &CoverGuard, art: ArtSource) -> Api<Vec<u8>> {
     let key = guard.key();
     let cached = s
         .covers
@@ -715,16 +738,9 @@ async fn original_cover(s: &App, b: Book, guard: &CoverGuard) -> Api<Vec<u8>> {
         return Ok(hit);
     }
     let gate = s.artwork.clone().acquire_owned().await.map_err(|_| BUSY)?;
-    let managed = guard.version.audience != 0;
     let data = tokio::task::spawn_blocking(move || {
         let _gate = gate;
-        // A managed file may share its storage directory with unrelated
-        // editions. Only mounts have per-book sidecars.
-        if managed {
-            embedded(&b).and_then(thumbnail)
-        } else {
-            artwork(&b)
-        }
+        art.artwork(&b)
     })
     .await
     .map_err(|_| MISSING)?
@@ -742,10 +758,11 @@ pub(super) async fn render_cover(s: &App, request: CoverRequest) -> Api<Response
         book,
         guard,
         override_image,
+        art,
     } = request;
     let data = match override_image {
         Some(bytes) => bytes,
-        None => original_cover(s, book, &guard).await?,
+        None => original_cover(s, book, &guard, art).await?,
     };
     if data.is_empty() {
         return Err(MISSING);

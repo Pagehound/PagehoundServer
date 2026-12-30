@@ -44,7 +44,7 @@ struct Library {
 fn libraries(c: &Connection, u: &User, library: &str) -> Api<Vec<Library>> {
     can(c, u)?;
     let mut st = c.prepare(
-        "SELECT l.id,l.name,l.root FROM libraries l JOIN grants g ON g.library=l.id
+        "SELECT l.id,l.name,l.root FROM mounted_libraries l JOIN grants g ON g.library=l.id
         WHERE g.user=?1 AND (?2='' OR l.id=?2) ORDER BY l.id",
     )?;
     let mut copies = c.prepare("SELECT source FROM reading_copies WHERE library=?")?;
@@ -141,6 +141,7 @@ async fn search(s: App, h: HeaderMap, f: manage::Command) -> Reply {
         // Keep a completed preview findable after an interrupted request.
         let mut st = c.prepare(
             "SELECT p.id,p.title FROM ebook_preview p
+            JOIN mounted_libraries l ON l.id=p.library
             JOIN grants g ON g.library=p.library AND g.user=p.user
             WHERE p.user=? AND p.expires>? ORDER BY p.expires DESC LIMIT 50",
         )?;
@@ -236,6 +237,7 @@ fn current(c: &Connection, u: &User, id: &str) -> Api<Book> {
     match preview(c,u,id) {
         Err(Error(Code::NOT_FOUND)) if c.prepare(
             "SELECT 1 FROM ebook_preview p JOIN grants g ON g.user=p.user AND g.library=p.library
+             JOIN mounted_libraries l ON l.id=p.library
              WHERE p.user=? AND p.id=? AND p.expires<=?"
         )?.exists(params![u.id,id,now()])?=>Err(Error(Code::GONE)),
         other=>other

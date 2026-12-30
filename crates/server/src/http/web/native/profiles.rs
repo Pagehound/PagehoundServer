@@ -23,7 +23,8 @@ fn profile(package: &mut media::Package) -> Result<String> {
 
 pub(crate) fn index_next(c: &Connection) -> Result<bool> {
     let b=c.query_row("SELECT i.id,i.library,i.title,i.author,i.kind,i.tracks,i.added,
-        coalesce((SELECT root FROM reading_copies WHERE item=i.id),(SELECT root FROM uploaded_books WHERE item=i.id),l.root),'{}'
+        coalesce((SELECT root FROM reading_copies WHERE item=i.id),(SELECT root FROM uploaded_books WHERE item=i.id),
+            (SELECT root FROM pinned_media WHERE item=i.id),l.root),'{}'
         FROM items i JOIN libraries l ON i.library=l.id WHERE i.active=1 AND i.kind='epub'
         AND (NOT EXISTS(SELECT 1 FROM native_text WHERE item=i.id)
             OR EXISTS(SELECT 1 FROM native_profile_retry WHERE item=i.id)) LIMIT 1",[],Book::from_row).optional()?;

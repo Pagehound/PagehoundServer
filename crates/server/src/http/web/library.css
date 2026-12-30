@@ -807,3 +807,31 @@ dialog.sheet:has(.member){width:min(36rem,94vw)}
   .book-upload h1{font-size:clamp(1.4rem,12vw,2.25rem)}
   #upload-match .edition{flex-wrap:wrap}
 }
+
+/* Shared libraries */
+.library-title summary.primary{gap:.45rem}
+.library-entry{flex-wrap:nowrap;gap:1rem}
+.library-entry>.grow{min-width:0}
+.library-entry>svg{color:var(--link);flex:none}
+.library-entry form{margin:0}
+.library-entry .bin{display:inline-grid;place-items:center;width:2.8rem;height:2.8rem;padding:0;background:transparent;border:0;border-radius:50%;color:var(--hint)}
+.library-entry .bin:hover{color:var(--error);background:var(--soft)}
+.member-form .lib-choice input[type=radio]{margin:0 .45rem 0 0;min-height:0;width:1.2rem;height:1.2rem;accent-color:var(--action)}
+.member-form .lib-choice label:has(input[type=radio]){min-height:2.9rem}
+.member-form .lib-choice input{flex:none}
+.library-review{max-width:38rem;margin:clamp(2rem,7vh,5rem) auto}
+.library-review .line{justify-content:space-between;gap:1rem}
+.library-review .actions{margin-top:1.8rem;gap:1.4rem}
+.library-review .danger{color:var(--paper);background:var(--error)}
+.library-review .danger:hover{text-decoration:underline;text-underline-offset:.2em}
+.original-switch{flex-wrap:nowrap;cursor:pointer}
+.original-switch input[type=checkbox]{appearance:none;width:3rem;height:1.8rem;padding:.18rem;border-radius:2rem;display:flex;border:2px solid currentColor;background:transparent;margin:0;color:var(--hint);cursor:pointer;flex:none}
+.original-switch input:before{content:"";background:currentColor;height:100%;aspect-ratio:1;border-radius:50%}
+.original-switch input:checked{color:var(--error);justify-content:flex-end}
+.original-switch input:disabled{opacity:.55;cursor:not-allowed}
+.library-review .with-files,.library-review form:has([name=originals]:checked) .normal{display:none}
+.library-review form:has([name=originals]:checked) .with-files{display:inline}
+@media(forced-colors:active){.original-switch input[type=checkbox]{appearance:auto}}
+.original-switch:has(:disabled){cursor:default}
+.library-review .back{margin-top:1.5rem}
+@media(max-width:830px){.library-title{margin-top:1rem}}

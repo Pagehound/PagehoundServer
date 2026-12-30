@@ -29,6 +29,8 @@ pub(super) fn length(sec: f64) -> String {
 }
 // Shared with Pagehound Mobile's Android drawables and iOS template icons.
 pub(super) enum Icon {
+    Add,
+    Trash,
     Home,
     Library,
     Volume,
@@ -53,6 +55,10 @@ impl Icon {
             _ => ("0 0 24 24", "1.8"),
         };
         let d = match self {
+            Self::Add => "M4 12H20 M12 4V20",
+            Self::Trash => {
+                "M3 6H21 M9 6V3H15V6 M5.5 6L6.5 19Q6.7 21 8.5 21H15.5Q17.3 21 17.5 19L18.5 6 M10 10V17 M14 10V17"
+            }
             Self::Home => "M2 11L12 2L22 11 M5 9V21H10V15H14V21H19V9",
             Self::Library => "M3 4h4v16h-4z M7 6h4v14h-4z M13 5l4 -1 4 15 -4 1z",
             Self::Volume => {

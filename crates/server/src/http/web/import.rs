@@ -29,7 +29,9 @@ fn source(path: &str) -> bool {
             .is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(), "azw3" | "mobi"))
 }
 fn preview(c: &Connection, u: &User, id: &str) -> Api<Book> {
-    c.query_row("SELECT p.id,p.library,p.title,p.author,'epub',p.tracks,0,p.root,'{}' FROM ebook_preview p JOIN grants g ON g.library=p.library AND g.user=p.user WHERE p.user=? AND p.id=? AND p.expires>?",params![u.id,id,now()],Book::from_row).optional()?.ok_or(MISSING)
+    c.query_row("SELECT p.id,p.library,p.title,p.author,'epub',p.tracks,0,p.root,'{}' FROM ebook_preview p
+        JOIN mounted_libraries l ON l.id=p.library JOIN grants g ON g.library=p.library AND g.user=p.user
+        WHERE p.user=? AND p.id=? AND p.expires>?",params![u.id,id,now()],Book::from_row).optional()?.ok_or(MISSING)
 }
 pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Markup> {
     can(c, u)?;
@@ -51,7 +53,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
         }});
     }
     let mut st = c.prepare(
-        "SELECT l.id,l.name,l.root FROM libraries l JOIN grants g ON g.library=l.id WHERE g.user=?",
+        "SELECT l.id,l.name,l.root FROM mounted_libraries l JOIN grants g ON g.library=l.id WHERE g.user=?",
     )?;
     let mut list = vec![];
     for row in st.query_map([&u.id], |r| {
@@ -93,6 +95,7 @@ fn sources<'a>(root: &'a str, query: &str) -> impl Iterator<Item = String> + 'a 
         .follow_root_links(false)
         .max_depth(16)
         .into_iter()
+        .filter_entry(crate::catalog::scan_entry)
         .take(50000)
         .flatten()
         .filter_map(move |entry| {
@@ -308,7 +311,7 @@ pub(super) async fn convert(
         let root = request(&s, raw.clone(), false, move |c, u, _| {
             can(c, u)?;
             c.query_row(
-                "SELECT root FROM libraries JOIN grants ON id=library WHERE user=? AND library=?",
+                "SELECT root FROM mounted_libraries JOIN grants ON id=library WHERE user=? AND library=?",
                 params![u.id, lib],
                 |r| r.get::<_, String>(0),
             )
@@ -319,6 +322,7 @@ pub(super) async fn convert(
         let gate = s.provider.clone().try_acquire_owned().map_err(|_| BUSY)?;
         let path = f.path.clone();
         let folder = dir.clone();
+        let source_root = root.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _gate = gate;
             fs::create_dir_all(&folder)?;
@@ -339,8 +343,8 @@ pub(super) async fn convert(
         let result = request(&s, raw, true, move |c, u, _| {
             can(c, u)?;
             if !c
-                .prepare("SELECT 1 FROM grants WHERE user=? AND library=?")?
-                .exists(params![u.id, f.key])?
+                .prepare("SELECT 1 FROM mounted_libraries JOIN grants ON id=library WHERE user=? AND library=? AND root=?")?
+                .exists(params![u.id, f.key, source_root])?
             {
                 return Err(FORBIDDEN);
             }

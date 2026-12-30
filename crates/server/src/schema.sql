@@ -141,3 +141,45 @@ CREATE VIEW library_usage(user,used,quota) AS
  LEFT JOIN private_libraries p ON p.owner=u.id;
 PRAGMA user_version=5;
 COMMIT;
+
+-- Version 6. Upload-only and retired libraries have opaque, non-path roots.
+BEGIN IMMEDIATE;
+DROP VIEW shared_libraries;
+CREATE VIEW shared_libraries AS
+ SELECT id,CASE WHEN trim(name)='Private' COLLATE NOCASE THEN name||' (shared)' ELSE name END name,root
+ FROM libraries WHERE id NOT IN (SELECT library FROM private_libraries) AND root NOT LIKE 'retired:%';
+CREATE VIEW mounted_libraries AS SELECT * FROM shared_libraries WHERE root GLOB '/*';
+CREATE TRIGGER retired_grant BEFORE INSERT ON grants
+ WHEN EXISTS(SELECT 1 FROM libraries WHERE id=NEW.library AND root LIKE 'retired:%')
+ BEGIN SELECT RAISE(ABORT,'Retired libraries cannot be granted'); END;
+CREATE TRIGGER retired_regrant BEFORE UPDATE OF library ON grants
+ WHEN EXISTS(SELECT 1 FROM libraries WHERE id=NEW.library AND root LIKE 'retired:%')
+ BEGIN SELECT RAISE(ABORT,'Retired libraries cannot be granted'); END;
+CREATE TRIGGER retire_empty BEFORE UPDATE OF root ON libraries
+ WHEN NEW.root LIKE 'retired:%' AND (EXISTS(SELECT 1 FROM grants WHERE library=NEW.id)
+ OR EXISTS(SELECT 1 FROM items WHERE library=NEW.id AND active<>0))
+ BEGIN SELECT RAISE(ABORT,'Retire the contents and revoke access first'); END;
+CREATE TRIGGER retired_insert BEFORE INSERT ON items
+ WHEN NEW.active<>0 AND EXISTS(SELECT 1 FROM libraries WHERE id=NEW.library AND root LIKE 'retired:%')
+ BEGIN SELECT RAISE(ABORT,'Retired libraries cannot receive books'); END;
+CREATE TRIGGER retired_update BEFORE UPDATE OF library,active ON items
+ WHEN NEW.active<>0 AND EXISTS(SELECT 1 FROM libraries WHERE id=NEW.library AND root LIKE 'retired:%')
+ BEGIN SELECT RAISE(ABORT,'Retired libraries cannot receive books'); END;
+-- A move transfers only the existing tracks. Never walk the former mount.
+CREATE TABLE retired_roots(
+ library TEXT PRIMARY KEY REFERENCES libraries, root TEXT NOT NULL CHECK(root GLOB '/*')
+) STRICT;
+CREATE TABLE pinned_media(
+ item TEXT PRIMARY KEY REFERENCES items, root TEXT NOT NULL CHECK(root GLOB '/*'), cover BLOB
+) STRICT;
+CREATE TRIGGER unpin_restored AFTER UPDATE OF digest ON items
+ WHEN NEW.digest LIKE 'copy:%' AND OLD.digest NOT LIKE 'copy:%'
+ BEGIN DELETE FROM pinned_media WHERE item=NEW.id; END;
+-- Pending filesystem changes belong only to this running installation.
+CREATE TABLE original_deletions(
+ id TEXT PRIMARY KEY, item TEXT NOT NULL REFERENCES items, root TEXT NOT NULL,
+ track TEXT NOT NULL CHECK(json_valid(track)), parent TEXT NOT NULL, batch TEXT NOT NULL
+) STRICT;
+CREATE TABLE edition_trash(name TEXT PRIMARY KEY) STRICT;
+PRAGMA user_version=6;
+COMMIT;

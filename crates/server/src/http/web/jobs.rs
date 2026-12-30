@@ -314,8 +314,13 @@ pub(crate) fn start(store: Store) -> Result<()> {
     // never starts a model or encoder and consumes no processing slots.
     let upkeep = store.clone();
     thread::spawn(move || {
+        let mut last_cleanup: Option<std::time::Instant> = None;
         loop {
-            if let Ok(c) = upkeep.connect() {
+            if let Ok(mut c) = upkeep.connect() {
+                if last_cleanup.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
+                    settings::shared::cleanup(&upkeep, &mut c);
+                    last_cleanup = Some(std::time::Instant::now());
+                }
                 let _ = maintain(&c, &upkeep);
             }
             thread::sleep(Duration::from_secs(3));

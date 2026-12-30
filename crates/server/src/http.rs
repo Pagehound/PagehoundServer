@@ -24,7 +24,10 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-const SELECT: &str = "SELECT i.id,i.library,i.title,i.author,i.kind,i.tracks,i.added,coalesce((SELECT root FROM reading_copies WHERE item=i.id),(SELECT root FROM uploaded_books WHERE item=i.id),l.root),i.data FROM editions i JOIN libraries l ON l.id=i.library JOIN library_access g ON g.library=i.library WHERE i.active=1 AND g.user=?1";
+const SELECT: &str = "SELECT i.id,i.library,i.title,i.author,i.kind,i.tracks,i.added,
+    coalesce((SELECT root FROM reading_copies WHERE item=i.id),(SELECT root FROM uploaded_books WHERE item=i.id),
+    (SELECT root FROM pinned_media WHERE item=i.id),l.root),i.data
+    FROM editions i JOIN libraries l ON l.id=i.library JOIN library_access g ON g.library=i.library WHERE i.active=1 AND g.user=?1";
 mod books;
 mod compat;
 mod directories;

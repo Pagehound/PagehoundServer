@@ -52,7 +52,7 @@ impl Store {
             "import requires a fresh database with no accounts"
         );
         let lib: String = tx
-            .query_row("SELECT id FROM libraries WHERE name=? AND id NOT IN (SELECT library FROM private_libraries)", [library], |r| {
+            .query_row("SELECT id FROM libraries WHERE name=? AND id IN (SELECT id FROM mounted_libraries)", [library], |r| {
                 r.get(0)
             })
             .context("unknown destination library")?;
@@ -164,6 +164,7 @@ fn import_progress(
     let mut rows = places.query([])?;
     let mut lookup = tx.prepare(&format!(
         "{SELECT} AND i.library=?2 AND i.kind='audio'
+        AND i.digest NOT LIKE 'copy:%' AND i.id NOT IN (SELECT item FROM pinned_media)
         AND json_array_length(i.tracks)=1 AND json_extract(i.tracks,'$[0].rel')=?3"
     ))?;
     while let Some(row) = rows.next()? {

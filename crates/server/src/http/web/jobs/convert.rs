@@ -237,7 +237,7 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
                 |r| r.get::<_, Vec<u8>>(0),
             )
             .optional()?
-            .or_else(|| media::artwork(b).ok());
+            .or_else(|| media::ArtSource::read(j.c, &b.id).ok()?.artwork(b).ok());
         if let Some(art) = art {
             fs::write(root.join("art.jpg"), art)?;
             cmd.args([

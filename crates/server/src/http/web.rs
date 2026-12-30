@@ -120,6 +120,7 @@ pub(super) fn routes(server: App) -> Router<App> {
         .route("/server-tools", get(page))
         .route("/themes", get(page))
         .route("/web/settings", post(settings::update))
+        .route("/web/libraries", post(settings::shared::save))
         .route("/web/themes", post(themes::search))
         .route("/web/install", post(themes::confirm))
         .route("/settings", get(page))

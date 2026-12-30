@@ -4,6 +4,7 @@ type Fields = HashMap<String, String>;
 
 mod management;
 pub(super) mod policy;
+pub(super) mod shared;
 pub(super) use management::{admin_revision, native};
 pub(super) use policy::private_usage;
 
@@ -299,12 +300,12 @@ pub(super) fn admin_page(c: &Connection, u: &User, key: &str, q: &Options) -> Ap
         a.back href="/library"{"Back to library"}
         div.manage{nav{h2{"Administration"}
             @for (id,name) in SECTIONS{
-              @if capable || id!="private-libraries"{a href=(format!("/admin?view={id}")) aria-current=[(page==id).then_some("page")]{(name)}}
+              @if capable || id!="private-libraries"{a href=(format!("/admin?view={id}")) aria-current=[(page==id).then_some("page")]{(if id=="library"{"Libraries"}else{name})}}
             }
         }
         section{
             @if page=="users"{(members::list(c,u,key,q)?)}@else{
-            h1{(if page=="analysis"{"Read Along analysis"}else{title})}
+            @if page=="library"{(shared::panel(c,u,key)?)}@else{h1{(if page=="analysis"{"Read Along analysis"}else{title})}}
             @if page=="conversion" && u.download{a.line href="/epub"{"Convert a DRM-free ebook to EPUB"}}
             @if page=="analysis"{p{"These defaults apply to new analysis jobs."}}
             @if page=="permissions"{p{"Reader defaults include guests. Change individual permissions in " a href="/admin?view=users"{"Users"}"."}
@@ -316,19 +317,12 @@ pub(super) fn admin_page(c: &Connection, u: &User, key: &str, q: &Options) -> Ap
                     label{"Server name" input name="name" required maxlength="36" value=(setting(c,"name","Pagehound")?);}
                     a.line href="/activity"{"Background activity"}
                 }
-                @if page=="library"{
-                    @let mut st=c.prepare("SELECT name,root FROM shared_libraries ORDER BY name")?;
-                    @for r in st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
-                        @let (name,path)=r?;
-                        div.line{strong.grow{(name)}small{(path)" · Read only"}}
-                    }
-                }
                 @if page=="private-libraries"{(policy::Policy::load(c)?.form())}
                 @for (name,label,hint) in offered_fields(page,capable){
                     label.line{span.grow{strong{(label)}@if !hint.is_empty(){small{(hint)}}}(select(name,&setting(c,name,choices(name)[0].0)?))}
                 }
                 @if page=="themes"{label{"Server default"(themes(c,&setting(c,"theme","paper")?,false,"theme")?)}p{"Readers with a personal choice keep it."}}
-                div.row.actions{button.primary{"Save changes"}button type="reset"{"Reset changes"}}
+                div.row.actions{button.primary.secondary[page=="library"]{"Save changes"}button type="reset"{"Reset changes"}}
             }
             @if page=="library"{form method="post" action="/web/settings"{(field("csrf",key))(field("page","scan"))button{"Scan now"}}}
             @if page=="themes"{
