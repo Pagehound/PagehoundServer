@@ -61,7 +61,6 @@ pub(super) fn convert(c: &Connection, u: &User, b: &Book, key: &str, q: &Options
 }
 
 // Match the fixed 26-second analysis windows, including short track tails.
-// The waveform is a progress meter. Its shape does not represent audio samples.
 fn checked_seconds(b: &Book, mut cursor: i64) -> f64 {
     let mut seconds = 0.;
     for t in &b.tracks {
@@ -80,25 +79,46 @@ fn percent(value: f64) -> String {
         format!("{}%", value.floor())
     }
 }
-pub(super) fn wave(value: f64, compact: bool) -> Markup {
-    use std::fmt::Write;
-    let mut paths = [String::new(), String::new()];
+// A meter for jobs, including conversions that have no recording yet. Its
+// shape is only a drawing. Use sound() wherever it stands for a book's audio.
+fn wave(value: f64, compact: bool) -> Markup {
     let count = if compact { 96 } else { 132 };
-    for i in 0..count {
+    let heights = (0..count).map(|i| {
         let x = i as f64 / count as f64;
         let peak = |center: f64, width: f64| (-((x - center) / width).powi(2)).exp();
-        let h = (3.
-            + (25. * peak(0.01, 0.039)
-                + 8. * peak(0.085, 0.043)
-                + 27. * peak(0.236, 0.048)
-                + 6. * peak(0.35, 0.032)
-                + 30. * peak(0.48, 0.06)
-                + 7. * peak(0.59, 0.034)
-                + 20. * peak(0.724, 0.05)
-                + 8. * peak(0.83, 0.035)
-                + 27. * peak(0.946, 0.05))
-                * (0.88 + 0.12 * (x * 398.).sin()))
-        .round() as i32;
+        3. + (25. * peak(0.01, 0.039)
+            + 8. * peak(0.085, 0.043)
+            + 27. * peak(0.236, 0.048)
+            + 6. * peak(0.35, 0.032)
+            + 30. * peak(0.48, 0.06)
+            + 7. * peak(0.59, 0.034)
+            + 20. * peak(0.724, 0.05)
+            + 8. * peak(0.83, 0.035)
+            + 27. * peak(0.946, 0.05))
+            * (0.88 + 0.12 * (x * 398.).sin())
+    });
+    meter(heights, value, compact)
+}
+
+// The recording's own loudness, at the resolution of a seek bar.
+pub(super) fn shape(c: &Connection, b: &Book) -> Api<Vec<f64>> {
+    Ok(native::waveforms::levels(c, b)?
+        .map(|levels| pagehound_trial::waveform::bars(&levels, 96))
+        .unwrap_or_default())
+}
+// A recording without a waveform yet gets an even line, never a made-up shape.
+pub(super) fn sound(shape: &[f64], value: f64) -> Markup {
+    let heights = (0..96).map(|i| (shape.get(i).unwrap_or(&0.) * 33.).max(2.));
+    meter(heights, value, true)
+}
+
+fn meter(heights: impl ExactSizeIterator<Item = f64>, value: f64, compact: bool) -> Markup {
+    use std::fmt::Write;
+    let mut paths = [String::new(), String::new()];
+    let count = heights.len();
+    for (i, h) in heights.enumerate() {
+        let x = i as f64 / count as f64;
+        let h = h.round() as i32;
         let _ = write!(
             paths[usize::from(x * 100. < value)],
             "M{} {}v{}",

@@ -9,6 +9,7 @@ mod management;
 mod private_libraries;
 mod progress;
 mod tools;
+mod waveforms;
 
 async fn sign_in(app: &Router, name: &str) -> Value {
     call(

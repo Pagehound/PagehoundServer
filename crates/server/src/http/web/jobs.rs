@@ -13,6 +13,7 @@ mod convert;
 mod language;
 mod management;
 mod timing;
+mod waveform;
 pub(super) use management::{native, native_artifact};
 pub(super) use timing::{bind_cached, map_id};
 #[cfg(feature = "speech")]
@@ -310,6 +311,21 @@ pub(crate) fn start(store: Store) -> Result<()> {
             });
         }
     });
+    // Every recording gets a waveform, with or without an ebook to match.
+    let waves = store.clone();
+    thread::spawn(move || {
+        loop {
+            let worked = waves
+                .connect()
+                .and_then(|c| waveform::index_next(&c))
+                .unwrap_or(false);
+            thread::sleep(if worked {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(30)
+            });
+        }
+    });
     // Queue matching demands even when the only worker is busy. Maintenance
     // never starts a model or encoder and consumes no processing slots.
     let upkeep = store.clone();
@@ -570,6 +586,16 @@ impl std::fmt::Display for InferenceFailed {
     }
 }
 
+// The administrator's hours for work that nobody is waiting on.
+fn automatic_hours(c: &Connection) -> bool {
+    let hour = (now() / 3600000) % 24;
+    match config(c, "hours", "any").as_str() {
+        "night" => !(6..22).contains(&hour),
+        "late" => hour < 5,
+        _ => true,
+    }
+}
+
 fn dispatch(c: &mut Connection, s: &Store, index: usize) -> Result<()> {
     if !c
         .prepare("SELECT 1 FROM work WHERE state='queued'")?
@@ -580,12 +606,7 @@ fn dispatch(c: &mut Connection, s: &Store, index: usize) -> Result<()> {
     if index >= config(c, "jobs", "1").parse().unwrap_or(1) {
         return Ok(());
     }
-    let hour = (now() / 3600000) % 24;
-    let window = match config(c, "hours", "any").as_str() {
-        "night" => !(6..22).contains(&hour),
-        "late" => hour < 5,
-        _ => true,
-    };
+    let window = automatic_hours(c);
     #[cfg(feature = "speech")]
     let wait = if config(c, "processor", "auto") == "nvidia"
         && models::gpu_available()

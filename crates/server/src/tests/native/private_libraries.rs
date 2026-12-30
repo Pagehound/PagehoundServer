@@ -85,6 +85,40 @@ async fn existing_logins_negotiate_separately_and_discard_old_snapshots() {
 }
 
 #[tokio::test]
+async fn private_waveforms_reach_only_their_negotiated_owner() {
+    let p = Pair::new().await;
+    let c = activate(&p);
+    private_recording(&c);
+    let legacy = sign_in(&p.app, "reader").await;
+    let legacy = legacy["accessToken"].as_str().unwrap();
+    negotiate(&p, &p.reader).await;
+    negotiate(&p, &p.token).await;
+    let mut deltas = vec![];
+    for token in [&p.reader, &p.token, legacy] {
+        let v = get(&p.app, "/v1/catalog", token, 200).await;
+        deltas.push(format!(
+            "/v1/changes?since={}",
+            v["snapshot"].as_str().unwrap()
+        ));
+    }
+    c.execute(
+        "INSERT INTO native_waveforms(item,generation,tried,levels) VALUES('personal',?,1,x'0102')",
+        [p.a["generation"].as_str().unwrap()],
+    )
+    .unwrap();
+    let path = "/v1/waveforms/personal";
+    let mine = get(&p.app, &deltas[0], &p.reader, 200).await;
+    assert_eq!(mine["items"].as_array().unwrap().len(), 1);
+    assert_eq!(mine["items"][0]["waveform"], path);
+    assert_eq!(get(&p.app, path, &p.reader, 200).await["count"], 2);
+    // Neither an administrator nor the owner's older app learns about it.
+    for (delta, token) in [(&deltas[1], p.token.as_str()), (&deltas[2], legacy)] {
+        assert_eq!(get(&p.app, delta, token, 200).await["items"], json!([]));
+        get(&p.app, path, token, 404).await;
+    }
+}
+
+#[tokio::test]
 async fn negotiated_preview_survives_activation_refresh_and_upload_pause() {
     let p = Pair::new().await;
     let c = activate(&p);
