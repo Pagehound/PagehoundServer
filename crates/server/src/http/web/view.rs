@@ -971,7 +971,6 @@ fn detail(c: &Connection, u: &User, b: &Book, p: &Place, key: &str, finished: bo
 
 pub(super) fn listen(
     c: &Connection,
-    u: &User,
     b: &Book,
     p: &Place,
     key: &str,
@@ -1003,6 +1002,7 @@ pub(super) fn listen(
         }}
     };
     let shape = activity::shape(c, b)?;
+    let state = native::waveforms::book_state(c, b)?;
     let seek = || {
         html! {
             div.seektrack{
@@ -1016,6 +1016,7 @@ pub(super) fn listen(
     };
     Ok(html! {
         div #transport data-book=(b.id) data-base=(p.revision) data-track=(track) data-length=(b.duration()) data-at=(start)
+            data-drawing[activity::drawing(c,&state)]
             data-replay[q.at.is_none() && at_end(p.seconds,b.duration())]
             data-seek[q.seek || (q.at.is_some() && q.via!="along")]
             data-transient[q.via=="along" && !q.seek && (q.spine.is_some() || q.at.is_some())]{
@@ -1051,7 +1052,7 @@ pub(super) fn listen(
                     div.enhanced{
                         p #chapter-title{(chapters.iter().rev().find(|v|v.0<=start).map(|v|v.1.as_str()).unwrap_or(""))}
                         (seek())
-                        (activity::sound_note(c,u,b,&shape)?)
+                        (activity::sound_note(c,&state))
                         div.row{time.grow.elapsed{(clock(start))}time.left{"−"(clock(b.duration()-start))}}
                         div.transport{
                             (speed())

@@ -208,7 +208,7 @@ fn fields(section: &str) -> &'static [Field] {
             (
                 "hours",
                 "Run automatic analysis",
-                "Manually started jobs take priority.",
+                "Also sets the hours for audiobook waveforms. Manually started jobs take priority.",
             ),
             (
                 "jobs",
@@ -309,7 +309,7 @@ pub(super) fn admin_page(c: &Connection, u: &User, key: &str, q: &Options) -> Ap
             @if page=="conversion" && u.download{a.line href="/epub"{"Convert a DRM-free ebook to EPUB"}}
             @if page=="analysis"{p{"These defaults apply to new analysis jobs."}
                 @let waves=native::waveforms::status(c,u)?;
-                a.line href="/activity"{span.grow{"Audiobook waveforms"}(waves.ready)" of "(waves.total)" ready"}}
+                @if waves.total>0{a.line href="/activity"{span.grow{"Audiobook waveforms"}(waves.ready)" of "(waves.total)" ready"}}}
             @if page=="permissions"{p{"Reader defaults include guests. Change individual permissions in " a href="/admin?view=users"{"Users"}"."}
                 p{"Contributors can upload and share books. Managers of a shared library can join editions and withdraw uploads. Both need access to that library."}
             }

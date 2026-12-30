@@ -10,7 +10,7 @@ pub(in crate::http::web) async fn native(s: App, h: HeaderMap, f: manage::Comman
             ("activity", "retry-waveforms") => {
                 f.only(&[])?;
                 native::waveforms::retry(c, u, "")?;
-                Ok(manage::changed("Trying those books again."))
+                Ok(manage::changed("Those books are next in line."))
             }
             ("activity", "pause" | "resume" | "cancel" | "discard") => control(c, u, &f),
             _ => Err(BAD),
@@ -251,12 +251,10 @@ fn list(c: &Connection, u: &User) -> Reply {
             );
         }
         if !listed.contains(&item) {
-            let ready = native::waveforms::path(c, &book(c, &u.id, &item)?)?.is_some();
-            detail += &format!(
-                "\nWaveform · {}",
-                activity::wave_label(&waves, &item, ready)
-            );
-            listed.push(item);
+            if let Some(state) = waves.states.get(&item) {
+                detail += &format!("\nWaveform · {}", state.label());
+            }
+            listed.push(item.clone());
         }
         let mut actions = vec![];
         if can_manage || (analysis && r.get::<_, String>("owner")? == u.id) {
@@ -315,8 +313,7 @@ fn list(c: &Connection, u: &User) -> Reply {
         if ready {
             actions.push(discard_action(r)?);
         }
-        let mut section =
-            json!({"title":r.get::<_,String>("title")?,"detail":detail,"actions":actions});
+        let mut section = json!({"title":r.get::<_,String>("title")?,"item":item,"detail":detail,"actions":actions});
         if ready {
             section["output"] = json!(key);
             section["format"] = json!(kind);
@@ -326,19 +323,36 @@ fn list(c: &Connection, u: &User) -> Reply {
     // Name a book here only if none of the sections above already does.
     if waves.total > 0 {
         let mut detail = format!("{} of {} ready", waves.ready, waves.total);
+        if let Some(left) = waves.left {
+            detail += &format!(" · {} left", activity::time_left(left));
+        }
+        if waves.resting {
+            detail += "\nWaiting for the analysis hours";
+        }
         if let Some((id, title)) = &waves.current
             && !listed.contains(id)
         {
             detail += &format!("\nDrawing now · {title}");
         }
-        for f in waves.failed.iter().filter(|f| !listed.contains(&f.item)) {
-            detail += &format!("\nNeeds attention · {}", f.title);
+        for (_, title) in waves
+            .failed
+            .iter()
+            .filter(|(id, _)| !listed.contains(id))
+            .take(20)
+        {
+            detail += &format!("\nNeeds attention · {title}");
+        }
+        if waves.failed.len() > 20 {
+            detail += &format!("\n{} books need attention", waves.failed.len());
         }
         let mut actions = vec![];
-        if access.analyze && waves.failed.iter().any(|f| f.retry.is_some()) {
-            actions.push(json!({"id":"retry-waveforms","label":"Try again now","values":{}}));
+        if access.analyze && !waves.failed.is_empty() {
+            actions.push(json!({"id":"retry-waveforms","label":"Try again","values":{}}));
         }
-        sections.push(json!({"title":"Audiobook waveforms","detail":detail,"actions":actions}));
+        sections.insert(
+            0,
+            json!({"title":"Audiobook waveforms","detail":detail,"actions":actions}),
+        );
     }
     if sections.is_empty() {
         sections.push(json!({"title":"No jobs yet","actions":[]}));

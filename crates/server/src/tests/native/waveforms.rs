@@ -190,6 +190,7 @@ async fn activity_lists_each_book_once_with_its_waveform() {
     let page = p.browser("/activity", &cookie, "", 200).await.1;
     let main = page.split_once("id=\"activity\"").unwrap().1;
     assert!(main.contains("1 of 3 ready"));
+    assert!(main.contains("1 left to draw") && main.contains("1 needs attention"));
     // Read Along, a conversion and the waveform share one entry and one title.
     assert_eq!(main.matches("<section class=\"job\"").count(), 3);
     let link = format!("<h2><a href=\"/book/{id}\">");
@@ -211,7 +212,9 @@ async fn activity_lists_each_book_once_with_its_waveform() {
     assert_eq!(waves["current"], "busy");
     assert_eq!(waves["failed"][0]["item"], "broken");
     assert!(waves["failed"][0]["retryAt"].as_i64().unwrap() > storage::now());
-    assert!(waves["secondsLeft"].as_f64().unwrap() > 0.);
+    // Strict clients decode an integer.
+    assert!(waves["secondsLeft"].as_i64().unwrap() > 0);
+    assert_eq!(waves["resting"], false);
     let manage = json!({"area":"activity"});
     let native = call(&p.app, "POST", "/v1/manage", &p.token, manage, 200).await;
     let text = native["sections"].to_string();
@@ -228,6 +231,10 @@ async fn activity_lists_each_book_once_with_its_waveform() {
     let v = get(&p.app, "/v1/activity", &p.token, 200).await;
     assert_eq!(v["waveforms"]["failed"], json!([]));
     assert_eq!(v["waveforms"]["waiting"], 2);
+    // The request stays visible until its turn.
+    assert_eq!(v["waveforms"]["retrying"], json!(["broken"]));
+    let page = p.browser("/activity", &cookie, "", 200).await.1;
+    assert!(page.contains("Unreadable") && page.contains("Waiting to start"));
     call(&p.app, "POST", "/v1/manage", &p.token, retry, 200).await;
 }
 
@@ -266,4 +273,132 @@ async fn waveform_status_counts_only_books_the_reader_can_open() {
     );
     let page = p.browser(&listen, &cookie, "", 200).await.1;
     assert!(!page.contains("wave-note"));
+}
+
+fn recordings(p: &Pair, names: &[(&str, &str, f64)]) {
+    let c = p.store.connect().unwrap();
+    for (item, title, seconds) in names {
+        c.execute(
+            "INSERT INTO items SELECT ?1,library,?1,1,added,?2,author,kind,
+             json_set(tracks,'$[0].secs',?3) FROM items WHERE id=?4",
+            params![item, title, seconds, p.a["id"].as_str().unwrap()],
+        )
+        .unwrap();
+    }
+}
+fn activity(page: &str) -> &str {
+    page.split_once("id=\"activity\"").unwrap().1
+}
+
+#[tokio::test]
+async fn waveform_news_leads_activity_even_for_books_with_older_jobs() {
+    let p = Pair::new().await;
+    recordings(
+        &p,
+        &[
+            ("drawn", "Old Convert", 60.),
+            ("broken", "Old Failure", 60.),
+            ("other", "Newest Job", 60.),
+        ],
+    );
+    let c = p.store.connect().unwrap();
+    for (n, item) in ["drawn", "broken", "other"].iter().enumerate() {
+        c.execute(
+            "INSERT INTO work(id,owner,item,kind,state,bitrate,channels,updated)
+             SELECT ?,id,?,'m4b','ready',0,2,? FROM users WHERE username='manager'",
+            params![item, item, n as i64],
+        )
+        .unwrap();
+    }
+    c.execute(
+        "INSERT INTO native_waveforms(item,generation,tried) VALUES('broken','x',?)",
+        [storage::now()],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE waveform_pass SET item='drawn',started=?",
+        [storage::now()],
+    )
+    .unwrap();
+    let cookie = p.open_browser().await;
+    let page = p.browser("/activity", &cookie, "", 200).await.1;
+    let at = |text: &str| activity(&page).find(text).unwrap();
+    assert!(at("Old Convert") < at("Old Failure") && at("Old Failure") < at("Newest Job"));
+}
+
+#[tokio::test]
+async fn many_failures_share_one_entry_and_one_retry() {
+    let p = Pair::new().await;
+    let names = ["n1", "n2", "n3", "n4", "n5"].map(|n| (n, n, 60.));
+    recordings(&p, &names);
+    let c = p.store.connect().unwrap();
+    for (item, _, _) in names {
+        c.execute(
+            "INSERT INTO native_waveforms(item,generation,tried) VALUES(?,'x',?)",
+            params![item, storage::now()],
+        )
+        .unwrap();
+    }
+    let cookie = p.open_browser().await;
+    let page = p.browser("/activity", &cookie, "", 200).await.1;
+    assert!(activity(&page).contains("5 books couldn’t be read"));
+    assert_eq!(page.matches("action=\"/web/waveforms\"").count(), 1);
+    let csrf = page.split_once("data-csrf=\"").unwrap().1;
+    let csrf = csrf.split_once('"').unwrap().0;
+    p.browser(
+        "/web/waveforms",
+        &cookie,
+        &format!("csrf={csrf}&item="),
+        303,
+    )
+    .await;
+    let v = get(&p.app, "/v1/activity", &p.token, 200).await;
+    assert_eq!(v["waveforms"]["failed"], json!([]));
+    assert_eq!(v["waveforms"]["waiting"], 6);
+    // Asking for all of them again must not flood the page either.
+    let page = p.browser("/activity", &cookie, "", 200).await.1;
+    assert!(!activity(&page).contains("<section class=\"job\""));
+}
+
+#[tokio::test]
+async fn quiet_states_do_not_contradict_the_summary() {
+    let p = Pair::new().await;
+    recordings(&p, &[("omnibus", "Endless Omnibus", 400_000.)]);
+    let c = p.store.connect().unwrap();
+    let cookie = p.open_browser().await;
+    // Between recordings nothing is current, but work remains.
+    let page = p.browser("/activity", &cookie, "", 200).await.1;
+    assert!(page.contains("0 of 1 ready") && page.contains("1 left to draw"));
+    assert!(!page.contains("No jobs here yet"));
+    // A recording that is too long is explained in its player. It is neither
+    // a failure nor part of the total.
+    assert!(!page.contains("Endless Omnibus"));
+    let page = p.browser("/listen/omnibus", &cookie, "", 200).await.1;
+    assert!(page.contains("too long for a waveform") && !page.contains("See progress"));
+    assert!(!page.contains("data-drawing"));
+    let v = get(&p.app, "/v1/activity", &p.token, 200).await;
+    assert_eq!(v["waveforms"]["unavailable"], json!(["omnibus"]));
+
+    // A marker left behind by an interrupted write is not work in progress.
+    let id = p.a["id"].as_str().unwrap();
+    c.execute("UPDATE waveform_pass SET item=?,started=1", [id])
+        .unwrap();
+    store(&p, id, &p.a["generation"], None);
+    c.execute("UPDATE native_waveforms SET tried=?", [storage::now()])
+        .unwrap();
+    let v = get(&p.app, "/v1/activity", &p.token, 200).await;
+    assert_eq!(v["waveforms"]["current"], Value::Null);
+    assert_eq!(v["waveforms"]["failed"][0]["item"], id);
+    // Only failures remain, so nothing waits for the analysis hours.
+    c.execute(
+        "INSERT OR REPLACE INTO server_options VALUES('hours','late')",
+        [],
+    )
+    .unwrap();
+    let v = get(&p.app, "/v1/activity", &p.token, 200).await;
+    assert_eq!(v["waveforms"]["resting"], false);
+
+    store(&p, id, &p.a["generation"], Some(vec![9; 40]));
+    let page = p.browser("/activity", &cookie, "", 200).await.1;
+    assert!(page.contains("All 1 ready") && page.contains("Nothing else is running."));
 }

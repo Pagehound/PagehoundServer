@@ -604,7 +604,9 @@ html[data-custom] .swatch.default{color:var(--text)}
 #wave-note{color:var(--hint);font-size:.95rem;margin:.2rem 0 .5rem}
 .waveforms{max-width:52rem;margin:0 auto;padding-bottom:1.5rem;border-bottom:1px solid var(--line)}
 .waveforms .meter-label span{color:var(--hint)}
-.waveforms .wave.compact{height:1.75rem;margin-bottom:0}
+.waveforms .wave.compact{height:1.75rem;margin-bottom:.6rem}
+.waveforms p{margin:0;color:var(--hint)}
+.job.failures{display:block}
 .task+.task{margin-top:1.1rem}
 .task p{margin:.35rem 0}
 .task form{margin-top:.6rem}
@@ -613,10 +615,11 @@ html[data-custom] .swatch.default{color:var(--text)}
 html:not([data-ready]) .seektrack .bars:after{display:none}
 /* Show the player while its code loads. If that fails, the plain controls take over. */
 @media(scripting:enabled){
-  html:not([data-ready]) .nowplaying .enhanced{display:block;animation:player-failed 0s 6s forwards}
-  html:not([data-ready]) :is(#transport,#audio-mark,#page-mark,#bookmarks:not([open])){animation:player-loading 0s 6s backwards}
+  html:not([data-ready]) .nowplaying .enhanced{display:block;animation:player-failed 1ms 15s step-end forwards}
+  html:not([data-ready]) :is(#transport,#audio-mark,#page-mark,#bookmarks:not([open])){animation:player-loading 1ms 15s step-start backwards}
 }
-@keyframes player-loading{from{visibility:hidden;max-height:0;margin:0;padding:0;border:0;overflow:hidden}}
+html:not([data-ready]) .nowplaying .enhanced :is(button,select,input){cursor:progress}
+@keyframes player-loading{from{visibility:hidden;position:absolute;max-height:0;max-width:0;margin:0;padding:0;border:0;overflow:hidden}}
 @keyframes player-failed{to{visibility:hidden;max-height:0;overflow:hidden}}
 body:has([data-reading]) #dock .bars{display:none}
 body:has([data-reading]) #dock .seek{opacity:1;height:auto}

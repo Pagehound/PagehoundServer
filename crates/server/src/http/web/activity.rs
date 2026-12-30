@@ -1,5 +1,5 @@
 use super::*;
-use native::waveforms::Status;
+use native::waveforms::{Status, Wave};
 use view::{Icon, cover, length};
 
 pub(super) fn defaults(
@@ -114,72 +114,100 @@ pub(super) fn sound(shape: &[f64], value: f64) -> Markup {
 }
 
 // The seek bar explains an even line instead of leaving the reader to guess.
-pub(super) fn sound_note(c: &Connection, u: &User, b: &Book, shape: &[f64]) -> Api<Markup> {
-    if !shape.is_empty() {
-        return Ok(html! {});
-    }
-    let s = native::waveforms::status(c, u)?;
-    let failure = s.failed.iter().find(|f| f.item == b.id);
-    let text = if s.current.is_some_and(|(id, _)| id == b.id) {
-        "Drawing this book’s waveform now."
-    } else if failure.is_some_and(|f| f.retry.is_none()) {
-        "This recording is too long for a waveform."
-    } else if failure.is_some() {
-        "Couldn’t draw this book’s waveform."
-    } else if s.resting {
-        "Waveform waiting for your server’s analysis hours."
-    } else {
-        "Waveform waiting its turn."
+pub(super) fn sound_note(c: &Connection, state: &Wave) -> Markup {
+    let text = match state {
+        Wave::Ready => return html! {},
+        Wave::Drawing => "Drawing this book’s waveform now.",
+        Wave::Failed(_) => "Couldn’t draw this book’s waveform.",
+        Wave::TooLong => "This recording is too long for a waveform.",
+        Wave::Waiting if !jobs::automatic_hours(c) => {
+            "Waveform waiting for your server’s analysis hours."
+        }
+        Wave::Waiting => "Waveform waiting its turn.",
     };
-    Ok(
-        html! {p #wave-note data-live[failure.is_none()]{(text) " " a href="/activity"{"See progress"}}},
-    )
+    html! {p #wave-note{span role="status"{(text)}
+        @if !matches!(state,Wave::TooLong){" " a href="/activity"{"See progress"}}
+    }}
+}
+// A mounted player keeps checking until its recording has been drawn.
+pub(super) fn drawing(c: &Connection, state: &Wave) -> bool {
+    matches!(state, Wave::Drawing) || (matches!(state, Wave::Waiting) && jobs::automatic_hours(c))
 }
 
-// The whole library in one line. Titles belong to the books listed below it.
+pub(super) fn time_left(seconds: f64) -> String {
+    if seconds < 60. {
+        "less than a minute".into()
+    } else {
+        format!("about {}", length(seconds))
+    }
+}
+// The whole library in two lines. Titles belong to the books listed below it.
 fn waveforms(s: &Status) -> Markup {
-    let waiting = s.waiting();
-    html! {@if s.total>0{section.waveforms data-live[waiting>0]{
-        div data-meter=(format!("waveforms-{}-{}",s.ready,s.failed.len())){
+    let failed = s.failed.len();
+    html! {@if s.total>0{section.waveforms data-live[s.live()]{
+        div data-meter=(format!("waveforms-{}",s.live())){
             div.row.meter-label{
                 strong.grow{"Audiobook waveforms"}
-                span{(s.ready)" of "(s.total)" ready"
-                    @if let Some(left)=s.left{" · about "(length(left.max(60.)))" left"}}
+                span{@if s.ready==s.total{"All "(s.total)" ready"}@else{(s.ready)" of "(s.total)" ready"}}
             }
-            @if waiting>0{
-                (wave(s.ready as f64/s.total as f64*100.,true))
-                @if s.resting{p{"The rest will continue during the analysis hours set in Administration."}}
+            @if s.ready<s.total{
+                @if s.waiting>0{(wave(s.ready as f64/s.total as f64*100.,true))}
+                p{
+                    @if s.waiting>0{
+                        (s.waiting)" left to draw"
+                        @if s.resting{" during the analysis hours set in Administration"}
+                        @else if let Some(left)=s.left{", "(time_left(left))}
+                    }
+                    @if s.waiting>0&&failed>0{" · "}
+                    @if failed==1{"1 needs attention"}@else if failed>1{(failed)" need attention"}
+                }
             }
         }
     }}}
 }
-pub(super) fn wave_label(s: &Status, item: &str, ready: bool) -> &'static str {
-    if ready {
-        "Ready"
-    } else if s.current.as_ref().is_some_and(|(id, _)| id == item) {
-        "Drawing now"
-    } else if s.failed.iter().any(|f| f.item == item) {
-        "Needs attention"
-    } else {
-        "Waiting to start"
+fn retry_time(at: i64) -> String {
+    let left = at - now();
+    match (left + HOUR / 2) / HOUR {
+        _ if left < HOUR => "within the hour".into(),
+        1 => "in about an hour".into(),
+        hours => format!("in about {hours} hours"),
     }
 }
 // One book's waveform, beside its other work.
-fn wave_task(s: &Status, item: &str, ready: bool, key: &str, analyze: bool) -> Markup {
-    let failure = s.failed.iter().find(|f| f.item == item);
-    let drawing = s.current.as_ref().is_some_and(|(id, _)| id == item);
+fn wave_task(s: &Status, item: &str, key: &str, analyze: bool) -> Markup {
+    let Some(state) = s.states.get(item) else {
+        return html! {};
+    };
     html! {div.task{
         small{"Waveform"}
-        div data-meter=(format!("wave-{item}-{ready}-{drawing}-{}",failure.is_some())){
-            div.row.meter-label{strong.grow{(wave_label(s,item,ready))}}
+        div data-meter=(format!("wave-{item}-{}",state.label())){
+            div.row.meter-label{strong.grow{(state.label())}}
         }
-        @if let Some(f)=failure{
-            @if let Some(at)=f.retry{
-                p{"Couldn’t read the audio. Pagehound will try again "
-                    @let hours=(at-now()+HOUR/2)/HOUR;
-                    @if hours<2{"within the hour."}@else{"in about "(hours)" hours."}}
-                @if analyze{form method="post" action="/web/waveforms"{(field("csrf",key))(field("item",item))button{"Try again now"}}}
-            }@else{p{"This recording is too long for a waveform."}}
+        @match state{
+            Wave::Failed(at)=>{
+                p{"Couldn’t read the audio. Check that its file is available. Pagehound will try again "(retry_time(*at))"."}
+                @if analyze{form method="post" action="/web/waveforms"{(field("csrf",key))(field("item",item))button{"Try again"}}}
+            }
+            Wave::Waiting if s.resting=>p{"It will start during the analysis hours set in Administration."},
+            Wave::TooLong=>p{"This recording is too long for a waveform."},
+            _=>{}
+        }
+    }}
+}
+// A drive that goes offline fails many books at once. Give them one entry.
+const LISTED: usize = 3;
+fn failures(s: &Status, key: &str, analyze: bool) -> Markup {
+    html! {section.job.failures{
+        div.job-body{
+            h2{(s.failed.len())" books couldn’t be read"}
+            div.task{
+                small{"Waveform"}
+                p{"Check that their files are available. Pagehound will try them again within a day."}
+                @if analyze{form method="post" action="/web/waveforms"{(field("csrf",key))(field("item",""))button{"Try all again"}}}
+                details{summary{"Show books"}
+                    @for (item,title) in &s.failed{a.line href=(format!("/book/{item}")){(title)}}
+                }
+            }
         }
     }}
 }
@@ -217,7 +245,7 @@ fn meter(heights: impl ExactSizeIterator<Item = f64>, value: f64, compact: bool)
         );
     }
     html! {
-        svg.wave.compact[compact] viewBox=(format!("0 0 {} 72",count*5)) preserveAspectRatio="none" role="progressbar" aria-label="Progress" aria-valuenow=(value) aria-valuemin="0" aria-valuemax="100" stroke-linecap="round" stroke-width="2.9" fill="none"{
+        svg.wave.compact[compact] viewBox=(format!("0 0 {} 72",count*5)) preserveAspectRatio="none" role="progressbar" aria-label="Progress" aria-valuenow=(value.round() as i64) aria-valuemin="0" aria-valuemax="100" stroke-linecap="round" stroke-width="2.9" fill="none"{
             path.rest d=(&paths[0]){}path d=(&paths[1]){}
         }
     }
@@ -515,38 +543,51 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
         @if found{(focus)}@else{p{"No jobs here yet. Open a book to analyze its editions or convert audio."}}}});
     }
     let waves = native::waveforms::status(c, u)?;
-    // The recording being drawn leads the list. Books that need attention
-    // follow it. The rest of the queue is only a count.
-    let mut position = 0;
-    let named = waves.current.iter().map(|(id, _)| id);
-    for id in named.chain(waves.failed.iter().map(|f| &f.item)) {
-        if books.iter().any(|e| &e.item == id) {
+    // The recording being drawn leads the list, then what needs attention and
+    // what someone asked to try again. The rest of the queue is only a count.
+    let many = waves.failed.len() > LISTED;
+    let mut named: Vec<&String> = waves.current.iter().map(|(id, _)| id).collect();
+    if !many {
+        named.extend(waves.failed.iter().map(|(id, _)| id));
+    }
+    if waves.retrying.len() <= LISTED {
+        named.extend(waves.retrying.iter().map(|(id, _)| id));
+    }
+    for id in &named {
+        if books.iter().any(|e| &e.item == *id) {
             continue;
         }
         let b = book(c, &u.id, id)?;
-        books.insert(
-            position,
-            Entry {
-                item: b.id.clone(),
-                art: html! {div{(cover(&b,false))}},
-                title: b.title,
-                tasks: vec![],
-                active: false,
-            },
-        );
-        position += 1;
+        books.push(Entry {
+            item: b.id.clone(),
+            art: html! {div{(cover(&b,false))}},
+            title: b.title,
+            tasks: vec![],
+            active: false,
+        });
     }
+    // Stable, so books without waveform news keep the order of their jobs.
+    books.sort_by_key(|e| {
+        named
+            .iter()
+            .position(|id| **id == e.item)
+            .unwrap_or(named.len())
+    });
     for entry in &mut books {
-        let ready = native::waveforms::path(c, &book(c, &u.id, &entry.item)?)?.is_some();
         entry
             .tasks
-            .push(wave_task(&waves, &entry.item, ready, key, access.analyze));
+            .push(wave_task(&waves, &entry.item, key, access.analyze));
     }
+    let drawing = usize::from(waves.current.is_some());
     Ok(html! {section.activity-page #activity{
         h1{"Activity"}
         (waveforms(&waves))
-        @if books.is_empty(){p{"No jobs here yet. Open a book to analyze its editions or convert audio."}}
-        @for e in books{
+        @if books.is_empty() && !many && waves.waiting==0{
+            @if waves.total>0{p{"Nothing else is running."}}
+            @else{p{"No jobs here yet. Open a book to analyze its editions or convert audio."}}
+        }
+        @if many && drawing==0{(failures(&waves,key,access.analyze))}
+        @for (i,e) in books.iter().enumerate(){
             @let url=format!("/book/{}",e.item);
             section.job data-live[e.active]{
                 a.job-cover href=(&url) aria-label=(format!("Open {}",e.title)){(e.art)}
@@ -555,6 +596,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                     @for task in &e.tasks{(task)}
                 }
             }
+            @if many && i+1==drawing{(failures(&waves,key,access.analyze))}
         }
     }})
 }

@@ -8,25 +8,32 @@ use std::io::{BufReader, Read};
 
 // A damaged file or a missing mount must not hold up the rest of the library.
 pub(in crate::http::web) const RETRY: i64 = 24 * 3_600_000;
-// Longer recordings are never tried. Readers are told why.
+// Longer recordings never get a waveform. Readers are told why.
 pub(in crate::http::web) const LONGEST: f64 = 360_000.;
 
 pub(super) fn index_next(c: &Connection) -> Result<bool> {
+    // An earlier error can leave the previous recording marked as current.
+    c.execute(
+        "UPDATE waveform_pass SET item=NULL WHERE item IS NOT NULL",
+        [],
+    )?;
     if !automatic_hours(c) {
         return Ok(false);
     }
-    // Start with books someone is waiting for, then recent listening.
+    // Start with books someone is waiting for, then recent listening. A
+    // requested retry has a zero attempt time.
     let b = c
         .query_row(
             &format!(
                 "{} AND i.kind='audio' AND NOT EXISTS(SELECT 1 FROM native_waveforms w
-                  WHERE w.item=i.id AND (w.levels IS NOT NULL OR w.tried>?))
-                ORDER BY EXISTS(SELECT 1 FROM work WHERE item=i.id AND kind='align'
+                  WHERE w.item=i.id AND (w.levels IS NOT NULL OR w.tried>?1))
+                AND (SELECT sum(t.value->>'secs') FROM json_each(i.tracks) t)<?2
+                ORDER BY EXISTS(SELECT 1 FROM native_waveforms WHERE item=i.id AND tried=0) DESC,EXISTS(SELECT 1 FROM work WHERE item=i.id AND kind='align'
                   AND state IN ('queued','running')) DESC,
                   (SELECT max(updated) FROM places WHERE item=i.id) DESC,i.added DESC,i.id LIMIT 1",
                 native::profiles::EDITIONS
             ),
-            [now() - RETRY],
+            params![now() - RETRY, LONGEST],
             Book::from_row,
         )
         .optional()?;
@@ -50,9 +57,14 @@ pub(super) fn index_next(c: &Connection) -> Result<bool> {
             let since = Instant::now();
             let levels = decode(&b).ok();
             if levels.is_some() {
+                // Short clips mostly measure how long the decoder takes to start.
                 c.execute(
-                    "UPDATE waveform_pass SET speed=?",
-                    [b.duration() / since.elapsed().as_secs_f64().max(0.001)],
+                    "UPDATE waveform_pass SET speed=CASE WHEN speed=0 THEN ?1
+                     WHEN ?2<600 THEN speed ELSE speed*0.7+?1*0.3 END",
+                    [
+                        b.duration() / since.elapsed().as_secs_f64().max(0.001),
+                        b.duration(),
+                    ],
                 )?;
             }
             levels
@@ -213,7 +225,31 @@ fn background_pass_reuses_copies_and_never_stalls_on_a_bad_file() {
     assert_eq!(row("copy"), None);
     assert!(index_next(&c).unwrap());
     assert_eq!(row("copy"), Some(None));
-    // An ebook and an unavailable recording are not candidates.
+    // An ebook, an unavailable recording and one that is too long are not
+    // candidates.
+    let long = track("long").replace("12.0", "400000.0");
+    c.execute(
+        "INSERT INTO items VALUES('long','l','long',1,99,'Title','Author','audio',?)",
+        [long],
+    )
+    .unwrap();
+    assert!(!index_next(&c).unwrap());
+    assert_eq!(row("long"), None);
+    // Someone asked to try this one again, so it goes before the newer book.
+    c.execute(
+        "INSERT INTO items VALUES('new','l','new',1,99,'Title','Author','audio',?)",
+        [track("new")],
+    )
+    .unwrap();
+    c.execute("UPDATE native_waveforms SET tried=0 WHERE item='copy'", [])
+        .unwrap();
+    c.execute("UPDATE waveform_pass SET item='long'", [])
+        .unwrap();
+    assert!(index_next(&c).unwrap());
+    assert_eq!(row("new"), None);
+    let current = "SELECT 1 FROM waveform_pass WHERE item IS NOT NULL";
+    assert!(!c.prepare(current).unwrap().exists([]).unwrap());
+    assert!(index_next(&c).unwrap());
     assert!(!index_next(&c).unwrap());
     // After a day the failure is tried again. An identical recording that
     // succeeded in the meantime is enough, without reading any file.
@@ -223,7 +259,7 @@ fn background_pass_reuses_copies_and_never_stalls_on_a_bad_file() {
     )
     .unwrap();
     assert!(!index_next(&c).unwrap());
-    c.execute("UPDATE native_waveforms SET tried=0", [])
+    c.execute("UPDATE native_waveforms SET tried=1 WHERE item='a'", [])
         .unwrap();
     assert!(index_next(&c).unwrap());
     assert_eq!(row("a"), Some(Some(vec![10, 255])));

@@ -199,9 +199,13 @@ async fn output_is_a_scoped_attachment_with_range_and_live_permission_checks() {
     get(&p.app, url, &p.reader, 403).await;
     let activity = json!({"area":"activity"});
     let reader = command(&p.app, &p.reader, activity.clone(), 200).await;
-    assert_eq!(reader["sections"].as_array().unwrap().len(), 1);
-    assert!(reader["sections"][0].get("output").is_none());
-    assert_eq!(reader["sections"][0]["actions"], json!([]));
+    // The library's waveforms, then the shared copy. Neither offers a control.
+    assert_eq!(reader["sections"].as_array().unwrap().len(), 2);
+    assert_eq!(reader["sections"][0]["title"], "Audiobook waveforms");
+    for section in reader["sections"].as_array().unwrap() {
+        assert!(section.get("output").is_none());
+        assert_eq!(section["actions"], json!([]));
+    }
     c.execute(
         "INSERT INTO user_permissions(user,convert) SELECT id,1 FROM users WHERE username='reader'",
         [],
@@ -259,7 +263,8 @@ async fn output_is_a_scoped_attachment_with_range_and_live_permission_checks() {
         INSERT INTO work(id,owner,item,kind,state,bitrate,channels,updated)
         SELECT 'newer-'||i,owner,item,kind,'canceled',96,2,i+10 FROM work CROSS JOIN n WHERE id='copy'").unwrap();
     let recent = command(&p.app, &p.token, activity, 200).await;
-    assert_eq!(recent["sections"].as_array().unwrap().len(), 80);
+    // The summary of waveforms, then the latest 80 jobs.
+    assert_eq!(recent["sections"].as_array().unwrap().len(), 81);
     let audio = command(
         &p.app,
         &p.token,
