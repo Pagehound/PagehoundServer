@@ -224,6 +224,20 @@ async fn activity_lists_each_book_once_with_its_waveform() {
     let text = native["sections"].to_string();
     assert_eq!(text.matches("Now Drawing").count(), 1);
     assert_eq!(text.matches("Waveform · Ready").count(), 1);
+    // Apps already installed reject the panel, and with it every conversion,
+    // if it has any other action. This account can analyze and has a failure.
+    let sections = native["sections"].as_array().unwrap();
+    let actions: Vec<_> = sections
+        .iter()
+        .flat_map(|s| s["actions"].as_array().unwrap())
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert!(!actions.is_empty());
+    assert!(
+        actions
+            .iter()
+            .all(|a| ["pause", "resume", "cancel", "discard"].contains(a))
+    );
 
     // Only someone who can start analysis may ask for another try.
     let retry = json!({"area":"activity","action":"retry-waveforms","values":{}});

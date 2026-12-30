@@ -354,18 +354,11 @@ fn list(c: &Connection, u: &User) -> Reply {
         if waves.failed.len() > 20 {
             detail += &format!("\n{} books need attention", waves.failed.len());
         }
-        let mut actions = vec![];
-        if access.analyze && !waves.failed.is_empty() {
-            let label = if waves.failed.len() == 1 {
-                "Try again"
-            } else {
-                "Try all again"
-            };
-            actions.push(json!({"id":"retry-waveforms","label":label,"values":{}}));
-        }
+        // Installed apps reject a whole panel that has an action they do not
+        // know. Newer ones offer the retry from /v1/activity instead.
         sections.insert(
             0,
-            json!({"title":"Audiobook waveforms","detail":detail,"actions":actions}),
+            json!({"title":"Audiobook waveforms","detail":detail,"actions":[]}),
         );
     }
     if sections.is_empty() {

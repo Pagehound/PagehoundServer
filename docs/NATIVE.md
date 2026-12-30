@@ -383,7 +383,7 @@ Order books by waveform news first: `current`, `failed`, `retrying`, then the us
 
 **In the player,** put a short reason under an even line: "Drawing this book's waveform now.", "Waveform waiting its turn.", "Waveform waiting for your server's analysis hours.", "Couldn't draw this book's waveform." or "This recording is too long for a waveform." Link to Activity except in the last case. Draw a waveform that finishes while the player is open, including in a mini-player. Poll only while the screen is visible, every 5 to 10 seconds. A refresh must not move focus or interrupt a screen reader when nothing changed.
 
-With analysis permission, `POST /v1/manage` with `{"area":"activity","action":"retry-waveforms"}` puts all failed recordings next in line. Add `"values": {"item": "audio-item-id"}` to try one book, and use that for a button that belongs to one book. An item this account cannot open returns 404. They still wait for the recording in progress and for the analysis hours, so label the buttons "Try again" and "Try all again", never "now".
+With analysis permission, `POST /v1/manage` with `{"area":"activity","action":"retry-waveforms"}` puts all failed recordings next in line. Add `"values": {"item": "audio-item-id"}` to try one book, and use that for a button that belongs to one book. An item this account cannot open returns 404. They still wait for the recording in progress and for the analysis hours, so label the buttons "Try again" and "Try all again", never "now". The Activity panel from `/v1/manage` does not offer this action, because earlier apps reject a panel with an action they do not know. Offer it from `failed` and the `analyze` permission.
 
 ## Installing Read Along results
 
