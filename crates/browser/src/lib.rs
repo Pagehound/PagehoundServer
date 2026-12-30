@@ -1168,8 +1168,10 @@ fn control_key(e: &Element) -> String {
             .unwrap_or_default()
     };
     format!(
-        "{} {} {} {} {} {}",
+        "{} {} {} {} {} {} {}",
         e.tag_name(),
+        // A cover and a title can link to the same book.
+        attr(e, "aria-label"),
         attr(e, "href"),
         attr(e, "value"),
         form.as_ref().map(|f| attr(f, "action")).unwrap_or_default(),

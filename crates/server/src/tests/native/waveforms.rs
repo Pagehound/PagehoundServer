@@ -197,8 +197,12 @@ async fn activity_lists_each_book_once_with_its_waveform() {
     assert_eq!(main.matches(&link).count(), 1);
     let entry = main.split_once(&link).unwrap().1;
     let entry = entry.split_once("</section>").unwrap().0;
-    for part in ["Read Along analysis", "Convert to M4B", "Waveform"] {
-        assert_eq!(entry.matches(&format!("<small>{part}</small>")).count(), 1);
+    for part in [
+        "<small>Read Along analysis</small>",
+        "<small>Convert to M4B</small>",
+        ">Waveform ready</p>",
+    ] {
+        assert_eq!(entry.matches(part).count(), 1);
     }
     let at = |text: &str| main.find(text).unwrap();
     assert!(at("Now Drawing") < at("Unreadable") && at("Unreadable") < at(&link));

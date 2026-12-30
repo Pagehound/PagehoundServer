@@ -178,6 +178,10 @@ fn wave_task(s: &Status, item: &str, key: &str, analyze: bool) -> Markup {
     let Some(state) = s.states.get(item) else {
         return html! {};
     };
+    // Finished is the normal state. One quiet line is enough.
+    if matches!(state, Wave::Ready) {
+        return html! {p.wave-ready data-meter=(format!("wave-{item}-Ready")){"Waveform ready"}};
+    }
     html! {div.task{
         small{"Waveform"}
         div data-meter=(format!("wave-{item}-{}",state.label())){
@@ -201,8 +205,7 @@ fn failures(s: &Status, key: &str, analyze: bool) -> Markup {
         div.job-body{
             h2{(s.failed.len())" books couldn’t be read"}
             div.task{
-                small{"Waveform"}
-                p{"Check that their files are available. Pagehound will try them again within a day."}
+                p{"Pagehound needs their audio to draw a waveform. Check that the files are available. It will try again within a day."}
                 @if analyze{form method="post" action="/web/waveforms"{(field("csrf",key))(field("item",""))button{"Try all again"}}}
                 details{summary{"Show books"}
                     @for (item,title) in &s.failed{a.line href=(format!("/book/{item}")){(title)}}
