@@ -212,7 +212,7 @@ fn describe(c: &Connection, u: &User, b: &Book, opening: Option<&Opening>) -> Ap
         "pair":null,"previous":null,"tied":false,"pairRevision":editions::pair_rev(c,&u.id,&b.id)?,"mapId":null,"analysis":null,
         "rating":ratings::get(c,u,b)?.unwrap_or_default(),"ratingRevision":rev(c,"rating",&u.id,&b.id)?,
         "bookmarks":marks(c,u,b,mr)?,"bookmarksRevision":mr,"follow":"ask","followRevision":0,
-        "waveform":waveforms::path(c,b)?
+        "waveform":waveforms::path(c,b)?,"copies":profiles::copies(c,u,b)?
     });
     if libraries::capable(c, u)? {
         result["visibility"] = json!(if libraries::private(c, &b.library)? {
@@ -482,7 +482,8 @@ impl Opening {
                 "profile" if r.get::<_, i64>(2)? == 1 && self.unindexed.contains(&item) => continue,
                 // Waveforms finish one by one after a scan. Each belongs to the
                 // next delta and must not restart a walk through the catalog.
-                "waveform" if r.get::<_, i64>(2)? == 1 => continue,
+                // Copies of a book are found the same way.
+                "waveform" | "copies" if r.get::<_, i64>(2)? == 1 => continue,
                 "analysis" => (),
                 _ => return Err(EXPIRED),
             }
@@ -562,7 +563,7 @@ fn page(c: &Connection, u: &User, q: Page, cache: &Catalogs) -> Reply {
     let mut list = c.prepare(
         "WITH changed(item) AS MATERIALIZED (
         SELECT DISTINCT item FROM native_versions WHERE ?3>=0 AND user IN ('',?1) AND seq>?3
-        AND (kind NOT IN ('profile','waveform') OR seq<=?5)
+        AND (kind NOT IN ('profile','waveform','copies') OR seq<=?5)
         AND (kind<>'analysis' OR item NOT IN (SELECT value FROM json_each(?4)))
     ), affected(item) AS (
         SELECT item FROM changed

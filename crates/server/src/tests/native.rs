@@ -1662,6 +1662,56 @@ async fn web_missing_formats_skip_spare_copies_of_joined_books() {
 }
 
 #[tokio::test]
+async fn copies_of_an_ebook_are_one_book_on_the_web_and_linked_for_apps() {
+    let mut p = Pair::new().await;
+    let cookie = p.open_browser().await;
+    p.join().await;
+    let c = p.store.connect().unwrap();
+    // A second file with the same text, and one only another reader can open.
+    c.execute_batch(
+        "INSERT INTO libraries VALUES('other','Other','/other');
+        INSERT INTO items SELECT 'copy',library,'copy',1,added,'Renamed',author,kind,tracks FROM items WHERE kind='epub';
+        INSERT INTO items SELECT 'hidden','other','hidden',1,added,title,author,kind,tracks FROM items WHERE id='copy';",
+    )
+    .unwrap();
+    let id = p.e["id"].as_str().unwrap();
+    let tiles = async || {
+        let page = p.browser("/library", &cookie, "", 200).await.1;
+        page.matches(r#"class="tile""#).count()
+    };
+    assert_eq!(tiles().await, 2);
+    let start = get(&p.app, "/v1/catalog", &p.reader, 200).await;
+    assert_eq!(start["items"][0]["copies"], json!([]));
+    let delta = format!("/v1/changes?since={}", start["snapshot"].as_str().unwrap());
+    let link = |a: &str, b: &str| {
+        c.execute("INSERT INTO same_text VALUES(?1,?2),(?2,?1)", [a, b])
+            .unwrap()
+    };
+    // A copy the reader cannot open leaves no trace, not even an update.
+    link(id, "hidden");
+    let same = get(&p.app, &delta, &p.reader, 200).await;
+    assert_eq!(same["items"], json!([]));
+    assert_eq!(same["snapshot"], start["snapshot"]);
+    link(id, "copy");
+    assert_eq!(tiles().await, 1);
+    let changed = get(&p.app, &delta, &p.reader, 200).await;
+    let copies = |item: &str| {
+        let list = changed["items"].as_array().unwrap();
+        list.iter().find(|i| i["id"] == item).unwrap()["copies"].clone()
+    };
+    assert_eq!(copies(id), json!(["copy"]));
+    assert_eq!(copies("copy"), json!([id]));
+    // Either file opens a page that offers both.
+    for item in [id, "copy"] {
+        let page = p
+            .browser(&format!("/book/{item}"), &cookie, "", 200)
+            .await
+            .1;
+        assert_eq!(page.matches(r#"class="edition""#).count(), 3);
+    }
+}
+
+#[tokio::test]
 async fn web_missing_formats_follow_access_and_pair_changes() {
     let mut p = Pair::new().await;
     let manager = p.open_browser().await;

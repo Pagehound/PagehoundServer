@@ -127,6 +127,7 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
         ("work", "analysis", "''", "$.item|$.ebook"),
         ("native_text", "profile", "''", "$.item"),
         ("native_waveforms", "waveform", "''", "$.item"),
+        ("same_text", "copies", "''", "$.item"),
         ("metadata", "metadata", "''", "$.item"),
         ("edition_aliases", "alias", "''", "$.item"),
         ("items", "edition", "''", "$.id"),
@@ -177,6 +178,9 @@ pub(crate) fn init(c: &mut Connection) -> rusqlite::Result<()> {
                     "work"=>format!("SELECT user FROM reader_analysis WHERE id={row}.id"),
                     "items"|"profiles"|"portrait_edits"=>format!("SELECT user FROM library_access WHERE library={row}.library"),
                     "metadata"|"native_text"|"native_waveforms"|"edition_aliases"=>format!("SELECT g.user FROM library_access g JOIN items i USING(library) WHERE i.id={key}"),
+                    // Never hint at a copy that this reader cannot open.
+                    "same_text"=>format!("SELECT g.user FROM library_access g JOIN items i USING(library) WHERE i.id={key}
+                        AND EXISTS(SELECT 1 FROM library_access h JOIN items t USING(library) WHERE h.user=g.user AND t.id={row}.twin)"),
                     _=>format!("SELECT {user} AS user")
                 };
                 body+=&format!("INSERT INTO native_versions SELECT '{kind}',aud.user,{key},1,seq FROM native_identity,({audience}) aud WHERE {key} IS NOT NULL AND aud.user IS NOT NULL

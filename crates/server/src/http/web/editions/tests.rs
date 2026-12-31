@@ -433,6 +433,50 @@ fn reader_works_collapses_only_ordered_identical_files_in_scope() {
     );
 }
 
+#[test]
+fn reader_works_collapses_ebooks_with_the_same_text() {
+    let c = fixture();
+    add(&c, "audio", "house", "audio", json!({}));
+    add(&c, "old", "house", "epub", json!({}));
+    reconcile(&c).unwrap();
+    expect(&c, "alice", "old", "audio");
+    for (item, library) in [
+        ("copy", "house"),
+        ("hidden", "bob"),
+        ("loose", "house"),
+        ("spare", "house"),
+    ] {
+        add(&c, item, library, "epub", json!({"author":"Someone"}));
+    }
+    c.execute_batch(
+        "INSERT INTO same_text VALUES('old','copy'),('copy','old'),('hidden','old'),('old','hidden'),
+        ('loose','spare'),('spare','loose')",
+    )
+    .unwrap();
+    let work = |user: &str, item: &str| {
+        c.query_row(
+            "SELECT work FROM reader_works WHERE user=? AND item=?",
+            [user, item],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .unwrap()
+    };
+    // The joined copy leads its group, and no copy gains a companion.
+    for item in ["audio", "old", "copy"] {
+        assert_eq!(work("alice", item).as_deref(), Some("old"));
+    }
+    assert_eq!(work("alice", "hidden"), None);
+    assert_eq!(work("bob", "hidden").as_deref(), Some("old"));
+    assert_eq!(work("alice", "spare"), work("alice", "loose"));
+    let copy = book(&c, "alice", "copy").unwrap();
+    assert_eq!(companion(&c, &user("alice"), &copy).unwrap(), None);
+    assert_eq!(choices(&c, &user("alice"), &copy).unwrap().len(), 3);
+    c.execute_batch("DELETE FROM metadata WHERE item='loose'; DELETE FROM items WHERE id='loose'")
+        .unwrap();
+    assert_eq!(count(&c, "same_text WHERE 'loose' IN (item,twin)"), 0);
+}
+
 #[tokio::test]
 async fn legacy_finish_reset_import_and_replay_cannot_touch_the_hidden_companion() {
     use axum::{
