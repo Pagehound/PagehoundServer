@@ -2,7 +2,7 @@ use super::*;
 
 mod evidence;
 mod matching;
-pub(super) use matching::suggestion;
+pub(super) use matching::{spares, suggestion};
 #[cfg(test)]
 mod tests;
 

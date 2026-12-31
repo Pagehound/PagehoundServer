@@ -24,6 +24,24 @@ fn compatible(left: &str, right: &str) -> bool {
     left.is_empty() || right.is_empty() || left == right
 }
 
+// EPUBs carry language codes and audiobook tags carry names, with or
+// without a region: "en", "en-US" and "English" are one language.
+fn tongue(language: &str) -> &str {
+    match language.split('-').next().unwrap_or_default() {
+        "english" | "eng" => "en",
+        "french" | "fra" | "fre" => "fr",
+        "german" | "deu" | "ger" => "de",
+        "spanish" | "spa" => "es",
+        "italian" | "ita" => "it",
+        "portuguese" | "por" => "pt",
+        "dutch" | "nld" | "dut" => "nl",
+        "japanese" | "jpn" => "ja",
+        "chinese" | "zho" | "chi" => "zh",
+        "russian" | "rus" => "ru",
+        code => code,
+    }
+}
+
 fn record(slot: &mut String, evidence: String) -> Option<()> {
     if !compatible(slot, &evidence) {
         return None;
@@ -173,7 +191,31 @@ impl Evidence {
     pub(super) fn agrees(&self, other: &Self) -> bool {
         self.key == other.key
             && compatible(&self.language, &other.language)
-            && self.translators == other.translators
+            && self.consistent(other)
+    }
+
+    // A translated classic may credit its author, its translator or both.
+    // Enough to recognize a copy of a joined book, never to join one.
+    pub(super) fn copies(&self, other: &Self) -> bool {
+        let credit = |e: &Self| {
+            let words = e.key.1.split(|c: char| !c.is_alphanumeric() && c != '\'');
+            format!(
+                " {} ",
+                words
+                    .filter(|w| !w.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        let (a, b) = (credit(self), credit(other));
+        self.key.0 == other.key.0
+            && (a.contains(&b) || b.contains(&a))
+            && compatible(tongue(&self.language), tongue(&other.language))
+            && self.consistent(other)
+    }
+
+    fn consistent(&self, other: &Self) -> bool {
+        self.translators == other.translators
             && compatible(&self.series, &other.series)
             && compatible(&self.edition, &other.edition)
             && compatible(&self.subtitle, &other.subtitle)
@@ -187,6 +229,30 @@ impl Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copies_share_a_credit_but_never_join_on_it() {
+        let book = |author, data| Evidence::read("The Iliad", author, &data).unwrap();
+        let audio = book(
+            "Emily Wilson - translator Homer",
+            json!({"language":"English"}),
+        );
+        for (author, language) in [
+            ("Homer", ""),
+            ("Emily Wilson", "en"),
+            ("emily  wilson", "en-US"),
+        ] {
+            let e = book(author, json!({"language":language}));
+            assert!(e.copies(&audio) && audio.copies(&e), "{author}");
+            assert!(!e.agrees(&audio));
+        }
+        for author in ["Robert Fagles", "Emily Wil", "Emily Homer"] {
+            assert!(!book(author, json!({})).copies(&audio), "{author}");
+        }
+        assert!(!book("Homer", json!({"language":"fr"})).copies(&audio));
+        assert!(!book("Homer", json!({"translator":"Robert Fagles"})).copies(&audio));
+        let odyssey = Evidence::read("The Odyssey", "Homer", &json!({})).unwrap();
+        assert!(!odyssey.copies(&audio));
+    }
     #[test]
     fn consistent_metadata_in_both_directions() {
         let clean=Evidence::read("The  River","O’Neill",&json!({"series":[{"name":"North","sequence":"1"},{"name":"Row","sequence":"2"}],"language":"en","subtitle":"Unabridged"})).unwrap();

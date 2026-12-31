@@ -69,6 +69,42 @@ pub(in crate::http::web) fn suggestion(
     Ok(found)
 }
 
+// A second copy of a joined book has its other format, even though each file
+// joins at most one mate. Never let a spare EPUB report a missing audiobook.
+// A different translation, language or volume still counts as its own book.
+pub(in crate::http::web) fn spares(c: &Connection, user: &str) -> Api<Vec<String>> {
+    let joined = c
+        .prepare(
+            "SELECT ebook FROM joined_books WHERE user=?1
+            UNION SELECT audio FROM joined_books WHERE user=?1",
+        )?
+        .query_map([user], |r| r.get(0))?
+        .collect::<rusqlite::Result<HashSet<String>>>()?;
+    let (paired, loose): (Vec<_>, Vec<_>) = c
+        .prepare(&format!(
+            "{CATALOG} AND EXISTS(SELECT 1 FROM library_access g WHERE g.user=?1 AND g.library=i.library)"
+        ))?
+        .query_map([user], Edition::from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .partition(|b| joined.contains(&b.id));
+    let mut titles = HashMap::<_, Vec<_>>::new();
+    for e in paired.iter().filter_map(|b| b.evidence.as_ref()) {
+        titles.entry(&e.key.0).or_default().push(e);
+    }
+    Ok(loose
+        .into_iter()
+        .filter(|b| {
+            b.evidence.as_ref().is_some_and(|e| {
+                titles
+                    .get(&e.key.0)
+                    .is_some_and(|t| t.iter().any(|other| e.copies(other)))
+            })
+        })
+        .map(|b| b.id)
+        .collect())
+}
+
 // Only a reciprocal, unambiguous match may be made automatically. Neither
 // title order nor insertion order gets to settle a choice between editions.
 fn matches(group: &[&Edition], mut insert: impl FnMut(&Edition, &Edition) -> Api<()>) -> Api<()> {
