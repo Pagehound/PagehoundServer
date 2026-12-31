@@ -1554,8 +1554,8 @@ async fn web_formats_count_books_and_keep_unpaired_editions_distinct() {
     let cookie = p.open_browser().await;
     p.join().await;
     let c = p.store.connect().unwrap();
-    // Same titles, different editions. Only the originals are joined.
-    c.execute_batch("INSERT INTO items SELECT 'extra-'||kind,library,'copy-'||digest,1,added,title,author,kind,tracks FROM items;").unwrap();
+    // Different books. Only the originals are joined.
+    c.execute_batch("INSERT INTO items SELECT 'extra-'||kind,library,'copy-'||digest,1,added,title||' II',author,kind,tracks FROM items;").unwrap();
     let visit = async |path: &str| p.browser(path, &cookie, "", 200).await.1;
     for (value, label, count, ebook, audio) in [
         ("", "All formats", 3, true, true),
@@ -1602,6 +1602,63 @@ async fn web_formats_count_books_and_keep_unpaired_editions_distinct() {
         !unknown.contains("<span>Audiobooks</span>") && !unknown.contains("<span>Finished</span>")
     );
     assert!(visit("/library?state=unknown").await.contains("3 results"));
+}
+
+#[tokio::test]
+async fn web_missing_formats_skip_spare_copies_of_joined_books() {
+    let mut p = Pair::new().await;
+    let cookie = p.open_browser().await;
+    p.join().await;
+    let c = p.store.connect().unwrap();
+    c.execute_batch(
+        "UPDATE items SET title='The River',author='Homer';
+        INSERT INTO items SELECT 'spare-'||kind,library,'copy-'||digest,1,added,' the  river',author,kind,tracks FROM items;",
+    )
+    .unwrap();
+    let visit = async |path: &str| p.browser(path, &cookie, "", 200).await.1;
+    // Each file is still its own entry when browsing.
+    assert_eq!(
+        visit("/library").await.matches(r#"class="tile""#).count(),
+        3
+    );
+    for (format, kind) in [("missing-audio", "epub"), ("missing-ebook", "audio")] {
+        let url = format!("/library?format={format}");
+        let spare = format!("spare-{kind}");
+        assert!(visit(&url).await.contains("0 results"), "{format}");
+        for (data, count) in [
+            (json!({"language":"en"}), 0),
+            (json!({"translator":"Someone Else"}), 1),
+            (json!({"volume":2}), 0),
+            (json!({"title":"The Sea"}), 1),
+            (json!({"author":"Virgil"}), 1),
+        ] {
+            c.execute(
+                "INSERT OR REPLACE INTO metadata VALUES(?1,?2,'{}',1,1,'test',NULL,NULL)",
+                rusqlite::params![spare, data.to_string()],
+            )
+            .unwrap();
+            let page = visit(&url).await;
+            assert!(page.contains(&format!("{count} result")), "{format} {data}");
+            assert_eq!(page.contains(&format!("/book/{spare}")), count == 1);
+        }
+        c.execute("DELETE FROM metadata WHERE item=?", [&spare])
+            .unwrap();
+    }
+    // Once separated, neither copy has the other format.
+    let detach = Pair::op(
+        &p.e,
+        "separate",
+        1,
+        json!({"other":p.a["id"],"otherBase":1,"otherGeneration":p.a["generation"]}),
+    );
+    p.send(&detach, 200).await;
+    for f in ["missing-audio", "missing-ebook"] {
+        assert!(
+            visit(&format!("/library?format={f}"))
+                .await
+                .contains("2 results")
+        );
+    }
 }
 
 #[tokio::test]

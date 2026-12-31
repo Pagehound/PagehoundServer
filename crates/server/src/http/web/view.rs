@@ -308,6 +308,7 @@ fn tiles(c: &Connection, u: &User, q: &Options) -> Api<(Vec<Tile>, i64)> {
         OR (j.ebook IS NOT NULL AND ?2 IN ('both','audio','epub'))
         OR (?2='missing-audio' AND i.kind='epub' AND j.ebook IS NULL)
         OR (?2='missing-ebook' AND i.kind='audio' AND j.ebook IS NULL))
+        AND rw.work NOT IN (SELECT work FROM visible WHERE item IN (SELECT value FROM json_each(?10)))
         AND (?3='' OR instr(lower(i.title),lower(?3)) OR instr(lower(i.author),lower(?3))
         OR instr(lower(json_extract(i.data,'$.series')),lower(?3)) OR instr(lower(json_extract(i.data,'$.isbn')),lower(?3))
         OR instr(lower(json_extract(i.data,'$.genres')),lower(?3)) OR instr(lower(json_extract(i.data,'$.tags')),lower(?3))
@@ -320,6 +321,11 @@ fn tiles(c: &Connection, u: &User, q: &Options) -> Api<(Vec<Tile>, i64)> {
         AND CASE ?5 WHEN 'finished' THEN rw.work_state=2 WHEN 'current' THEN rw.work_state=1
             WHEN 'new' THEN rw.work_state=0 ELSE 1 END
     ) i WHERE rn=1");
+    let spares = if q.format.starts_with("missing-") {
+        editions::spares(c, &u.id)?
+    } else {
+        vec![]
+    };
     let p = params![
         u.id,
         q.format,
@@ -329,7 +335,8 @@ fn tiles(c: &Connection, u: &User, q: &Options) -> Api<(Vec<Tile>, i64)> {
         q.series,
         q.author,
         q.genre,
-        q.continuing
+        q.continuing,
+        json!(spares).to_string()
     ];
     let total = c.query_row(&format!("SELECT count(*) FROM ({sql})"), p, |r| r.get(0))?;
     let order = match q.sort.as_str() {
