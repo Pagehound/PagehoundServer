@@ -184,6 +184,20 @@ CREATE TABLE IF NOT EXISTS user_separated(
 CREATE INDEX IF NOT EXISTS private_text ON user_pairs(ebook);
 CREATE INDEX IF NOT EXISTS private_audio ON user_pairs(audio);
 
+-- EPUB files holding the same text, linked in both directions. Library tools
+-- rewrite metadata inside a file, so copies of one book rarely share a digest.
+CREATE TABLE IF NOT EXISTS same_text(
+ item TEXT REFERENCES items ON DELETE CASCADE, twin TEXT REFERENCES items ON DELETE CASCADE,
+ PRIMARY KEY(item,twin)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS same_text_twin ON same_text(twin);
+-- The longest sections of each compared EPUB find candidates for the next.
+CREATE TABLE IF NOT EXISTS text_compared(item TEXT PRIMARY KEY REFERENCES items ON DELETE CASCADE) STRICT;
+CREATE TABLE IF NOT EXISTS text_keys(
+ sha256 TEXT, item TEXT REFERENCES items ON DELETE CASCADE, PRIMARY KEY(sha256,item)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS text_key_items ON text_keys(item);
+
 DROP VIEW IF EXISTS book_genres;
 DROP VIEW IF EXISTS reader_works;
 DROP VIEW IF EXISTS joined_books;
@@ -226,8 +240,9 @@ CREATE TRIGGER IF NOT EXISTS preserve_pair_on_withdrawal BEFORE UPDATE OF librar
  DELETE FROM pairs WHERE ebook=OLD.id OR audio=OLD.id;
 END;
 -- Presentation groups never introduce a companion or authorize a write.
--- Build connected components from confirmed, scoped pairs and exact copies
--- across libraries. Filename and title have no part in recording identity.
+-- Build connected components from confirmed, scoped pairs, exact copies
+-- across libraries and EPUBs with the same text. Filename and title have no
+-- part in recording or text identity.
 CREATE VIEW reader_works(user,item,work) AS
  WITH RECURSIVE visible AS MATERIALIZED (
    SELECT g.user,i.id,i.library,i.kind,
@@ -256,6 +271,9 @@ CREATE VIEW reader_works(user,item,work) AS
    SELECT x.user,x.id,y.id FROM visible x JOIN visible y
      ON x.user=y.user AND x.kind=y.kind AND x.recording=y.recording
      AND x.library<>y.library AND x.id<y.id WHERE x.recording IS NOT NULL
+   UNION ALL
+   SELECT x.user,x.id,y.id FROM same_text s CROSS JOIN visible x ON x.id=s.item
+     CROSS JOIN visible y ON y.user=x.user AND y.id=s.twin WHERE s.item<s.twin
  ), edges(user,src,dst) AS (
    SELECT * FROM links UNION ALL SELECT user,dst,src FROM links
  ), reachable(user,item,node) AS (

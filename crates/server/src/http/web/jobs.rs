@@ -302,7 +302,11 @@ pub(crate) fn start(store: Store) -> Result<()> {
         loop {
             let worked = profiles
                 .connect()
-                .and_then(|c| native::profiles::index_next(&c))
+                .and_then(|c| {
+                    let worked = native::profiles::index_next(&c)?;
+                    while native::profiles::compare_next(&c)? {}
+                    Ok(worked)
+                })
                 .unwrap_or(false);
             thread::sleep(if worked {
                 Duration::from_secs(3)
