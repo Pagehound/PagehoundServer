@@ -31,8 +31,18 @@ pub(super) fn pin(j: &Job, proposed: Option<usize>, compatible: bool) -> Result<
 pub(super) struct Evidence {
     marks: Marks,
     veto: bool,
+    heard: Marks,
 }
 impl Evidence {
+    // Keep the best supported passage anywhere in the book, whatever the
+    // current position. Two recognizers can hear the same window.
+    pub fn hear(&mut self, hits: &[(usize, usize)], spoken: &[Word]) {
+        let marks = matching::strict(hits, spoken, 0);
+        if marks.len() > self.heard.len() {
+            self.heard = marks;
+        }
+    }
+
     // Observe both recognizers before their ordinary position filter. One
     // phrase in the credits can also appear on a copyright page.
     pub fn observe(
@@ -69,6 +79,18 @@ impl Evidence {
     pub fn record(self, tx: &Transaction<'_>, key: &str, w: &Window) -> Result<()> {
         if self.veto {
             tx.execute("UPDATE reference_tails SET veto=1 WHERE job=?", [key])?;
+        }
+        if w.voice {
+            // A confirmed omission has no strict passage of its own.
+            let marks = if self.heard.is_empty() {
+                &w.marks
+            } else {
+                &self.heard
+            };
+            tx.execute(
+                "INSERT INTO heard_windows VALUES(?,?,?)",
+                params![key, w.seq, serde_json::to_string(marks)?],
+            )?;
         }
         // A successful second recognizer, or a confirmed omission, wins.
         if w.marks.is_empty() && !self.marks.is_empty() {
@@ -158,7 +180,20 @@ impl Output<'_> {
                 trial.rollback()?;
             }
         }
+        if status != "ready" && self.compatible {
+            let mut trial = tx.savepoint()?;
+            if self.retrace(&trial, key)?
+                && self.enough_native(&trial, key)?
+                && quality(&trial, key, self.duration, self.loc.len())? == "ready"
+            {
+                trial.commit()?;
+                status = "ready";
+            } else {
+                trial.rollback()?;
+            }
+        }
         tx.execute("DELETE FROM reference_windows WHERE job=?", [key])?;
+        tx.execute("DELETE FROM heard_windows WHERE job=?", [key])?;
         if status != "ready" || !self.enough_native(&tx, key)? {
             tx.execute("DELETE FROM native_maps WHERE job=?", [key])?;
         }

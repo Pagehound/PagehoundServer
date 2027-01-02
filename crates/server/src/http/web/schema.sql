@@ -164,6 +164,16 @@ CREATE TRIGGER IF NOT EXISTS cancel_reference_tail AFTER UPDATE OF state ON work
  WHEN NEW.state='canceled' BEGIN
  DELETE FROM reference_tails WHERE job=NEW.id;
 END;
+-- What each spoken window sounds like anywhere in the book, kept until the
+-- verdict. Only a failed alignment reads it.
+CREATE TABLE IF NOT EXISTS heard_windows(
+ job TEXT REFERENCES work ON DELETE CASCADE, seq INTEGER, marks TEXT NOT NULL,
+ PRIMARY KEY(job,seq)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS cancel_heard_windows AFTER UPDATE OF state ON work
+ WHEN NEW.state='canceled' BEGIN
+ DELETE FROM heard_windows WHERE job=NEW.id;
+END;
 CREATE INDEX IF NOT EXISTS alignment_history ON work(item,ebook,updated) WHERE kind='align';
 CREATE INDEX IF NOT EXISTS reverse_cues ON cues(job,spine,para,ms);
 -- 'pairs' is the shared baseline. Preserve its three-column shape for old
