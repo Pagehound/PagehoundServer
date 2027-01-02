@@ -3,6 +3,8 @@ use super::*;
 mod adaptation;
 #[cfg(feature = "speech")]
 mod reference;
+#[cfg(feature = "speech")]
+mod retrace;
 #[cfg(not(feature = "speech"))]
 pub(super) fn run(_: &Job) -> Result<&'static str> {
     anyhow::bail!("Model support disabled")
@@ -438,6 +440,7 @@ pub(super) fn run(j: &Job) -> Result<&'static str> {
                                 .collect()
                         }
                         let hits = index.hits(&spoken);
+                        extra.hear(&hits, &spoken);
                         veto |= bonus.is_some_and(|b| b.continues(end_ms, &hits, last));
                         let strict = matching::strict(&hits, &spoken, last);
                         let result = nearby(strict.clone(), expected, tolerance);

@@ -84,6 +84,7 @@ fn checkpoint_pins_candidate_and_keeps_ordinary_pass_authoritative() -> Result<(
     let stage = || Evidence {
         marks: vec![(10, 25)],
         veto: true,
+        heard: vec![],
     };
     let tx = c.unchecked_transaction()?;
     stage().record(&tx, "j", &held)?;

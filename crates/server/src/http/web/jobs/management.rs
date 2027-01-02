@@ -250,7 +250,7 @@ fn list(c: &Connection, u: &User) -> Reply {
             detail += &format!("\n{issue}");
         }
         if state == "mismatch" {
-            detail += "\nToo few passages matched. Both saved places are unchanged."
+            detail += &format!("\n{} Both saved places are unchanged.", shortfall(c, &key)?);
         }
         let ready = state == "ready" && matches!(kind.as_str(), "m4b" | "mp3" | "opus") && convert;
         if ready && let Some(until) = expires {

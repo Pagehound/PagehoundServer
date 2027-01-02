@@ -549,6 +549,25 @@ pub(super) fn analysis_issue(state: &str, note: &str) -> (Option<&'static str>, 
     }
 }
 
+// Most of a book can match and still fall short. Say so, rather than
+// sending the reader to look for another edition.
+pub(super) fn shortfall(c: &Connection, job: &str) -> Api<String> {
+    let (voice, matched) = c.query_row(
+        "SELECT count(*),count(first_word) FROM windows WHERE voice
+         AND job=coalesce((SELECT task FROM analysis_demand WHERE job=?1),?1)",
+        [job],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    Ok(if matched * 2 >= voice && voice > 0 {
+        format!(
+            "{}% of the narration matched this ebook. Read Along needs at least 90%, spread across the book.",
+            matched * 100 / voice
+        )
+    } else {
+        "Too little of the narration matched this ebook. Check that both are the same book in the same language.".into()
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GpuBusy {
     Starting,
@@ -870,6 +889,23 @@ fn worker_fixture<'a>(c: &'a Connection, store: &'a Store) -> Job<'a> {
         started: Instant::now(),
         previous: 0.,
     }
+}
+#[test]
+fn a_near_miss_says_how_much_matched() {
+    let c = Connection::open_in_memory().unwrap();
+    worker_fixture(&c, &Store(PathBuf::new()));
+    assert!(shortfall(&c, "j").unwrap().starts_with("Too little"));
+    for n in 0..10 {
+        c.execute(
+            "INSERT INTO windows VALUES('j',?1,?1*26000,1,iif(?1<8,?1,NULL),iif(?1<8,?1,NULL))",
+            [n],
+        )
+        .unwrap();
+    }
+    assert!(shortfall(&c, "j").unwrap().starts_with("80% "));
+    c.execute("UPDATE windows SET first_word=NULL WHERE seq>1", [])
+        .unwrap();
+    assert!(shortfall(&c, "j").unwrap().starts_with("Too little"));
 }
 #[test]
 fn worker_rechecks_both_rights_and_grants() {

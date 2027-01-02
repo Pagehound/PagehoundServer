@@ -357,7 +357,7 @@ pub(super) fn status(c: &Connection, u: &User, b: &Book, key: &str, q: &Options)
             }
             @if show_progress{(wave(value,true))}@if (state=="queued" || state=="failed")&&!note.is_empty(){p{(note)}}}
             @if ready && state!="ready"{p{"The previous matches are still available."}}
-            @else if state=="mismatch"{p{"These editions don’t match closely enough. You can still read and listen separately."}}
+            @else if state=="mismatch"{p{(jobs::shortfall(c,id)?)" You can still read and listen separately."}}
             @if state=="failed" && rights(c,u)?.analyze {
                 form method="post" action="/web/work"{
                     (field("csrf",key))(field("item",&b.id))(field("key",id))(analysis_fields(&choice))
@@ -393,7 +393,7 @@ pub(super) fn label<'a>(state: &'a str, kind: &str) -> &'a str {
         "canceled" => "Canceled",
         "requested" => "Awaiting approval",
         "stopping" => "Stopping",
-        "mismatch" => "Edition mismatch",
+        "mismatch" => "Couldn’t match",
         "expired" | "removed" => "Removed",
         _ => state,
     }
@@ -504,7 +504,7 @@ pub(super) fn page(c: &Connection, u: &User, key: &str, q: &Options) -> Api<Mark
                     }
                     @if !note.is_empty(){p{(note)}}
                     }
-                    @if state=="mismatch"{p{"Too few passages matched. Both saved places are unchanged."}}
+                    @if state=="mismatch"{p{(jobs::shortfall(c,&id)?)" Both saved places are unchanged."}}
                     div.job-links{
                     @if state=="ready" && !expired{
                         @if analysis{a.primary href=(&url){"Choose where to continue"}}
